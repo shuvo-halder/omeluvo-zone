@@ -112,12 +112,12 @@ func (s *PostgresStore) migrate() error {
 // seed upserts plans and templates idempotently (safe on every boot).
 func (s *PostgresStore) seed() error {
 	for _, p := range SeedPlans() {
-		if _, err := s.db.Exec(`INSERT INTO plans(slug,name,node_limit,server_limit,subuser_limit,price_usd_cents,price_bdt_paisa)
-			VALUES($1,$2,$3,$4,$5,$6,$7)
+		if _, err := s.db.Exec(`INSERT INTO plans(slug,name,node_limit,server_limit,subuser_limit,backup_limit,price_usd_cents,price_bdt_paisa)
+			VALUES($1,$2,$3,$4,$5,$6,$7,$8)
 			ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,node_limit=EXCLUDED.node_limit,
-			server_limit=EXCLUDED.server_limit,subuser_limit=EXCLUDED.subuser_limit,
+			server_limit=EXCLUDED.server_limit,subuser_limit=EXCLUDED.subuser_limit,backup_limit=EXCLUDED.backup_limit,
 			price_usd_cents=EXCLUDED.price_usd_cents,price_bdt_paisa=EXCLUDED.price_bdt_paisa,updated_at=now()`,
-			p.Slug, p.Name, p.NodeLimit, p.ServerLimit, p.SubuserLimit, p.PriceUSDCents, p.PriceBDTPaisa); err != nil {
+			p.Slug, p.Name, p.NodeLimit, p.ServerLimit, p.SubuserLimit, p.BackupLimit, p.PriceUSDCents, p.PriceBDTPaisa); err != nil {
 			return fmt.Errorf("seed plan %s: %w", p.Slug, err)
 		}
 	}
@@ -157,7 +157,7 @@ func (s *PostgresStore) logErr(op string, err error) {
 // --- Plans -----------------------------------------------------------------
 
 func (s *PostgresStore) Plans() []Plan {
-	rows, err := s.db.Query(`SELECT slug,name,node_limit,server_limit,subuser_limit,price_usd_cents,price_bdt_paisa
+	rows, err := s.db.Query(`SELECT slug,name,node_limit,server_limit,subuser_limit,backup_limit,price_usd_cents,price_bdt_paisa
 		FROM plans WHERE is_active ORDER BY price_usd_cents, slug`)
 	if err != nil {
 		s.logErr("Plans", err)
@@ -167,7 +167,7 @@ func (s *PostgresStore) Plans() []Plan {
 	var out []Plan
 	for rows.Next() {
 		var p Plan
-		if err := rows.Scan(&p.Slug, &p.Name, &p.NodeLimit, &p.ServerLimit, &p.SubuserLimit, &p.PriceUSDCents, &p.PriceBDTPaisa); err == nil {
+		if err := rows.Scan(&p.Slug, &p.Name, &p.NodeLimit, &p.ServerLimit, &p.SubuserLimit, &p.BackupLimit, &p.PriceUSDCents, &p.PriceBDTPaisa); err == nil {
 			out = append(out, p)
 		}
 	}
@@ -176,9 +176,9 @@ func (s *PostgresStore) Plans() []Plan {
 
 func (s *PostgresStore) PlanBySlug(slug string) (Plan, bool) {
 	var p Plan
-	err := s.db.QueryRow(`SELECT slug,name,node_limit,server_limit,subuser_limit,price_usd_cents,price_bdt_paisa
+	err := s.db.QueryRow(`SELECT slug,name,node_limit,server_limit,subuser_limit,backup_limit,price_usd_cents,price_bdt_paisa
 		FROM plans WHERE slug=$1`, slug).
-		Scan(&p.Slug, &p.Name, &p.NodeLimit, &p.ServerLimit, &p.SubuserLimit, &p.PriceUSDCents, &p.PriceBDTPaisa)
+		Scan(&p.Slug, &p.Name, &p.NodeLimit, &p.ServerLimit, &p.SubuserLimit, &p.BackupLimit, &p.PriceUSDCents, &p.PriceBDTPaisa)
 	if err != nil {
 		s.logErr("PlanBySlug", err)
 		return Plan{}, false

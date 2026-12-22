@@ -76,12 +76,14 @@ omeluvo-zone/
 │   └── migrations/
 │       ├── 0001_init.sql      # full PostgreSQL schema + plan seeds
 │       ├── 0002_phase1.sql    # sessions.revoked_at, server env, Minecraft seed
-│       └── 0003_phase2.sql    # app catalog stacks, domains, secrets (Minecraft off)
+│       ├── 0003_phase2.sql    # app catalog stacks, domains, secrets (Minecraft off)
+│       └── 0004_phase3.sql    # backups, metrics, alerts, cron
 └── docs/
     ├── ROADMAP.md             # product plan: VPS panel + one-click apps (pivot 2026-12-22)
     ├── PHASE0.md              # Phase 0 foundation notes
     ├── PHASE1.md              # Phase 1 vertical slice: what works, evidence, gaps
-    └── PHASE2.md              # Phase 2 VPS core: catalog, domains/Caddy, databases, gaps
+    ├── PHASE2.md              # Phase 2 VPS core: catalog, domains/Caddy, databases, gaps
+    └── PHASE3.md              # Phase 3 files/terminal/backups/monitoring/cron, gaps
 ```
 
 ## Quickstart
@@ -139,7 +141,7 @@ before any deployment.
 | `NEXT_PUBLIC_API_URL` | `http://localhost:8080` | API URL the browser calls (baked into web build) |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `omeluvo` / `omeluvo` / `omeluvo` | Compose Postgres credentials |
 
-## Status — Phase 2 (VPS core)
+## Status — Phase 3 (files, terminal, backups, monitoring)
 
 Register → connect your own VPS with the agent → install one-click apps
 (WordPress, n8n, Nextcloud, Ghost, Uptime Kuma, static site, Node.js,
@@ -147,13 +149,16 @@ MySQL/PostgreSQL/Redis) or a custom Docker image → attach a domain for
 automatic HTTPS via the on-VPS Caddy reverse proxy → live logs, power
 controls, env editing, stats — with freemium plan limits enforced.
 Databases are private by default with generated credentials shown once.
-See [`docs/PHASE2.md`](docs/PHASE2.md) for details, verification evidence
-and honest gaps (notably: real Docker/Caddy/SSL boot still unverified
-without a VPS; fake-daemon + live API/agent E2E pass).
+Phase 3 adds a confined file manager, container web terminal (xterm.js),
+scheduled/manual backups (local or customer S3) with restore, monitoring
+history with Telegram/email alerts, and per-app cron jobs. See
+[`docs/PHASE3.md`](docs/PHASE3.md) for details, verification evidence and
+honest gaps (notably: real Docker/Caddy/SSL/S3 still unverified without a
+VPS; fake-daemon + live API/agent E2E pass).
 
 **Built**
 
-- PostgreSQL store (embedded migrations 0001–0003 + idempotent
+- PostgreSQL store (embedded migrations 0001–0004 + idempotent
   plan/catalog seeds), in-memory fallback when `DATABASE_URL` is unset
 - Agent WebSocket channel (outbound from the VPS, hashed credential,
   heartbeat, commands, console/stats events, reconnect/backoff)
@@ -163,11 +168,13 @@ without a VPS; fake-daemon + live API/agent E2E pass).
   conflict detection with proxy-less host-port fallback)
 - Apps/domains/env/public-port APIs + audit log; panel with My VPS, app
   store catalog + create wizard, app detail with live logs
+- File manager (volume-confined), web terminal, backups + restore
+  (retention by plan), metrics history + alerts, cron jobs + scheduler
 - Docker Compose stack: Postgres + Redis + API + Web with healthchecks
 
 **Stubbed / intentionally not yet**
 
-- No file manager, terminal, backups, monitoring/alerts (Phase 3)
+- No host terminal, firewall/SSH-key management, or team members yet
 - No payments (bKash/Nagad/Stripe are Phase 4; schema only for now)
 - No email verification or 2FA enforcement (Phase 5)
 - mTLS certificate issuance/rotation (Phase 5); optional mTLS config exists
@@ -181,7 +188,7 @@ without a VPS; fake-daemon + live API/agent E2E pass).
 | 0 — Foundation | Repo, schema, API/agent/web skeletons, compose stack |
 | **1 — Core panel** (done) | Postgres store, agent WS channel, Docker lifecycle, template, console streaming, create wizard |
 | **2 — VPS core** (done) | One-click app catalog (Minecraft seed replaced), reverse proxy + domains + auto SSL, databases, custom images, env editing |
-| 3 — Panel depth | File manager, web terminal, S3 backups/restore, monitoring + Telegram/email alerts, firewall/SSH keys, cron, team members |
+| **3 — Panel depth** (done) | File manager, web terminal, S3 backups/restore, monitoring + Telegram/email alerts, cron (firewall/SSH keys + team members deferred) |
 | 4 — Billing + admin | bKash/Nagad (BDT) + Stripe (USD), subscriptions, invoices, grace/downgrade, admin completion |
 | 5 — Hardening & launch | mTLS issuance, signed agent updates, 2FA/email verification, security review, Bangla+English docs, deploy to `zone.omeluvo.online` |
 
@@ -205,5 +212,5 @@ without a VPS; fake-daemon + live API/agent E2E pass).
 
 1. Verify on a real VPS with Docker: agent join → WordPress + n8n boot →
    domain HTTPS via Caddy → PostgreSQL app. This is the Phase 2 gate.
-2. Phase 3: file manager, web terminal, backups, monitoring/alerts.
+2. Phase 4: billing (bKash/Nagad + Stripe) + admin completion.
 3. Hosted `install-agent.sh` + supported-OS list.

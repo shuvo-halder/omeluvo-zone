@@ -70,12 +70,13 @@ type ServerSpec struct {
 
 // AgentCommand is an API -> agent message.
 type AgentCommand struct {
-	Type      string       `json:"type"`
-	CommandID string       `json:"command_id"`
-	Action    string       `json:"action"`
-	Server    ServerSpec   `json:"server"`
-	Input     string       `json:"input,omitempty"`
-	Routes    []ProxyRoute `json:"routes,omitempty"` // proxy_sync only
+	Type      string          `json:"type"`
+	CommandID string          `json:"command_id"`
+	Action    string          `json:"action"`
+	Server    ServerSpec      `json:"server"`
+	Input     string          `json:"input,omitempty"`
+	Routes    []ProxyRoute    `json:"routes,omitempty"`  // proxy_sync only
+	Payload   json.RawMessage `json:"payload,omitempty"` // Phase 3 action params
 }
 
 // ServerStats is a point-in-time container resource snapshot.
@@ -90,20 +91,39 @@ type ServerStats struct {
 
 // AgentMessage is an agent -> API message.
 type AgentMessage struct {
-	Type         string         `json:"type"`
-	Event        string         `json:"event,omitempty"`
-	AgentVersion string         `json:"agent_version,omitempty"`
-	Capacity     store.Capacity `json:"capacity,omitempty"`
-	ServerID     string         `json:"server_id,omitempty"`
-	Status       string         `json:"status,omitempty"`
-	ContainerID  string         `json:"container_id,omitempty"`
-	Line         string         `json:"line,omitempty"`
-	Stats        *ServerStats   `json:"stats,omitempty"`
-	CommandID    string         `json:"command_id,omitempty"`
-	OK           *bool          `json:"ok,omitempty"`
-	Error        string         `json:"error,omitempty"`
-	Domain       string         `json:"domain,omitempty"`
-	ProxyStatus  string         `json:"proxy_status,omitempty"`
+	Type         string          `json:"type"`
+	Event        string          `json:"event,omitempty"`
+	AgentVersion string          `json:"agent_version,omitempty"`
+	Capacity     store.Capacity  `json:"capacity,omitempty"`
+	ServerID     string          `json:"server_id,omitempty"`
+	Status       string          `json:"status,omitempty"`
+	ContainerID  string          `json:"container_id,omitempty"`
+	Line         string          `json:"line,omitempty"`
+	Stats        *ServerStats    `json:"stats,omitempty"`
+	CommandID    string          `json:"command_id,omitempty"`
+	OK           *bool           `json:"ok,omitempty"`
+	Error        string          `json:"error,omitempty"`
+	Domain       string          `json:"domain,omitempty"`
+	ProxyStatus  string          `json:"proxy_status,omitempty"`
+	Data         json.RawMessage `json:"data,omitempty"`
+	DataB64      string          `json:"data_b64,omitempty"`
+	SessionID    string          `json:"session_id,omitempty"`
+	Metrics      *HostMetrics    `json:"metrics,omitempty"`
+	AppMetrics   []AppMetric     `json:"app_metrics,omitempty"`
+}
+
+// HostMetrics mirrors the agent sysinfo sample.
+type HostMetrics struct {
+	CPUPercent    float64 `json:"cpu_percent"`
+	MemoryPercent float64 `json:"memory_percent"`
+	MemoryUsedMB  float64 `json:"memory_used_mb"`
+	DiskPercent   float64 `json:"disk_percent"`
+}
+
+// AppMetric is one app stats sample from a heartbeat.
+type AppMetric struct {
+	ServerID string      `json:"server_id"`
+	Stats    ServerStats `json:"stats"`
 }
 
 type agentConn struct {
@@ -133,17 +153,21 @@ func (c *consoleSub) send(v any) {
 
 // Hub tracks connected agents, console subscribers and last-known stats.
 type Hub struct {
-	mu     sync.RWMutex
-	agents map[string]*agentConn // nodeID -> conn
-	subs   map[string]map[*consoleSub]bool
-	stats  map[string]ServerStats
+	mu       sync.RWMutex
+	agents   map[string]*agentConn // nodeID -> conn
+	subs     map[string]map[*consoleSub]bool
+	stats    map[string]ServerStats
+	pending  map[string]chan AgentMessage // commandID -> waiter (Phase 3)
+	termSubs map[string]*consoleSub       // terminal sessionID -> browser
 }
 
 func NewHub() *Hub {
 	return &Hub{
-		agents: map[string]*agentConn{},
-		subs:   map[string]map[*consoleSub]bool{},
-		stats:  map[string]ServerStats{},
+		agents:   map[string]*agentConn{},
+		subs:     map[string]map[*consoleSub]bool{},
+		stats:    map[string]ServerStats{},
+		pending:  map[string]chan AgentMessage{},
+		termSubs: map[string]*consoleSub{},
 	}
 }
 
@@ -168,6 +192,32 @@ func (h *Hub) SendCommand(nodeID string, cmd AgentCommand) bool {
 		cmd.CommandID = auth.NewID()
 	}
 	return conn.send(cmd) == nil
+}
+
+// SendRequest sends a command and waits for its command_result.
+// Returns (result, delivered, timedOut).
+func (h *Hub) SendRequest(nodeID string, cmd AgentCommand, timeout time.Duration) (AgentMessage, bool, bool) {
+	if cmd.CommandID == "" {
+		cmd.CommandID = auth.NewID()
+	}
+	ch := make(chan AgentMessage, 1)
+	h.mu.Lock()
+	h.pending[cmd.CommandID] = ch
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(h.pending, cmd.CommandID)
+		h.mu.Unlock()
+	}()
+	if !h.SendCommand(nodeID, cmd) {
+		return AgentMessage{}, false, false
+	}
+	select {
+	case msg := <-ch:
+		return msg, true, false
+	case <-time.After(timeout):
+		return AgentMessage{}, true, true
+	}
 }
 
 // LastStats returns the most recent stats snapshot for a server.
@@ -239,7 +289,7 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		s.logger.Printf("agent disconnected node=%s", node.ID)
 	}()
 
-	ws.SetReadLimit(1 << 20)
+	ws.SetReadLimit(96 << 20)
 	_ = ws.SetReadDeadline(time.Now().Add(60 * time.Second))
 	ws.SetPongHandler(func(string) error {
 		return ws.SetReadDeadline(time.Now().Add(60 * time.Second))
@@ -272,7 +322,31 @@ func (s *Server) handleAgentMessage(node store.Node, msg AgentMessage) {
 	switch msg.Type {
 	case "hello", "heartbeat":
 		_ = s.store.UpdateNodeHeartbeat(node.ID, strings.TrimSpace(msg.AgentVersion), msg.Capacity, now)
+		s.ingestMetrics(node, msg, now)
 	case "event":
+		if msg.Event == "terminal_data" || msg.Event == "terminal_closed" {
+			s.hub.mu.RLock()
+			sub := s.hub.termSubs[msg.SessionID]
+			s.hub.mu.RUnlock()
+			if sub != nil {
+				sub.send(msg)
+			}
+			return
+		}
+		if msg.Event == "command_result" && msg.CommandID != "" {
+			s.hub.mu.RLock()
+			ch := s.hub.pending[msg.CommandID]
+			s.hub.mu.RUnlock()
+			if ch != nil {
+				select {
+				case ch <- msg:
+				default:
+				}
+				if msg.Status == "" {
+					return // Phase 3 request/response: no status side effects
+				}
+			}
+		}
 		if msg.Event == "proxy_result" && msg.Domain != "" && msg.ProxyStatus != "" {
 			_ = s.store.SetDomainStatus(node.ID, msg.Domain, msg.ProxyStatus)
 		}
@@ -287,6 +361,11 @@ func (s *Server) handleAgentMessage(node store.Node, msg AgentMessage) {
 		}
 		switch msg.Event {
 		case "status", "command_result":
+			if (msg.Status == store.ServerStatusOffline || msg.Status == store.ServerStatusError) &&
+				srv.Status == store.ServerStatusOnline {
+				go s.fireAlert(srv.OwnerID, node.ID, srv.ID, "app_down",
+					"App "+srv.Name+" went "+msg.Status+".", false)
+			}
 			if msg.Status != "" {
 				_ = s.store.UpdateServerState(msg.ServerID, msg.Status, msg.ContainerID)
 			} else if msg.ContainerID != "" {

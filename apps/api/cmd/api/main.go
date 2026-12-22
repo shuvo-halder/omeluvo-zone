@@ -71,6 +71,7 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	server.StartBackground(ctx) // Phase 3 scheduler: backups, cron, alerts
 
 	errCh := make(chan error, 1)
 	go func() {

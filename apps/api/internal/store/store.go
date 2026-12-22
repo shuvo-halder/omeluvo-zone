@@ -41,6 +41,7 @@ type Plan struct {
 	NodeLimit     int    `json:"node_limit"`
 	ServerLimit   int    `json:"server_limit"`
 	SubuserLimit  int    `json:"subuser_limit"`
+	BackupLimit   int    `json:"backup_limit"`
 	PriceUSDCents int    `json:"price_usd_cents"`
 	PriceBDTPaisa int    `json:"price_bdt_paisa"`
 }
@@ -172,6 +173,37 @@ type Store interface {
 	DeleteDomain(serverID, hostname string) error
 	SetDomainStatus(nodeID, hostname, status string) error
 
+	// Phase 3: backups / metrics / alerts / cron
+	CreateBackup(b Backup) error
+	BackupByID(id string) (Backup, bool)
+	ListBackupsByServer(serverID string) []Backup
+	UpdateBackup(b Backup) error
+	DeleteBackup(id string) error
+	CreateBackupSchedule(v BackupSchedule) error
+	ListBackupSchedulesByServer(serverID string) []BackupSchedule
+	ListDueBackupSchedules(now time.Time) []BackupSchedule
+	UpdateBackupSchedule(v BackupSchedule) error
+	DeleteBackupSchedule(id, ownerID string) error
+	StorageSettingsByOwner(ownerID string) (StorageSettings, bool)
+	UpsertStorageSettings(v StorageSettings) error
+	AddMetric(m Metric)
+	ListMetrics(nodeID, serverID string, since time.Time, limit int) []Metric
+	PruneMetrics(before time.Time)
+	ListAllNodes() []Node
+	AlertSettingsByOwner(ownerID string) (AlertSettings, bool)
+	UpsertAlertSettings(v AlertSettings) error
+	AddAlert(a Alert)
+	ListAlertsByOwner(ownerID string, limit int) []Alert
+	LastAlertAt(ownerID, kind, serverID, nodeID string) (time.Time, bool)
+	CreateCronJob(v CronJob) error
+	ListCronJobsByServer(serverID string) []CronJob
+	ListDueCronJobs(now time.Time) []CronJob
+	UpdateCronJob(v CronJob) error
+	DeleteCronJob(id, ownerID string) error
+	AddCronRun(r CronRun)
+	UpdateCronRun(r CronRun)
+	ListCronRuns(jobID string, limit int) []CronRun
+
 	// Aggregates for the admin overview.
 	Counts() (users, nodesTotal, nodesOnline, servers int)
 
@@ -183,27 +215,35 @@ type Store interface {
 // SeedPlans returns the Phase 0 freemium tiers. BDT prices are drafts.
 func SeedPlans() []Plan {
 	return []Plan{
-		{Slug: "free", Name: "Free", NodeLimit: 1, ServerLimit: 3, SubuserLimit: 2, PriceUSDCents: 0, PriceBDTPaisa: 0},
-		{Slug: "pro", Name: "Pro", NodeLimit: 3, ServerLimit: 15, SubuserLimit: 10, PriceUSDCents: 499, PriceBDTPaisa: 59900},
-		{Slug: "team", Name: "Team", NodeLimit: 10, ServerLimit: 50, SubuserLimit: 50, PriceUSDCents: 1299, PriceBDTPaisa: 149900},
+		{Slug: "free", Name: "Free", NodeLimit: 1, ServerLimit: 3, SubuserLimit: 2, BackupLimit: 3, PriceUSDCents: 0, PriceBDTPaisa: 0},
+		{Slug: "pro", Name: "Pro", NodeLimit: 3, ServerLimit: 15, SubuserLimit: 10, BackupLimit: 10, PriceUSDCents: 499, PriceBDTPaisa: 59900},
+		{Slug: "team", Name: "Team", NodeLimit: 10, ServerLimit: 50, SubuserLimit: 50, BackupLimit: 30, PriceUSDCents: 1299, PriceBDTPaisa: 149900},
 	}
 }
 
 // MemoryStore is a concurrency-safe in-memory Store. Data is lost on
 // restart; that is acceptable for Phase 0 and replaced by Postgres later.
 type MemoryStore struct {
-	mu           sync.RWMutex
-	plans        []Plan
-	usersByID    map[string]User
-	userIDByMail map[string]string
-	sessions     map[string]Session // by token hash
-	nodesByID    map[string]Node
-	nodeIDByHash map[string]string    // agent token hash -> node ID
-	joinTokens   map[string]JoinToken // by token hash
-	templates    []Template
-	serversByID  map[string]Server
-	domainsByID  map[string]Domain
-	audit        []AuditEntry
+	mu              sync.RWMutex
+	plans           []Plan
+	usersByID       map[string]User
+	userIDByMail    map[string]string
+	sessions        map[string]Session // by token hash
+	nodesByID       map[string]Node
+	nodeIDByHash    map[string]string    // agent token hash -> node ID
+	joinTokens      map[string]JoinToken // by token hash
+	templates       []Template
+	serversByID     map[string]Server
+	domainsByID     map[string]Domain
+	audit           []AuditEntry
+	backupsByID     map[string]Backup
+	backupSchedByID map[string]BackupSchedule
+	storageByOwner  map[string]StorageSettings
+	metrics         []Metric
+	alertSetByOwner map[string]AlertSettings
+	alerts          []Alert
+	cronByID        map[string]CronJob
+	cronRuns        []CronRun
 }
 
 // NewMemoryStore returns an empty store with the freemium plans seeded.

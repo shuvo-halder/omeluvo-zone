@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import "./globals.css";
+import "@xterm/xterm/css/xterm.css";
 
 export const metadata: Metadata = {
   title: {
@@ -8,7 +9,7 @@ export const metadata: Metadata = {
     template: "%s · Omeluvo Zone",
   },
   description:
-    "Omeluvo Zone panel — connect your own server and run game servers from one place.",
+    "Omeluvo Zone panel — connect your own VPS and run apps, websites and databases from one place.",
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {

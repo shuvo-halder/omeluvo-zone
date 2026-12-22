@@ -1,6 +1,7 @@
 "use client";
 
 import { useAuth } from "@/lib/auth-context";
+import SettingsPhase3 from "@/components/SettingsPhase3";
 
 export default function SettingsPage() {
   const { user, plan } = useAuth();
@@ -68,6 +69,8 @@ export default function SettingsPage() {
           Create API key — Phase 2
         </button>
       </section>
+
+      <SettingsPhase3 />
     </>
   );
 }

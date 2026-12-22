@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // Embedded migration copies must stay byte-identical to db/migrations.
@@ -65,5 +66,19 @@ func TestPostgresStoreLive(t *testing.T) {
 	}
 	if mc, ok := st.TemplateBySlug("minecraft-java"); !ok || mc.Active {
 		t.Fatalf("minecraft must be inactive after 0003: %+v %v", mc, ok)
+	}
+	// Phase 3 (0004): plan backup limits seeded.
+	free, ok := st.PlanBySlug("free")
+	if !ok || free.BackupLimit != 3 {
+		t.Fatalf("free backup_limit=%d want 3", free.BackupLimit)
+	}
+	// Phase 3 tables round-trip (metrics + alerts need only a user/node FK
+	// chain, so exercise the empty-list paths + prune).
+	st.PruneMetrics(time.Now().UTC())
+	if got := st.ListMetrics("00000000-0000-4000-8000-000000000099", "", time.Now().Add(-time.Hour), 10); len(got) != 0 {
+		t.Fatalf("metrics for unknown node: %v", got)
+	}
+	if _, found := st.LastAlertAt("00000000-0000-4000-8000-000000000099", "test", "", ""); found {
+		t.Fatal("unexpected alert")
 	}
 }
