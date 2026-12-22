@@ -1,0 +1,117 @@
+// Package client talks to the Omeluvo Zone panel API on behalf of the agent.
+package client
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/omeluvo-zone/agent/internal/sysinfo"
+)
+
+// Client is a panel API client.
+type Client struct {
+	PanelURL string
+	HTTP     *http.Client
+}
+
+// New returns a Client for the given panel base URL (no trailing slash).
+func New(panelURL string) *Client {
+	return &Client{
+		PanelURL: strings.TrimRight(panelURL, "/"),
+		HTTP:     &http.Client{Timeout: 30 * time.Second},
+	}
+}
+
+// HTTPError is a non-2xx panel response.
+type HTTPError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("panel returned %d: %s", e.StatusCode, e.Body)
+}
+
+// RegisterRequest is POST /api/v1/agent/register.
+type RegisterRequest struct {
+	JoinToken    string           `json:"join_token"`
+	Hostname     string           `json:"hostname"`
+	OS           string           `json:"os"`
+	Arch         string           `json:"arch"`
+	AgentVersion string           `json:"agent_version"`
+	Capacity     sysinfo.Capacity `json:"capacity"`
+}
+
+// RegisterResponse carries the node ID and the one-time agent credential.
+type RegisterResponse struct {
+	NodeID                   string `json:"node_id"`
+	AgentToken               string `json:"agent_token"`
+	HeartbeatIntervalSeconds int    `json:"heartbeat_interval_seconds"`
+}
+
+// HeartbeatRequest is POST /api/v1/agent/heartbeat.
+type HeartbeatRequest struct {
+	AgentVersion string           `json:"agent_version"`
+	Capacity     sysinfo.Capacity `json:"capacity"`
+}
+
+// HeartbeatResponse is the panel's heartbeat acknowledgement.
+type HeartbeatResponse struct {
+	OK         bool   `json:"ok"`
+	ServerTime string `json:"server_time"`
+}
+
+// Register exchanges a single-use join token for a node ID + agent token.
+func (c *Client) Register(ctx context.Context, req RegisterRequest) (RegisterResponse, error) {
+	var out RegisterResponse
+	err := c.postJSON(ctx, "/api/v1/agent/register", "", req, &out)
+	return out, err
+}
+
+// Heartbeat reports liveness and current capacity using the agent token.
+func (c *Client) Heartbeat(ctx context.Context, agentToken string, req HeartbeatRequest) (HeartbeatResponse, error) {
+	var out HeartbeatResponse
+	err := c.postJSON(ctx, "/api/v1/agent/heartbeat", agentToken, req, &out)
+	return out, err
+}
+
+func (c *Client) postJSON(ctx context.Context, path, bearer string, in, out any) error {
+	payload, err := json.Marshal(in)
+	if err != nil {
+		return fmt.Errorf("encode request: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.PanelURL+path, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("build request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if bearer != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+bearer)
+	}
+
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("panel request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("read panel response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &HTTPError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(body))}
+	}
+	if out != nil && len(body) > 0 {
+		if err := json.Unmarshal(body, out); err != nil {
+			return fmt.Errorf("decode panel response: %w", err)
+		}
+	}
+	return nil
+}

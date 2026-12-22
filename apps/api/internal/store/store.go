@@ -1,0 +1,395 @@
+// Package store defines the persistence interface for the Omeluvo Zone API
+// plus an in-memory implementation used in Phase 0. A PostgreSQL-backed
+// implementation lands in Phase 1 behind the same interface.
+//
+// Secrets are never stored in plaintext: password hashes come from
+// internal/auth, and session / join / agent tokens are stored only as
+// SHA-256 hashes.
+package store
+
+import (
+	"errors"
+	"sort"
+	"sync"
+	"time"
+)
+
+// Roles.
+const (
+	RoleCustomer = "customer"
+	RoleAdmin    = "admin"
+)
+
+// Node statuses.
+const (
+	NodeStatusOnline  = "online"
+	NodeStatusOffline = "offline"
+)
+
+// Errors returned by Store implementations.
+var (
+	ErrEmailTaken       = errors.New("email already taken")
+	ErrInvalidJoinToken = errors.New("invalid join token")
+	ErrNotFound         = errors.New("not found")
+)
+
+// Plan is a freemium subscription tier.
+type Plan struct {
+	Slug          string `json:"slug"`
+	Name          string `json:"name"`
+	NodeLimit     int    `json:"node_limit"`
+	ServerLimit   int    `json:"server_limit"`
+	SubuserLimit  int    `json:"subuser_limit"`
+	PriceUSDCents int    `json:"price_usd_cents"`
+	PriceBDTPaisa int    `json:"price_bdt_paisa"`
+}
+
+// User is a panel account. PasswordHash is an encoded PBKDF2 hash.
+type User struct {
+	ID           string
+	Email        string
+	Name         string
+	PasswordHash string
+	Role         string
+	PlanSlug     string
+	CreatedAt    time.Time
+}
+
+// Session is a login session. TokenHash is the SHA-256 hash of the bearer
+// token handed to the client.
+type Session struct {
+	ID        string
+	UserID    string
+	TokenHash string
+	CreatedAt time.Time
+	ExpiresAt time.Time
+	Revoked   bool
+}
+
+// Capacity describes a node's hardware as reported by the agent.
+type Capacity struct {
+	CPUCores int   `json:"cpu_cores"`
+	MemoryMB int64 `json:"memory_mb"`
+	DiskMB   int64 `json:"disk_mb"`
+}
+
+// Node is a customer-owned VPS connected via the agent (BYOS).
+// AgentTokenHash is the SHA-256 hash of the agent credential.
+type Node struct {
+	ID              string
+	OwnerID         string
+	Name            string
+	Status          string
+	Hostname        string
+	OS              string
+	Arch            string
+	AgentVersion    string
+	Capacity        Capacity
+	AgentTokenHash  string
+	LastHeartbeatAt *time.Time
+	CreatedAt       time.Time
+}
+
+// JoinToken is a single-use, expiring, account-bound token that lets one
+// agent register one node for its owner. TokenHash is the SHA-256 hash of
+// the plaintext token shown once to the customer.
+type JoinToken struct {
+	ID        string
+	OwnerID   string
+	NodeName  string
+	TokenHash string
+	CreatedAt time.Time
+	ExpiresAt time.Time
+	UsedAt    *time.Time
+}
+
+// AuditEntry records a security-relevant event (register, login, node join,
+// agent register, ...). Phase 0 keeps these in memory only.
+type AuditEntry struct {
+	ID        string
+	ActorID   string // user ID, or "" when unknown
+	Action    string
+	Detail    string
+	CreatedAt time.Time
+}
+
+// Store is the persistence contract used by the HTTP layer.
+type Store interface {
+	// Plans
+	Plans() []Plan
+	PlanBySlug(slug string) (Plan, bool)
+
+	// Users
+	CreateUser(u User) error // ErrEmailTaken on duplicate email
+	UserByEmail(email string) (User, bool)
+	UserByID(id string) (User, bool)
+	ListUsers() []User
+
+	// Sessions
+	CreateSession(s Session) error
+	SessionByTokenHash(hash string) (Session, bool)
+	RevokeSessionByTokenHash(hash string) error
+
+	// Nodes
+	CountNodesByOwner(ownerID string) int
+	ListNodesByOwner(ownerID string) []Node
+	CreateNode(n Node) error
+	NodeByAgentTokenHash(hash string) (Node, bool)
+	UpdateNodeHeartbeat(nodeID, agentVersion string, capacity Capacity, now time.Time) error
+
+	// Join tokens
+	CreateJoinToken(t JoinToken) error
+	// ConsumeJoinToken atomically validates (exists, unused, unexpired at
+	// now) and marks the token used. ErrInvalidJoinToken otherwise.
+	ConsumeJoinToken(tokenHash string, now time.Time) (JoinToken, error)
+
+	// Aggregates for the admin overview.
+	Counts() (users, nodesTotal, nodesOnline, servers int)
+
+	// Audit
+	AddAudit(e AuditEntry)
+	AuditEntries() []AuditEntry
+}
+
+// SeedPlans returns the Phase 0 freemium tiers. BDT prices are drafts.
+func SeedPlans() []Plan {
+	return []Plan{
+		{Slug: "free", Name: "Free", NodeLimit: 1, ServerLimit: 3, SubuserLimit: 2, PriceUSDCents: 0, PriceBDTPaisa: 0},
+		{Slug: "pro", Name: "Pro", NodeLimit: 3, ServerLimit: 15, SubuserLimit: 10, PriceUSDCents: 499, PriceBDTPaisa: 59900},
+		{Slug: "team", Name: "Team", NodeLimit: 10, ServerLimit: 50, SubuserLimit: 50, PriceUSDCents: 1299, PriceBDTPaisa: 149900},
+	}
+}
+
+// MemoryStore is a concurrency-safe in-memory Store. Data is lost on
+// restart; that is acceptable for Phase 0 and replaced by Postgres later.
+type MemoryStore struct {
+	mu           sync.RWMutex
+	plans        []Plan
+	usersByID    map[string]User
+	userIDByMail map[string]string
+	sessions     map[string]Session // by token hash
+	nodesByID    map[string]Node
+	nodeIDByHash map[string]string    // agent token hash -> node ID
+	joinTokens   map[string]JoinToken // by token hash
+	audit        []AuditEntry
+}
+
+// NewMemoryStore returns an empty store with the freemium plans seeded.
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		plans:        SeedPlans(),
+		usersByID:    make(map[string]User),
+		userIDByMail: make(map[string]string),
+		sessions:     make(map[string]Session),
+		nodesByID:    make(map[string]Node),
+		nodeIDByHash: make(map[string]string),
+		joinTokens:   make(map[string]JoinToken),
+	}
+}
+
+func (s *MemoryStore) Plans() []Plan {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]Plan, len(s.plans))
+	copy(out, s.plans)
+	return out
+}
+
+func (s *MemoryStore) PlanBySlug(slug string) (Plan, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, p := range s.plans {
+		if p.Slug == slug {
+			return p, true
+		}
+	}
+	return Plan{}, false
+}
+
+func (s *MemoryStore) CreateUser(u User) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.userIDByMail[u.Email]; exists {
+		return ErrEmailTaken
+	}
+	s.usersByID[u.ID] = u
+	s.userIDByMail[u.Email] = u.ID
+	return nil
+}
+
+func (s *MemoryStore) UserByEmail(email string) (User, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	id, ok := s.userIDByMail[email]
+	if !ok {
+		return User{}, false
+	}
+	u, ok := s.usersByID[id]
+	return u, ok
+}
+
+func (s *MemoryStore) UserByID(id string) (User, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	u, ok := s.usersByID[id]
+	return u, ok
+}
+
+func (s *MemoryStore) ListUsers() []User {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]User, 0, len(s.usersByID))
+	for _, u := range s.usersByID {
+		out = append(out, u)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out
+}
+
+func (s *MemoryStore) CreateSession(sess Session) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessions[sess.TokenHash] = sess
+	return nil
+}
+
+func (s *MemoryStore) SessionByTokenHash(hash string) (Session, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	sess, ok := s.sessions[hash]
+	return sess, ok
+}
+
+func (s *MemoryStore) RevokeSessionByTokenHash(hash string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess, ok := s.sessions[hash]
+	if !ok {
+		return ErrNotFound
+	}
+	sess.Revoked = true
+	s.sessions[hash] = sess
+	return nil
+}
+
+func (s *MemoryStore) CountNodesByOwner(ownerID string) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := 0
+	for _, node := range s.nodesByID {
+		if node.OwnerID == ownerID {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *MemoryStore) ListNodesByOwner(ownerID string) []Node {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]Node, 0)
+	for _, node := range s.nodesByID {
+		if node.OwnerID == ownerID {
+			out = append(out, node)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out
+}
+
+func (s *MemoryStore) CreateNode(n Node) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nodesByID[n.ID] = n
+	if n.AgentTokenHash != "" {
+		s.nodeIDByHash[n.AgentTokenHash] = n.ID
+	}
+	return nil
+}
+
+func (s *MemoryStore) NodeByAgentTokenHash(hash string) (Node, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	id, ok := s.nodeIDByHash[hash]
+	if !ok {
+		return Node{}, false
+	}
+	n, ok := s.nodesByID[id]
+	return n, ok
+}
+
+func (s *MemoryStore) UpdateNodeHeartbeat(nodeID, agentVersion string, capacity Capacity, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodesByID[nodeID]
+	if !ok {
+		return ErrNotFound
+	}
+	if agentVersion != "" {
+		n.AgentVersion = agentVersion
+	}
+	// Only overwrite capacity fields the agent actually reported, so a
+	// best-effort zero from an unsupported platform cannot erase good data.
+	if capacity.CPUCores > 0 {
+		n.Capacity.CPUCores = capacity.CPUCores
+	}
+	if capacity.MemoryMB > 0 {
+		n.Capacity.MemoryMB = capacity.MemoryMB
+	}
+	if capacity.DiskMB > 0 {
+		n.Capacity.DiskMB = capacity.DiskMB
+	}
+	n.Status = NodeStatusOnline
+	heartbeat := now
+	n.LastHeartbeatAt = &heartbeat
+	s.nodesByID[nodeID] = n
+	return nil
+}
+
+func (s *MemoryStore) CreateJoinToken(t JoinToken) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.joinTokens[t.TokenHash] = t
+	return nil
+}
+
+func (s *MemoryStore) ConsumeJoinToken(tokenHash string, now time.Time) (JoinToken, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.joinTokens[tokenHash]
+	if !ok || t.UsedAt != nil || !now.Before(t.ExpiresAt) {
+		return JoinToken{}, ErrInvalidJoinToken
+	}
+	used := now
+	t.UsedAt = &used
+	s.joinTokens[tokenHash] = t
+	return t, nil
+}
+
+func (s *MemoryStore) Counts() (users, nodesTotal, nodesOnline, servers int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	users = len(s.usersByID)
+	nodesTotal = len(s.nodesByID)
+	for _, n := range s.nodesByID {
+		if n.Status == NodeStatusOnline {
+			nodesOnline++
+		}
+	}
+	servers = 0 // Phase 0: no game servers yet.
+	return users, nodesTotal, nodesOnline, servers
+}
+
+func (s *MemoryStore) AddAudit(e AuditEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.audit = append(s.audit, e)
+}
+
+func (s *MemoryStore) AuditEntries() []AuditEntry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]AuditEntry, len(s.audit))
+	copy(out, s.audit)
+	return out
+}

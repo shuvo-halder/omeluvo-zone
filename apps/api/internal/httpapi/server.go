@@ -1,0 +1,228 @@
+// Package httpapi exposes the Omeluvo Zone JSON API.
+//
+// Auth: "Authorization: Bearer <token>" or the "oz_session" cookie for
+// users; "Authorization: Bearer <agent_token>" for agents. All errors use
+// the shape {"error":{"code":"...","message":"..."}}.
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/omeluvo-zone/api/internal/auth"
+	"github.com/omeluvo-zone/api/internal/config"
+	"github.com/omeluvo-zone/api/internal/store"
+)
+
+// Version is reported by /healthz.
+const Version = "0.1.0"
+
+const sessionCookieName = "oz_session"
+
+// Server wires configuration and storage to HTTP handlers.
+type Server struct {
+	cfg    config.Config
+	store  store.Store
+	logger *log.Logger
+	mux    *http.ServeMux
+}
+
+// New builds a Server with all Phase 0 routes registered.
+func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
+	if logger == nil {
+		logger = log.Default()
+	}
+	s := &Server{cfg: cfg, store: st, logger: logger, mux: http.NewServeMux()}
+
+	s.mux.HandleFunc("GET /healthz", s.handleHealth)
+
+	s.mux.HandleFunc("POST /api/v1/auth/register", s.handleRegister)
+	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+
+	s.mux.HandleFunc("GET /api/v1/me", s.handleMe)
+	s.mux.HandleFunc("GET /api/v1/plans", s.handlePlans)
+	s.mux.HandleFunc("GET /api/v1/nodes", s.handleListNodes)
+	s.mux.HandleFunc("POST /api/v1/nodes/join-token", s.handleCreateJoinToken)
+	s.mux.HandleFunc("GET /api/v1/servers", s.handleListServers)
+
+	s.mux.HandleFunc("POST /api/v1/agent/register", s.handleAgentRegister)
+	s.mux.HandleFunc("POST /api/v1/agent/heartbeat", s.handleAgentHeartbeat)
+
+	s.mux.HandleFunc("GET /api/v1/admin/overview", s.handleAdminOverview)
+	s.mux.HandleFunc("GET /api/v1/admin/users", s.handleAdminUsers)
+
+	return s
+}
+
+// Handler returns the full middleware chain: request logging + CORS.
+func (s *Server) Handler() http.Handler {
+	return s.withLogging(s.withCORS(s.mux))
+}
+
+// --- middleware -----------------------------------------------------------
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (s *Server) withLogging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		s.logger.Printf("%s %s %d %s", r.Method, r.URL.Path, rec.status, time.Since(start).Round(time.Millisecond))
+	})
+}
+
+func (s *Server) withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && origin == s.cfg.WebOrigin {
+			h := w.Header()
+			h.Set("Access-Control-Allow-Origin", origin)
+			h.Set("Access-Control-Allow-Credentials", "true")
+			h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			h.Add("Vary", "Origin")
+			h.Add("Vary", "Access-Control-Request-Headers")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// --- helpers --------------------------------------------------------------
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, map[string]any{
+		"error": map[string]any{"code": code, "message": message},
+	})
+}
+
+// decodeJSON reads a JSON request body (capped at 1 MiB). An empty body is
+// treated as {} so handlers with all-optional fields still work.
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return true
+		}
+		writeError(w, http.StatusBadRequest, "invalid_json", "Request body must be valid JSON.")
+		return false
+	}
+	return true
+}
+
+func bearerToken(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	if len(h) > 7 && strings.EqualFold(h[:7], "Bearer ") {
+		return strings.TrimSpace(h[7:])
+	}
+	return ""
+}
+
+// sessionToken extracts the user session token from the Authorization
+// header first, then the oz_session cookie.
+func sessionToken(r *http.Request) string {
+	if t := bearerToken(r); t != "" {
+		return t
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil {
+		return c.Value
+	}
+	return ""
+}
+
+// authenticate resolves the current user or writes a 401 and returns false.
+func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (store.User, bool) {
+	token := sessionToken(r)
+	if token == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required.")
+		return store.User{}, false
+	}
+	sess, ok := s.store.SessionByTokenHash(auth.HashToken(token))
+	if !ok || sess.Revoked || !time.Now().UTC().Before(sess.ExpiresAt) {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "Session is invalid or expired.")
+		return store.User{}, false
+	}
+	user, ok := s.store.UserByID(sess.UserID)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "Session is invalid or expired.")
+		return store.User{}, false
+	}
+	return user, true
+}
+
+// requireAdmin authenticates and additionally requires the admin role.
+func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) (store.User, bool) {
+	user, ok := s.authenticate(w, r)
+	if !ok {
+		return store.User{}, false
+	}
+	if user.Role != store.RoleAdmin {
+		writeError(w, http.StatusForbidden, "forbidden", "Admin access required.")
+		return store.User{}, false
+	}
+	return user, true
+}
+
+func (s *Server) audit(actorID, action, detail string) {
+	s.store.AddAudit(store.AuditEntry{
+		ID:        auth.NewID(),
+		ActorID:   actorID,
+		Action:    action,
+		Detail:    detail,
+		CreatedAt: time.Now().UTC(),
+	})
+}
+
+// issueSession creates a session for user, sets the cookie, and returns the
+// plaintext token (only its hash is stored).
+func (s *Server) issueSession(w http.ResponseWriter, user store.User) (string, error) {
+	token, err := auth.GenerateToken()
+	if err != nil {
+		return "", err
+	}
+	now := time.Now().UTC()
+	if err := s.store.CreateSession(store.Session{
+		ID:        auth.NewID(),
+		UserID:    user.ID,
+		TokenHash: auth.HashToken(token),
+		CreatedAt: now,
+		ExpiresAt: now.Add(s.cfg.SessionTTL),
+	}); err != nil {
+		return "", err
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Expires:  now.Add(s.cfg.SessionTTL),
+		MaxAge:   int(s.cfg.SessionTTL.Seconds()),
+	})
+	return token, nil
+}

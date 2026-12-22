@@ -1,0 +1,60 @@
+// Package config loads API configuration from environment variables.
+package config
+
+import (
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config holds all runtime configuration for the API server.
+type Config struct {
+	Port           string
+	WebOrigin      string
+	AdminEmail     string
+	AdminPassword  string
+	SessionTTL     time.Duration
+	JoinTokenTTL   time.Duration
+	PanelPublicURL string
+}
+
+// Load reads configuration from the environment, applying defaults:
+//
+//	PORT                   (default "8080")
+//	WEB_ORIGIN             (default "http://localhost:3000")
+//	ADMIN_EMAIL            (seed admin when set together with ADMIN_PASSWORD)
+//	ADMIN_PASSWORD
+//	SESSION_TTL_HOURS      (default 168)
+//	JOIN_TOKEN_TTL_MINUTES (default 30)
+//	PANEL_PUBLIC_URL       (default "http://localhost:8080")
+func Load() Config {
+	return Config{
+		Port:           envOr("PORT", "8080"),
+		WebOrigin:      strings.TrimRight(envOr("WEB_ORIGIN", "http://localhost:3000"), "/"),
+		AdminEmail:     strings.ToLower(strings.TrimSpace(os.Getenv("ADMIN_EMAIL"))),
+		AdminPassword:  os.Getenv("ADMIN_PASSWORD"),
+		SessionTTL:     time.Duration(envIntOr("SESSION_TTL_HOURS", 168)) * time.Hour,
+		JoinTokenTTL:   time.Duration(envIntOr("JOIN_TOKEN_TTL_MINUTES", 30)) * time.Minute,
+		PanelPublicURL: strings.TrimRight(envOr("PANEL_PUBLIC_URL", "http://localhost:8080"), "/"),
+	}
+}
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envIntOr(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
