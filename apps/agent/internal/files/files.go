@@ -1,0 +1,308 @@
+// Package files implements file-manager operations strictly confined to
+// one app volume directory. Every path is cleaned, joined under the root,
+// and symlink-checked so neither ".." nor a planted symlink can escape.
+package files
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	MaxTextBytes   = 1 << 20  // editor read/write limit
+	MaxUploadBytes = 50 << 20 // upload/download limit
+)
+
+var ErrEscape = errors.New("path escapes the app volume")
+
+// Entry is one directory listing row.
+type Entry struct {
+	Name    string    `json:"name"`
+	Path    string    `json:"path"` // volume-relative, slash separated
+	IsDir   bool      `json:"is_dir"`
+	Size    int64     `json:"size"`
+	Mode    string    `json:"mode"`
+	ModTime time.Time `json:"mod_time"`
+}
+
+// Root is a confined volume directory.
+type Root struct {
+	dir string // absolute, symlink-resolved
+}
+
+// Open resolves and validates the volume root.
+func Open(dir string) (*Root, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", dir)
+	}
+	return &Root{dir: abs}, nil
+}
+
+// Dir returns the resolved root (agent-internal use: backups).
+func (r *Root) Dir() string { return r.dir }
+
+// Resolve maps a panel-supplied relative path to an absolute path inside
+// the root, rejecting traversal and symlink escapes. The target need not
+// exist (writes), but every existing ancestor must stay inside.
+func (r *Root) Resolve(rel string) (string, error) {
+	rel = strings.TrimSpace(strings.ReplaceAll(rel, "\\", "/"))
+	rel = strings.TrimPrefix(rel, "/")
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == ".." {
+			return "", ErrEscape
+		}
+	}
+	clean := filepath.Clean("/" + rel) // leading / makes .. collapse at root
+	if clean == "/" {
+		return r.dir, nil
+	}
+	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	cur := r.dir
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return "", ErrEscape
+		}
+		next := filepath.Join(cur, part)
+		if info, err := os.Lstat(next); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			resolved, err := filepath.EvalSymlinks(next)
+			if err != nil || !r.inside(resolved) {
+				return "", ErrEscape
+			}
+			next = resolved
+		}
+		cur = next
+		_ = i
+	}
+	if !r.inside(cur) {
+		return "", ErrEscape
+	}
+	return cur, nil
+}
+
+func (r *Root) inside(p string) bool {
+	return p == r.dir || strings.HasPrefix(p, r.dir+string(os.PathSeparator))
+}
+
+// Rel returns the volume-relative slash path for display.
+func (r *Root) Rel(abs string) string {
+	rel, err := filepath.Rel(r.dir, abs)
+	if err != nil || rel == "." {
+		return ""
+	}
+	return filepath.ToSlash(rel)
+}
+
+// List returns sorted entries of a directory.
+func (r *Root) List(rel string) ([]Entry, error) {
+	dir, err := r.Resolve(rel)
+	if err != nil {
+		return nil, err
+	}
+	items, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Entry, 0, len(items))
+	for _, item := range items {
+		info, err := item.Info()
+		if err != nil {
+			continue
+		}
+		childRel := item.Name()
+		if base := strings.Trim(rel, "/"); base != "" {
+			childRel = base + "/" + item.Name()
+		}
+		out = append(out, Entry{
+			Name: item.Name(), Path: childRel, IsDir: item.IsDir(),
+			Size: info.Size(), Mode: info.Mode().Perm().String(), ModTime: info.ModTime().UTC(),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsDir != out[j].IsDir {
+			return out[i].IsDir
+		}
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	return out, nil
+}
+
+// ReadText reads a file for the editor (size-capped, must be valid UTF-8-ish).
+func (r *Root) ReadText(rel string) (string, error) {
+	p, err := r.Resolve(rel)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("path is a directory")
+	}
+	if info.Size() > MaxTextBytes {
+		return "", fmt.Errorf("file is %d bytes; editor limit is %d", info.Size(), MaxTextBytes)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return "", err
+	}
+	for _, b := range data {
+		if b == 0 {
+			return "", fmt.Errorf("binary file; use download instead")
+		}
+	}
+	return string(data), nil
+}
+
+// WriteText writes editor content (size-capped), preserving existing mode.
+func (r *Root) WriteText(rel, content string) error {
+	if len(content) > MaxTextBytes {
+		return fmt.Errorf("content exceeds editor limit %d", MaxTextBytes)
+	}
+	p, err := r.Resolve(rel)
+	if err != nil {
+		return err
+	}
+	mode := fs.FileMode(0o644)
+	if info, err := os.Stat(p); err == nil {
+		if info.IsDir() {
+			return fmt.Errorf("path is a directory")
+		}
+		mode = info.Mode().Perm()
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	// Re-resolve after MkdirAll so a raced symlink cannot redirect the write.
+	p, err = r.Resolve(rel)
+	if err != nil {
+		return err
+	}
+	tmp := p + ".oz-tmp"
+	if err := os.WriteFile(tmp, []byte(content), mode); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+// Upload writes raw bytes (size-capped by caller + here).
+func (r *Root) Upload(rel string, data []byte) error {
+	if len(data) > MaxUploadBytes {
+		return fmt.Errorf("upload exceeds %d bytes", MaxUploadBytes)
+	}
+	p, err := r.Resolve(rel)
+	if err != nil {
+		return err
+	}
+	if info, err := os.Stat(p); err == nil && info.IsDir() {
+		return fmt.Errorf("path is a directory")
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	p, err = r.Resolve(rel)
+	if err != nil {
+		return err
+	}
+	tmp := p + ".oz-tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+// Download reads raw bytes (size-capped).
+func (r *Root) Download(rel string) ([]byte, error) {
+	p, err := r.Resolve(rel)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("path is a directory")
+	}
+	if info.Size() > MaxUploadBytes {
+		return nil, fmt.Errorf("file exceeds download limit %d", MaxUploadBytes)
+	}
+	return io.ReadAll(io.LimitReader(f, MaxUploadBytes+1))
+}
+
+// Delete removes a file or directory tree (never the root itself).
+func (r *Root) Delete(rel string) error {
+	p, err := r.Resolve(rel)
+	if err != nil {
+		return err
+	}
+	if p == r.dir {
+		return fmt.Errorf("cannot delete the volume root")
+	}
+	return os.RemoveAll(p)
+}
+
+// Rename moves within the volume.
+func (r *Root) Rename(from, to string) error {
+	src, err := r.Resolve(from)
+	if err != nil {
+		return err
+	}
+	dst, err := r.Resolve(to)
+	if err != nil {
+		return err
+	}
+	if src == r.dir || dst == r.dir {
+		return fmt.Errorf("cannot rename the volume root")
+	}
+	if _, err := os.Lstat(dst); err == nil {
+		return fmt.Errorf("destination already exists")
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	dst, err = r.Resolve(to)
+	if err != nil {
+		return err
+	}
+	return os.Rename(src, dst)
+}
+
+// Mkdir creates a directory (parents included).
+func (r *Root) Mkdir(rel string) error {
+	p, err := r.Resolve(rel)
+	if err != nil {
+		return err
+	}
+	if p == r.dir {
+		return fmt.Errorf("already exists")
+	}
+	if err := os.MkdirAll(p, 0o755); err != nil {
+		return err
+	}
+	_, err = r.Resolve(rel)
+	return err
+}

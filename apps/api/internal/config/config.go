@@ -21,6 +21,14 @@ type Config struct {
 	TLSCertFile    string // optional: serve HTTPS/WSS directly
 	TLSKeyFile     string
 	ClientCAFile   string // optional mTLS: verify agent client certs if presented
+	// Phase 3
+	SecretEncryptionKey string // SECRET_ENCRYPTION_KEY: encrypts S3/Telegram secrets at rest
+	SMTPHost            string
+	SMTPPort            string
+	SMTPUser            string
+	SMTPPassword        string
+	SMTPFrom            string
+	TelegramAPIBase     string // default https://api.telegram.org (override for tests)
 }
 
 // Load reads configuration from the environment, applying defaults:
@@ -35,17 +43,24 @@ type Config struct {
 //	DATABASE_URL           (Postgres DSN; empty = in-memory store)
 func Load() Config {
 	return Config{
-		Port:           envOr("PORT", "8080"),
-		WebOrigin:      strings.TrimRight(envOr("WEB_ORIGIN", "http://localhost:3000"), "/"),
-		AdminEmail:     strings.ToLower(strings.TrimSpace(os.Getenv("ADMIN_EMAIL"))),
-		AdminPassword:  os.Getenv("ADMIN_PASSWORD"),
-		SessionTTL:     time.Duration(envIntOr("SESSION_TTL_HOURS", 168)) * time.Hour,
-		JoinTokenTTL:   time.Duration(envIntOr("JOIN_TOKEN_TTL_MINUTES", 30)) * time.Minute,
-		PanelPublicURL: strings.TrimRight(envOr("PANEL_PUBLIC_URL", "http://localhost:8080"), "/"),
-		DatabaseURL:    strings.TrimSpace(os.Getenv("DATABASE_URL")),
-		TLSCertFile:    strings.TrimSpace(os.Getenv("API_TLS_CERT")),
-		TLSKeyFile:     strings.TrimSpace(os.Getenv("API_TLS_KEY")),
-		ClientCAFile:   strings.TrimSpace(os.Getenv("API_CLIENT_CA")),
+		Port:                envOr("PORT", "8080"),
+		WebOrigin:           strings.TrimRight(envOr("WEB_ORIGIN", "http://localhost:3000"), "/"),
+		AdminEmail:          strings.ToLower(strings.TrimSpace(os.Getenv("ADMIN_EMAIL"))),
+		AdminPassword:       os.Getenv("ADMIN_PASSWORD"),
+		SessionTTL:          time.Duration(envIntOr("SESSION_TTL_HOURS", 168)) * time.Hour,
+		JoinTokenTTL:        time.Duration(envIntOr("JOIN_TOKEN_TTL_MINUTES", 30)) * time.Minute,
+		PanelPublicURL:      strings.TrimRight(envOr("PANEL_PUBLIC_URL", "http://localhost:8080"), "/"),
+		DatabaseURL:         strings.TrimSpace(os.Getenv("DATABASE_URL")),
+		TLSCertFile:         strings.TrimSpace(os.Getenv("API_TLS_CERT")),
+		TLSKeyFile:          strings.TrimSpace(os.Getenv("API_TLS_KEY")),
+		ClientCAFile:        strings.TrimSpace(os.Getenv("API_CLIENT_CA")),
+		SecretEncryptionKey: os.Getenv("SECRET_ENCRYPTION_KEY"),
+		SMTPHost:            strings.TrimSpace(os.Getenv("SMTP_HOST")),
+		SMTPPort:            envOr("SMTP_PORT", "587"),
+		SMTPUser:            strings.TrimSpace(os.Getenv("SMTP_USER")),
+		SMTPPassword:        os.Getenv("SMTP_PASSWORD"),
+		SMTPFrom:            strings.TrimSpace(os.Getenv("SMTP_FROM")),
+		TelegramAPIBase:     strings.TrimRight(envOr("TELEGRAM_API_BASE", "https://api.telegram.org"), "/"),
 	}
 }
 

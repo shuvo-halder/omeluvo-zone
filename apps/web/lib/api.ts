@@ -663,3 +663,214 @@ export function formatBdt(paisa: number | undefined): string {
   const taka = paisa / 100;
   return `৳${Number.isInteger(taka) ? taka.toLocaleString("en-IN") : taka.toFixed(2)}`;
 }
+
+/* ------------------------------------------------------------------ */
+/* Phase 3: files, terminal, backups, monitoring, alerts, cron         */
+/* ------------------------------------------------------------------ */
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  mode: string;
+  mod_time: string;
+}
+
+export interface AppVolume {
+  name: string;
+  mount: string;
+  service: string;
+}
+
+export function fileOp<T = Record<string, unknown>>(
+  appId: string,
+  body: {
+    op: string;
+    volume?: string;
+    path?: string;
+    to?: string;
+    content?: string;
+    data_b64?: string;
+  },
+): Promise<T> {
+  return apiFetch<T>(`/api/v1/apps/${appId}/files`, { method: "POST", body });
+}
+
+export function terminalSocketUrl(appId: string): string {
+  const base = API_BASE_URL.replace(/^http/, "ws");
+  const token = getToken();
+  return `${base}/api/v1/apps/${appId}/terminal${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+}
+
+export interface Backup {
+  id: string;
+  server_id: string;
+  name: string;
+  storage: string;
+  path: string;
+  size_bytes: number;
+  status: string;
+  error: string;
+  created_at: string;
+  completed_at?: string;
+}
+
+export interface BackupSchedule {
+  id: string;
+  cron: string;
+  storage: string;
+  retention: number;
+  active: boolean;
+  next_run_at?: string;
+  last_run_at?: string;
+}
+
+export function listBackups(
+  appId: string,
+): Promise<{ backups: Backup[]; schedules: BackupSchedule[] }> {
+  return apiFetch(`/api/v1/apps/${appId}/backups`);
+}
+
+export function createBackup(
+  appId: string,
+  storage: string,
+): Promise<{ backup: Backup }> {
+  return apiFetch(`/api/v1/apps/${appId}/backups`, {
+    method: "POST",
+    body: { storage },
+  });
+}
+
+export function restoreBackup(appId: string, backupId: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/v1/apps/${appId}/backups/${backupId}/restore`, { method: "POST" });
+}
+
+export function deleteBackup(appId: string, backupId: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/v1/apps/${appId}/backups/${backupId}`, { method: "DELETE" });
+}
+
+export function downloadBackup(
+  appId: string,
+  backupId: string,
+): Promise<{ data_b64: string; filename: string; size: number }> {
+  return apiFetch(`/api/v1/apps/${appId}/backups/${backupId}/download`);
+}
+
+export function createBackupSchedule(
+  appId: string,
+  cron: string,
+  storage: string,
+): Promise<{ schedule: BackupSchedule }> {
+  return apiFetch(`/api/v1/apps/${appId}/backup-schedules`, {
+    method: "POST",
+    body: { cron, storage },
+  });
+}
+
+export function deleteBackupSchedule(appId: string, scheduleId: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/v1/apps/${appId}/backup-schedules/${scheduleId}`, { method: "DELETE" });
+}
+
+export interface MetricPoint {
+  node_id: string;
+  server_id?: string;
+  cpu_percent: number;
+  memory_percent: number;
+  memory_mb: number;
+  disk_percent: number;
+  at: string;
+}
+
+export function appMetrics(appId: string, hours = 24): Promise<{ points: MetricPoint[] }> {
+  return apiFetch(`/api/v1/apps/${appId}/metrics?hours=${hours}`);
+}
+
+export function vpsMetrics(nodeId: string, hours = 24): Promise<{ points: MetricPoint[] }> {
+  return apiFetch(`/api/v1/vps/${nodeId}/metrics?hours=${hours}`);
+}
+
+export interface CronRun {
+  id: string;
+  status: string;
+  output: string;
+  started_at: string;
+}
+
+export interface CronJob {
+  id: string;
+  name: string;
+  cron: string;
+  action: string;
+  command: string;
+  active: boolean;
+  next_run_at?: string;
+  last_run_at?: string;
+  last_status: string;
+  last_output: string;
+  runs?: CronRun[];
+}
+
+export function listCronJobs(appId: string): Promise<{ cron_jobs: CronJob[] }> {
+  return apiFetch(`/api/v1/apps/${appId}/cron`);
+}
+
+export function createCronJob(
+  appId: string,
+  body: { name: string; cron: string; action: string; command: string },
+): Promise<{ cron_job: CronJob }> {
+  return apiFetch(`/api/v1/apps/${appId}/cron`, { method: "POST", body });
+}
+
+export function deleteCronJob(appId: string, jobId: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/v1/apps/${appId}/cron/${jobId}`, { method: "DELETE" });
+}
+
+export interface StorageSettings {
+  s3_endpoint: string;
+  s3_bucket: string;
+  s3_region: string;
+  s3_access_key: string;
+  s3_secret_set: boolean;
+}
+
+export function getStorageSettings(): Promise<{ storage: StorageSettings }> {
+  return apiFetch("/api/v1/settings/storage");
+}
+
+export function putStorageSettings(body: Record<string, string>): Promise<{ ok: boolean }> {
+  return apiFetch("/api/v1/settings/storage", { method: "PUT", body });
+}
+
+export interface AlertSettings {
+  telegram_chat_id: string;
+  telegram_token_set: boolean;
+  email: string;
+  enabled: boolean;
+  smtp_configured: boolean;
+}
+
+export function getAlertSettings(): Promise<{ alerts: AlertSettings }> {
+  return apiFetch("/api/v1/settings/alerts");
+}
+
+export function putAlertSettings(body: Record<string, unknown>): Promise<{ ok: boolean }> {
+  return apiFetch("/api/v1/settings/alerts", { method: "PUT", body });
+}
+
+export interface AlertItem {
+  id: string;
+  kind: string;
+  message: string;
+  status: string;
+  delivered_via: string;
+  created_at: string;
+}
+
+export function listAlerts(): Promise<{ alerts: AlertItem[] }> {
+  return apiFetch("/api/v1/alerts");
+}
+
+export function testAlert(): Promise<{ alert: { status: string; delivered_via: string } }> {
+  return apiFetch("/api/v1/alerts/test", { method: "POST" });
+}

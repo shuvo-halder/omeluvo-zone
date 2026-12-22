@@ -40,6 +40,13 @@ import {
   statusBadgeClass,
   type EnvRow,
 } from "@/components/AppPanels";
+import {
+  BackupsPanel,
+  CronPanel,
+  FilesPanel,
+  MetricsPanel,
+  TerminalPanel,
+} from "@/components/Phase3Panels";
 
 interface ConsoleEvent {
   type: string;
@@ -554,6 +561,12 @@ export default function AppDetailPage() {
           </div>
         </form>
       </section>
+
+      <MetricsPanel appId={id} />
+      <FilesPanel appId={id} />
+      <TerminalPanel appId={id} />
+      <BackupsPanel appId={id} />
+      <CronPanel appId={id} />
     </>
   );
 }

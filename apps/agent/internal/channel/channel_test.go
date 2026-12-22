@@ -24,6 +24,7 @@ type fakeDaemon struct {
 	creates    map[string]map[string]any // container name -> payload
 	containers map[string]bool           // name -> running
 	networks   map[string]bool
+	volumeRoot string // host dir returned as volume mountpoints (Phase 3)
 }
 
 func newFakeDaemon(t *testing.T) (*fakeDaemon, *docker.Client) {
@@ -132,13 +133,54 @@ func newFakeDaemon(t *testing.T) (*fakeDaemon, *docker.Client) {
 			io.WriteString(w, `{"cpu_stats":{"cpu_usage":{"total_usage":2},"system_cpu_usage":10,"online_cpus":1},
 				"precpu_stats":{"cpu_usage":{"total_usage":1},"system_cpu_usage":5},
 				"memory_stats":{"usage":104857600,"limit":1073741824,"stats":{}}}`)
+		case "exec":
+			w.WriteHeader(http.StatusCreated)
+			io.WriteString(w, `{"Id":"exec1"}`)
 		default:
 			w.WriteHeader(http.StatusNoContent)
 		}
 	})
 	mux.HandleFunc("/volumes/", func(w http.ResponseWriter, r *http.Request) {
 		record(r)
+		if r.Method == http.MethodGet && f.volumeRoot != "" {
+			name := strings.TrimPrefix(r.URL.Path, "/volumes/")
+			dir := filepath.Join(f.volumeRoot, name)
+			_ = os.MkdirAll(dir, 0o755)
+			io.WriteString(w, `{"Name":"`+name+`","Mountpoint":"`+dir+`"}`)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/containers/json", func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		io.WriteString(w, `[]`)
+	})
+	mux.HandleFunc("/exec/", func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		if strings.HasSuffix(r.URL.Path, "/json") {
+			io.WriteString(w, `{"Running":false,"ExitCode":0}`)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/start") {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			conn, buf, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+			payload := []byte("hello-exec\n")
+			header := []byte{1, 0, 0, 0, 0, 0, 0, byte(len(payload))}
+			buf.Write(header)
+			buf.Write(payload)
+			buf.Flush()
+			return
+		}
+		w.WriteHeader(http.StatusOK)
 	})
 
 	sock := filepath.Join(t.TempDir(), "docker.sock")

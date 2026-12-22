@@ -22,7 +22,7 @@ import (
 )
 
 // Version is reported by /healthz.
-const Version = "0.3.0"
+const Version = "0.4.0"
 
 const sessionCookieName = "oz_session"
 
@@ -77,6 +77,30 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	s.mux.HandleFunc("DELETE /api/v1/apps/{id}/domains/{hostname}", s.handleDetachDomain)
 	s.mux.HandleFunc("PUT /api/v1/apps/{id}/env", s.handleUpdateEnv)
 	s.mux.HandleFunc("POST /api/v1/apps/{id}/public-port", s.handlePublicPort)
+
+	// Phase 3: files, terminal, backups, monitoring, cron (apps + servers).
+	for _, prefix := range []string{"/api/v1/apps", "/api/v1/servers"} {
+		s.mux.HandleFunc("POST "+prefix+"/{id}/files", s.handleFileOp)
+		s.mux.HandleFunc("GET "+prefix+"/{id}/terminal", s.handleTerminalWS)
+		s.mux.HandleFunc("GET "+prefix+"/{id}/backups", s.handleListBackups)
+		s.mux.HandleFunc("POST "+prefix+"/{id}/backups", s.handleCreateBackup)
+		s.mux.HandleFunc("POST "+prefix+"/{id}/backups/{backupId}/restore", s.handleRestoreBackup)
+		s.mux.HandleFunc("DELETE "+prefix+"/{id}/backups/{backupId}", s.handleDeleteBackup)
+		s.mux.HandleFunc("GET "+prefix+"/{id}/backups/{backupId}/download", s.handleDownloadBackup)
+		s.mux.HandleFunc("POST "+prefix+"/{id}/backup-schedules", s.handleCreateBackupSchedule)
+		s.mux.HandleFunc("DELETE "+prefix+"/{id}/backup-schedules/{scheduleId}", s.handleDeleteBackupSchedule)
+		s.mux.HandleFunc("GET "+prefix+"/{id}/metrics", s.handleAppMetrics)
+		s.mux.HandleFunc("GET "+prefix+"/{id}/cron", s.handleListCronJobs)
+		s.mux.HandleFunc("POST "+prefix+"/{id}/cron", s.handleCreateCronJob)
+		s.mux.HandleFunc("DELETE "+prefix+"/{id}/cron/{jobId}", s.handleDeleteCronJob)
+	}
+	s.mux.HandleFunc("GET /api/v1/vps/{id}/metrics", s.handleVPSMetrics)
+	s.mux.HandleFunc("GET /api/v1/settings/storage", s.handleGetStorageSettings)
+	s.mux.HandleFunc("PUT /api/v1/settings/storage", s.handlePutStorageSettings)
+	s.mux.HandleFunc("GET /api/v1/settings/alerts", s.handleGetAlertSettings)
+	s.mux.HandleFunc("PUT /api/v1/settings/alerts", s.handlePutAlertSettings)
+	s.mux.HandleFunc("GET /api/v1/alerts", s.handleListAlerts)
+	s.mux.HandleFunc("POST /api/v1/alerts/test", s.handleTestAlert)
 
 	s.mux.HandleFunc("POST /api/v1/agent/register", s.handleAgentRegister)
 	s.mux.HandleFunc("POST /api/v1/agent/heartbeat", s.handleAgentHeartbeat)

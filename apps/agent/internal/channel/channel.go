@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -67,12 +68,13 @@ type ServerSpec struct {
 
 // Command is a panel -> agent message.
 type Command struct {
-	Type      string       `json:"type"`
-	CommandID string       `json:"command_id"`
-	Action    string       `json:"action"`
-	Server    ServerSpec   `json:"server"`
-	Input     string       `json:"input,omitempty"`
-	Routes    []ProxyRoute `json:"routes,omitempty"`
+	Type      string          `json:"type"`
+	CommandID string          `json:"command_id"`
+	Action    string          `json:"action"`
+	Server    ServerSpec      `json:"server"`
+	Input     string          `json:"input,omitempty"`
+	Routes    []ProxyRoute    `json:"routes,omitempty"`
+	Payload   json.RawMessage `json:"payload,omitempty"` // Phase 3 action params
 }
 
 // Stats mirrors the API stats shape.
@@ -100,6 +102,17 @@ type Message struct {
 	Error        string           `json:"error,omitempty"`
 	Domain       string           `json:"domain,omitempty"`
 	ProxyStatus  string           `json:"proxy_status,omitempty"`
+	Data         json.RawMessage  `json:"data,omitempty"`     // Phase 3 result payload
+	DataB64      string           `json:"data_b64,omitempty"` // terminal stream chunk
+	SessionID    string           `json:"session_id,omitempty"`
+	Metrics      *sysinfo.Metrics `json:"metrics,omitempty"`
+	AppMetrics   []AppMetric      `json:"app_metrics,omitempty"`
+}
+
+// AppMetric is one app's stats sample in a heartbeat.
+type AppMetric struct {
+	ServerID string `json:"server_id"`
+	Stats    Stats  `json:"stats"`
 }
 
 func boolPtr(b bool) *bool { return &b }
@@ -116,8 +129,10 @@ type Manager struct {
 	portFree func(port int) bool
 	http     *http.Client
 
-	mu       sync.Mutex
-	logStops map[string]context.CancelFunc
+	mu            sync.Mutex
+	logStops      map[string]context.CancelFunc
+	terminals     map[string]*termSession
+	backupDirPath string // test override; env OZ_BACKUP_DIR otherwise
 }
 
 // NewManager builds a Manager; emit must be safe for concurrent use.
@@ -427,6 +442,26 @@ func (m *Manager) Handle(ctx context.Context, cmd Command) {
 		}})
 	case "proxy_sync":
 		m.handleProxySync(ctx, cmd)
+	case "file_op":
+		m.handleFileOp(ctx, cmd)
+	case "backup_create":
+		m.handleBackupCreate(ctx, cmd)
+	case "backup_restore":
+		m.handleBackupRestore(ctx, cmd)
+	case "backup_delete":
+		m.handleBackupDelete(ctx, cmd)
+	case "backup_download":
+		m.handleBackupDownload(ctx, cmd)
+	case "exec_command":
+		m.handleExecCommand(ctx, cmd)
+	case "terminal_start":
+		m.handleTerminalStart(ctx, cmd)
+	case "terminal_input":
+		m.handleTerminalInput(cmd)
+	case "terminal_resize":
+		m.handleTerminalResize(ctx, cmd)
+	case "terminal_close":
+		m.handleTerminalClose(cmd)
 	default:
 		m.logger.Warn("unknown command action", "action", cmd.Action)
 	}
@@ -630,7 +665,8 @@ func serveOnce(ctx context.Context, cfg Config, logger *slog.Logger) error {
 	}
 
 	info := sysinfo.Collect()
-	emit(Message{Type: "hello", AgentVersion: cfg.AgentVersion, Capacity: info.Capacity})
+	helloMetrics := sysinfo.SampleMetrics()
+	emit(Message{Type: "hello", AgentVersion: cfg.AgentVersion, Capacity: info.Capacity, Metrics: &helloMetrics})
 
 	done := make(chan struct{})
 	defer close(done)
@@ -646,12 +682,14 @@ func serveOnce(ctx context.Context, cfg Config, logger *slog.Logger) error {
 				return
 			case <-ticker.C:
 				info := sysinfo.Collect()
-				emit(Message{Type: "heartbeat", AgentVersion: cfg.AgentVersion, Capacity: info.Capacity})
+				metrics := sysinfo.SampleMetrics()
+				emit(Message{Type: "heartbeat", AgentVersion: cfg.AgentVersion, Capacity: info.Capacity,
+					Metrics: &metrics, AppMetrics: manager.AppMetrics(ctx)})
 			}
 		}
 	}()
 
-	ws.SetReadLimit(1 << 20)
+	ws.SetReadLimit(96 << 20)
 	for {
 		var cmd Command
 		if err := ws.ReadJSON(&cmd); err != nil {
