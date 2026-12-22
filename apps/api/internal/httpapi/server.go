@@ -22,7 +22,7 @@ import (
 )
 
 // Version is reported by /healthz.
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 const sessionCookieName = "oz_session"
 
@@ -51,6 +51,7 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	s.mux.HandleFunc("GET /api/v1/me", s.handleMe)
 	s.mux.HandleFunc("GET /api/v1/plans", s.handlePlans)
 	s.mux.HandleFunc("GET /api/v1/nodes", s.handleListNodes)
+	s.mux.HandleFunc("GET /api/v1/vps", s.handleListNodes)
 	s.mux.HandleFunc("POST /api/v1/nodes/join-token", s.handleCreateJoinToken)
 	s.mux.HandleFunc("GET /api/v1/templates", s.handleListTemplates)
 	s.mux.HandleFunc("GET /api/v1/servers", s.handleListServersV1)
@@ -60,6 +61,22 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	s.mux.HandleFunc("POST /api/v1/servers/{id}/power", s.handleServerPower)
 	s.mux.HandleFunc("GET /api/v1/servers/{id}/stats", s.handleServerStats)
 	s.mux.HandleFunc("GET /api/v1/servers/{id}/console", s.handleServerConsoleWS)
+	s.mux.HandleFunc("POST /api/v1/servers/{id}/domains", s.handleAttachDomain)
+	s.mux.HandleFunc("DELETE /api/v1/servers/{id}/domains/{hostname}", s.handleDetachDomain)
+	s.mux.HandleFunc("PUT /api/v1/servers/{id}/env", s.handleUpdateEnv)
+	s.mux.HandleFunc("POST /api/v1/servers/{id}/public-port", s.handlePublicPort)
+	// Phase 2 app aliases (same handlers).
+	s.mux.HandleFunc("GET /api/v1/apps", s.handleListServersV1)
+	s.mux.HandleFunc("POST /api/v1/apps", s.handleCreateServer)
+	s.mux.HandleFunc("GET /api/v1/apps/{id}", s.handleGetServer)
+	s.mux.HandleFunc("DELETE /api/v1/apps/{id}", s.handleDeleteServer)
+	s.mux.HandleFunc("POST /api/v1/apps/{id}/power", s.handleServerPower)
+	s.mux.HandleFunc("GET /api/v1/apps/{id}/stats", s.handleServerStats)
+	s.mux.HandleFunc("GET /api/v1/apps/{id}/console", s.handleServerConsoleWS)
+	s.mux.HandleFunc("POST /api/v1/apps/{id}/domains", s.handleAttachDomain)
+	s.mux.HandleFunc("DELETE /api/v1/apps/{id}/domains/{hostname}", s.handleDetachDomain)
+	s.mux.HandleFunc("PUT /api/v1/apps/{id}/env", s.handleUpdateEnv)
+	s.mux.HandleFunc("POST /api/v1/apps/{id}/public-port", s.handlePublicPort)
 
 	s.mux.HandleFunc("POST /api/v1/agent/register", s.handleAgentRegister)
 	s.mux.HandleFunc("POST /api/v1/agent/heartbeat", s.handleAgentHeartbeat)

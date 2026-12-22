@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -23,26 +24,55 @@ import (
 	"github.com/omeluvo-zone/agent/internal/sysinfo"
 )
 
-// ServerSpec mirrors the API's container spec.
+// ServiceSpec mirrors one resolved container in an app stack.
+type ServiceSpec struct {
+	Name          string            `json:"name"`
+	Image         string            `json:"image"`
+	Env           map[string]string `json:"env,omitempty"`
+	Command       []string          `json:"command,omitempty"`
+	Volumes       []VolumeDef       `json:"volumes,omitempty"`
+	ContainerPort int               `json:"container_port,omitempty"`
+	Main          bool              `json:"main,omitempty"`
+	DependsOn     []string          `json:"depends_on,omitempty"`
+}
+
+// VolumeDef mirrors the API volume definition.
+type VolumeDef struct {
+	Name  string `json:"name"`
+	Mount string `json:"mount"`
+}
+
+// ProxyRoute mirrors one domain -> upstream mapping for Caddy.
+type ProxyRoute struct {
+	Domain   string `json:"domain"`
+	Upstream string `json:"upstream"`
+	ServerID string `json:"server_id"`
+}
+
+// ServerSpec mirrors the API's app stack spec.
 type ServerSpec struct {
-	ID          string            `json:"id"`
-	Name        string            `json:"name"`
-	Image       string            `json:"image"`
-	Env         map[string]string `json:"env"`
-	MemoryMB    int               `json:"memory_mb"`
-	CPULimit    int               `json:"cpu_limit"`
-	Port        int               `json:"port"`
-	Protocol    string            `json:"protocol"`
-	ContainerID string            `json:"container_id,omitempty"`
+	ID            string            `json:"id"`
+	Name          string            `json:"name"`
+	Image         string            `json:"image"`
+	Env           map[string]string `json:"env"`
+	MemoryMB      int               `json:"memory_mb"`
+	CPULimit      int               `json:"cpu_limit"`
+	Port          int               `json:"port"`
+	ContainerPort int               `json:"container_port,omitempty"`
+	Protocol      string            `json:"protocol"`
+	ContainerID   string            `json:"container_id,omitempty"`
+	Services      []ServiceSpec     `json:"services,omitempty"`
+	Domains       []string          `json:"domains,omitempty"`
 }
 
 // Command is a panel -> agent message.
 type Command struct {
-	Type      string     `json:"type"`
-	CommandID string     `json:"command_id"`
-	Action    string     `json:"action"`
-	Server    ServerSpec `json:"server"`
-	Input     string     `json:"input,omitempty"`
+	Type      string       `json:"type"`
+	CommandID string       `json:"command_id"`
+	Action    string       `json:"action"`
+	Server    ServerSpec   `json:"server"`
+	Input     string       `json:"input,omitempty"`
+	Routes    []ProxyRoute `json:"routes,omitempty"`
 }
 
 // Stats mirrors the API stats shape.
@@ -68,6 +98,8 @@ type Message struct {
 	CommandID    string           `json:"command_id,omitempty"`
 	OK           *bool            `json:"ok,omitempty"`
 	Error        string           `json:"error,omitempty"`
+	Domain       string           `json:"domain,omitempty"`
+	ProxyStatus  string           `json:"proxy_status,omitempty"`
 }
 
 func boolPtr(b bool) *bool { return &b }
@@ -78,13 +110,34 @@ type Manager struct {
 	logger *slog.Logger
 	emit   func(Message)
 
+	// proxyAdminURL is Caddy's admin API (published on 127.0.0.1 only).
+	proxyAdminURL string
+	// portFree reports whether a host TCP port can be bound (conflict check).
+	portFree func(port int) bool
+	http     *http.Client
+
 	mu       sync.Mutex
 	logStops map[string]context.CancelFunc
 }
 
 // NewManager builds a Manager; emit must be safe for concurrent use.
 func NewManager(d *docker.Client, logger *slog.Logger, emit func(Message)) *Manager {
-	return &Manager{docker: d, logger: logger, emit: emit, logStops: map[string]context.CancelFunc{}}
+	return &Manager{
+		docker: d, logger: logger, emit: emit,
+		proxyAdminURL: "http://127.0.0.1:2019",
+		portFree:      hostPortFree,
+		http:          &http.Client{Timeout: 10 * time.Second},
+		logStops:      map[string]context.CancelFunc{},
+	}
+}
+
+func hostPortFree(port int) bool {
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	if err != nil {
+		return false
+	}
+	_ = ln.Close()
+	return true
 }
 
 func (m *Manager) result(cmd Command, status, containerID string, err error) {
@@ -100,8 +153,187 @@ func (m *Manager) result(cmd Command, status, containerID string, err error) {
 	m.emit(msg)
 }
 
-// containerID resolves the Docker ID: stored ID, else deterministic name.
-func (m *Manager) containerID(ctx context.Context, spec ServerSpec) (string, error) {
+// --- stack naming ----------------------------------------------------------
+
+func shortID(id string) string {
+	short := strings.ReplaceAll(id, "-", "")
+	if len(short) > 16 {
+		short = short[:16]
+	}
+	return short
+}
+
+func appNetwork(serverID string) string { return "oz-" + shortID(serverID) + "-net" }
+func serviceContainer(serverID, service string) string {
+	return "oz-" + shortID(serverID) + "-" + service
+}
+func mainAlias(serverID string) string { return "oz-" + shortID(serverID) + "-main" }
+func serviceVolume(serverID, volume string) string {
+	return "oz-" + shortID(serverID) + "-" + volume
+}
+
+const proxyNetwork = "oz-proxy"
+const proxyContainer = "oz-proxy"
+
+// services returns the stack, synthesizing a single service for Phase 1 specs.
+func services(spec ServerSpec) []ServiceSpec {
+	if len(spec.Services) > 0 {
+		return spec.Services
+	}
+	return []ServiceSpec{{
+		Name: "main", Image: spec.Image, Env: spec.Env, Main: true,
+		ContainerPort: spec.ContainerPort,
+		Volumes:       []VolumeDef{{Name: "data", Mount: "/data"}},
+	}}
+}
+
+func mainService(spec ServerSpec) ServiceSpec {
+	for _, svc := range services(spec) {
+		if svc.Main {
+			return svc
+		}
+	}
+	return services(spec)[0]
+}
+
+// orderedServices sorts dependencies before dependents (stable, small n).
+func orderedServices(svcs []ServiceSpec) []ServiceSpec {
+	done := map[string]bool{}
+	out := make([]ServiceSpec, 0, len(svcs))
+	for len(out) < len(svcs) {
+		progressed := false
+		for _, svc := range svcs {
+			if done[svc.Name] {
+				continue
+			}
+			ready := true
+			for _, dep := range svc.DependsOn {
+				if !done[dep] {
+					ready = false
+				}
+			}
+			if ready {
+				out = append(out, svc)
+				done[svc.Name] = true
+				progressed = true
+			}
+		}
+		if !progressed { // cycle/missing dep: append the rest as-is
+			for _, svc := range svcs {
+				if !done[svc.Name] {
+					out = append(out, svc)
+					done[svc.Name] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+// dockerSpec builds the Engine spec for one service. Resource limits apply
+// to the main service; dependencies get half the memory (min 256MB).
+func (m *Manager) dockerSpec(spec ServerSpec, svc ServiceSpec) docker.Spec {
+	volumes := make([]docker.VolumeBind, 0, len(svc.Volumes))
+	for _, v := range svc.Volumes {
+		volumes = append(volumes, docker.VolumeBind{
+			Volume: serviceVolume(spec.ID, v.Name), Mount: v.Mount,
+		})
+	}
+	memoryMB := spec.MemoryMB
+	cpuLimit := spec.CPULimit
+	if !svc.Main {
+		memoryMB = spec.MemoryMB / 2
+		if memoryMB < 256 {
+			memoryMB = 256
+		}
+	}
+	ds := docker.Spec{
+		ServerID: spec.ID, Name: spec.Name,
+		ContainerName: serviceContainer(spec.ID, svc.Name),
+		Image:         svc.Image, Env: svc.Env, Command: svc.Command,
+		MemoryMB: memoryMB, CPULimit: cpuLimit,
+		ContainerPort: svc.ContainerPort, Protocol: spec.Protocol,
+		Volumes: volumes, Network: appNetwork(spec.ID), Alias: svc.Name,
+		Labels: map[string]string{"omeluvo.zone/service": svc.Name},
+	}
+	if svc.Main {
+		ds.Port = spec.Port // host port (0 = private)
+		ds.ProxyNetwork = proxyNetwork
+		ds.ProxyAlias = mainAlias(spec.ID)
+	}
+	return ds
+}
+
+// createStack (re)creates all containers, keeping volumes. Returns main ID.
+func (m *Manager) createStack(ctx context.Context, spec ServerSpec) (string, error) {
+	if err := m.docker.EnsureNetwork(ctx, proxyNetwork); err != nil {
+		return "", fmt.Errorf("proxy network: %w", err)
+	}
+	if err := m.docker.EnsureNetwork(ctx, appNetwork(spec.ID)); err != nil {
+		return "", fmt.Errorf("app network: %w", err)
+	}
+	mainID := ""
+	for _, svc := range orderedServices(services(spec)) {
+		if err := m.docker.EnsureImage(ctx, svc.Image); err != nil {
+			return mainID, err
+		}
+		id, err := m.docker.Create(ctx, m.dockerSpec(spec, svc))
+		if err != nil {
+			return mainID, fmt.Errorf("create %s: %w", svc.Name, err)
+		}
+		if err := m.docker.Start(ctx, id); err != nil {
+			return mainID, fmt.Errorf("start %s: %w", svc.Name, err)
+		}
+		if svc.Main {
+			mainID = id
+		}
+	}
+	if mainID == "" {
+		main := mainService(spec)
+		id, _, err := m.docker.Inspect(ctx, serviceContainer(spec.ID, main.Name))
+		if err != nil {
+			return "", err
+		}
+		mainID = id
+	}
+	return mainID, nil
+}
+
+// stackStatus aggregates container states into one app status.
+func (m *Manager) stackStatus(ctx context.Context, spec ServerSpec) (string, string) {
+	main := mainService(spec)
+	mainID, mainState, mainErr := m.docker.Inspect(ctx, serviceContainer(spec.ID, main.Name))
+	if mainErr != nil {
+		// Phase 1 single-container naming fallback.
+		if id, state, err := m.docker.Inspect(ctx, docker.ContainerName(spec.ID)); err == nil {
+			return mapDockerStatus(state), id
+		}
+		return "offline", ""
+	}
+	if mainState == "running" {
+		return "online", mainID
+	}
+	if mainState == "created" || mainState == "restarting" {
+		return "starting", mainID
+	}
+	// Main stopped: error only if a dependency is still running (crash),
+	// otherwise the whole stack is simply offline.
+	for _, svc := range services(spec) {
+		if svc.Main {
+			continue
+		}
+		if _, state, err := m.docker.Inspect(ctx, serviceContainer(spec.ID, svc.Name)); err == nil && state == "running" {
+			return "error", mainID
+		}
+	}
+	return "offline", mainID
+}
+
+func (m *Manager) mainContainerID(ctx context.Context, spec ServerSpec) (string, error) {
+	main := mainService(spec)
+	if id, _, err := m.docker.Inspect(ctx, serviceContainer(spec.ID, main.Name)); err == nil {
+		return id, nil
+	}
 	if spec.ContainerID != "" {
 		if id, _, err := m.docker.Inspect(ctx, spec.ContainerID); err == nil {
 			return id, nil
@@ -117,75 +349,62 @@ func (m *Manager) Handle(ctx context.Context, cmd Command) {
 	spec := cmd.Server
 	switch cmd.Action {
 	case "create":
-		if err := m.docker.EnsureImage(ctx, spec.Image); err != nil {
-			m.result(cmd, "error", "", err)
-			return
-		}
-		id, err := m.docker.Create(ctx, docker.Spec{
-			ServerID: spec.ID, Name: spec.Name, Image: spec.Image, Env: spec.Env,
-			MemoryMB: spec.MemoryMB, CPULimit: spec.CPULimit, Port: spec.Port, Protocol: spec.Protocol,
-		})
-		if err != nil {
-			m.result(cmd, "error", "", err)
-			return
-		}
-		if err := m.docker.Start(ctx, id); err != nil {
-			m.result(cmd, "error", id, err)
-			return
-		}
-		m.attachLogs(spec.ID, id)
-		m.result(cmd, "online", id, nil)
-	case "start", "restart":
-		id, err := m.containerID(ctx, spec)
-		if err != nil {
-			// Container gone (e.g. node rebuilt): recreate from spec.
-			cmd.Action = "create"
-			m.Handle(ctx, cmd)
-			return
-		}
-		if cmd.Action == "start" {
-			err = m.docker.Start(ctx, id)
-		} else {
-			err = m.docker.Restart(ctx, id, 30)
-		}
+		mainID, err := m.createStack(ctx, spec)
 		if err == nil {
-			m.attachLogs(spec.ID, id)
+			m.attachLogs(spec.ID, mainID)
 		}
-		m.result(cmd, statusOr(err, "online"), id, err)
-	case "stop":
-		id, err := m.containerID(ctx, spec)
-		if err == nil {
-			err = m.docker.Stop(ctx, id, 30)
+		m.result(cmd, statusOr(err, "online"), mainID, err)
+	case "start", "restart", "stop", "kill":
+		err := m.powerStack(ctx, spec, cmd.Action)
+		if err != nil && (cmd.Action == "start" || cmd.Action == "restart") {
+			// Containers gone (e.g. VPS rebuilt): recreate from spec.
+			mainID, cerr := m.createStack(ctx, spec)
+			if cerr == nil {
+				m.attachLogs(spec.ID, mainID)
+			}
+			m.result(cmd, statusOr(cerr, "online"), mainID, cerr)
+			return
 		}
-		m.result(cmd, statusOr(err, "offline"), id, err)
-	case "kill":
-		id, err := m.containerID(ctx, spec)
-		if err == nil {
-			err = m.docker.Kill(ctx, id)
+		status, mainID := m.stackStatus(ctx, spec)
+		if err == nil && (cmd.Action == "start" || cmd.Action == "restart") {
+			m.attachLogs(spec.ID, mainID)
+			status = "online"
 		}
-		m.result(cmd, statusOr(err, "offline"), id, err)
+		if err == nil && (cmd.Action == "stop" || cmd.Action == "kill") {
+			status = "offline"
+		}
+		m.result(cmd, statusOr(err, status), mainID, err)
 	case "remove":
 		m.detachLogs(spec.ID)
-		id, err := m.containerID(ctx, spec)
-		if err == nil {
-			err = m.docker.Remove(ctx, id, false)
-		} else {
-			err = nil // already gone
-		}
-		if err == nil {
-			err = m.docker.RemoveVolumeByServer(ctx, spec.ID)
-		}
-		m.result(cmd, "offline", id, err)
-	case "console_attach":
-		if id, err := m.containerID(ctx, spec); err == nil {
-			m.attachLogs(spec.ID, id)
-			if _, status, err := m.docker.Inspect(ctx, id); err == nil {
-				m.emit(Message{Type: "event", Event: "status", ServerID: spec.ID,
-					Status: mapDockerStatus(status), ContainerID: id})
+		var firstErr error
+		svcs := orderedServices(services(spec))
+		for i := len(svcs) - 1; i >= 0; i-- {
+			name := serviceContainer(spec.ID, svcs[i].Name)
+			if id, _, err := m.docker.Inspect(ctx, name); err == nil {
+				if err := m.docker.Remove(ctx, id, false); err != nil && firstErr == nil {
+					firstErr = err
+				}
+			}
+			for _, v := range svcs[i].Volumes {
+				_ = m.docker.RemoveVolume(ctx, serviceVolume(spec.ID, v.Name))
 			}
 		}
+		// Phase 1 leftovers.
+		if id, _, err := m.docker.Inspect(ctx, docker.ContainerName(spec.ID)); err == nil {
+			_ = m.docker.Remove(ctx, id, false)
+		}
+		_ = m.docker.RemoveVolumeByServer(ctx, spec.ID)
+		_ = m.docker.RemoveNetwork(ctx, appNetwork(spec.ID))
+		m.result(cmd, "offline", "", firstErr)
+	case "console_attach":
+		if id, err := m.mainContainerID(ctx, spec); err == nil {
+			m.attachLogs(spec.ID, id)
+			status, _ := m.stackStatus(ctx, spec)
+			m.emit(Message{Type: "event", Event: "status", ServerID: spec.ID,
+				Status: status, ContainerID: id})
+		}
 	case "console_input":
-		id, err := m.containerID(ctx, spec)
+		id, err := m.mainContainerID(ctx, spec)
 		if err == nil {
 			err = m.docker.SendStdin(ctx, id, cmd.Input)
 		}
@@ -194,7 +413,7 @@ func (m *Manager) Handle(ctx context.Context, cmd Command) {
 				Line: "[omeluvo] could not deliver command: " + err.Error()})
 		}
 	case "stats":
-		id, err := m.containerID(ctx, spec)
+		id, err := m.mainContainerID(ctx, spec)
 		if err != nil {
 			return
 		}
@@ -206,9 +425,48 @@ func (m *Manager) Handle(ctx context.Context, cmd Command) {
 			CPUPercent: st.CPUPercent, MemoryMB: st.MemoryMB, MemoryPct: st.MemoryPct,
 			NetRxMB: st.NetRxMB, NetTxMB: st.NetTxMB,
 		}})
+	case "proxy_sync":
+		m.handleProxySync(ctx, cmd)
 	default:
 		m.logger.Warn("unknown command action", "action", cmd.Action)
 	}
+}
+
+// powerStack applies a power action to every service (deps first on start,
+// reverse on stop).
+func (m *Manager) powerStack(ctx context.Context, spec ServerSpec, action string) error {
+	svcs := orderedServices(services(spec))
+	if action == "stop" || action == "kill" {
+		for i, j := 0, len(svcs)-1; i < j; i, j = i+1, j-1 {
+			svcs[i], svcs[j] = svcs[j], svcs[i]
+		}
+	}
+	var firstErr error
+	anyFound := false
+	for _, svc := range svcs {
+		id, _, err := m.docker.Inspect(ctx, serviceContainer(spec.ID, svc.Name))
+		if err != nil {
+			continue
+		}
+		anyFound = true
+		switch action {
+		case "start":
+			err = m.docker.Start(ctx, id)
+		case "restart":
+			err = m.docker.Restart(ctx, id, 30)
+		case "stop":
+			err = m.docker.Stop(ctx, id, 30)
+		case "kill":
+			err = m.docker.Kill(ctx, id)
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if !anyFound {
+		return fmt.Errorf("no containers found for app")
+	}
+	return firstErr
 }
 
 func statusOr(err error, ok string) string {

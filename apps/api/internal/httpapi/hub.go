@@ -20,6 +20,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -31,26 +32,50 @@ import (
 	"github.com/omeluvo-zone/api/internal/store"
 )
 
-// ServerSpec is the container spec sent to the agent.
+// ServiceSpec is one resolved container in an app stack.
+type ServiceSpec struct {
+	Name          string            `json:"name"`
+	Image         string            `json:"image"`
+	Env           map[string]string `json:"env,omitempty"`
+	Command       []string          `json:"command,omitempty"`
+	Volumes       []store.VolumeDef `json:"volumes,omitempty"`
+	ContainerPort int               `json:"container_port,omitempty"`
+	Main          bool              `json:"main,omitempty"`
+	DependsOn     []string          `json:"depends_on,omitempty"`
+}
+
+// ProxyRoute is one domain -> app upstream mapping for the Caddy proxy.
+type ProxyRoute struct {
+	Domain   string `json:"domain"`
+	Upstream string `json:"upstream"` // container alias:port on the proxy network
+	ServerID string `json:"server_id"`
+}
+
+// ServerSpec is the app stack spec sent to the agent. Image/Env/Port mirror
+// the main service for older agents; Services carries the full stack.
 type ServerSpec struct {
-	ID          string            `json:"id"`
-	Name        string            `json:"name"`
-	Image       string            `json:"image"`
-	Env         map[string]string `json:"env"`
-	MemoryMB    int               `json:"memory_mb"`
-	CPULimit    int               `json:"cpu_limit"`
-	Port        int               `json:"port"`
-	Protocol    string            `json:"protocol"`
-	ContainerID string            `json:"container_id,omitempty"`
+	ID            string            `json:"id"`
+	Name          string            `json:"name"`
+	Image         string            `json:"image"`
+	Env           map[string]string `json:"env"`
+	MemoryMB      int               `json:"memory_mb"`
+	CPULimit      int               `json:"cpu_limit"`
+	Port          int               `json:"port"` // host port, 0 = private
+	ContainerPort int               `json:"container_port,omitempty"`
+	Protocol      string            `json:"protocol"`
+	ContainerID   string            `json:"container_id,omitempty"`
+	Services      []ServiceSpec     `json:"services,omitempty"`
+	Domains       []string          `json:"domains,omitempty"`
 }
 
 // AgentCommand is an API -> agent message.
 type AgentCommand struct {
-	Type      string     `json:"type"`
-	CommandID string     `json:"command_id"`
-	Action    string     `json:"action"`
-	Server    ServerSpec `json:"server"`
-	Input     string     `json:"input,omitempty"`
+	Type      string       `json:"type"`
+	CommandID string       `json:"command_id"`
+	Action    string       `json:"action"`
+	Server    ServerSpec   `json:"server"`
+	Input     string       `json:"input,omitempty"`
+	Routes    []ProxyRoute `json:"routes,omitempty"` // proxy_sync only
 }
 
 // ServerStats is a point-in-time container resource snapshot.
@@ -77,6 +102,8 @@ type AgentMessage struct {
 	CommandID    string         `json:"command_id,omitempty"`
 	OK           *bool          `json:"ok,omitempty"`
 	Error        string         `json:"error,omitempty"`
+	Domain       string         `json:"domain,omitempty"`
+	ProxyStatus  string         `json:"proxy_status,omitempty"`
 }
 
 type agentConn struct {
@@ -197,7 +224,10 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	s.hub.agents[node.ID] = conn
 	s.hub.mu.Unlock()
 	_ = s.store.UpdateNodeHeartbeat(node.ID, node.AgentVersion, node.Capacity, time.Now().UTC())
+	_ = s.store.UpdateNodePublicIP(node.ID, clientIP(r))
 	s.logger.Printf("agent connected node=%s name=%s", node.ID, node.Name)
+	// Re-assert reverse-proxy routes so domains survive agent/VPS restarts.
+	go s.syncProxy(node.ID, "")
 	defer func() {
 		s.hub.mu.Lock()
 		if s.hub.agents[node.ID] == conn {
@@ -243,6 +273,9 @@ func (s *Server) handleAgentMessage(node store.Node, msg AgentMessage) {
 	case "hello", "heartbeat":
 		_ = s.store.UpdateNodeHeartbeat(node.ID, strings.TrimSpace(msg.AgentVersion), msg.Capacity, now)
 	case "event":
+		if msg.Event == "proxy_result" && msg.Domain != "" && msg.ProxyStatus != "" {
+			_ = s.store.SetDomainStatus(node.ID, msg.Domain, msg.ProxyStatus)
+		}
 		if msg.ServerID == "" {
 			return
 		}
@@ -341,15 +374,114 @@ func (s *Server) handleServerConsoleWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// specFor builds the agent container spec for a stored server.
+// shortID mirrors the agent's deterministic container naming.
+func shortID(id string) string {
+	short := strings.ReplaceAll(id, "-", "")
+	if len(short) > 16 {
+		short = short[:16]
+	}
+	return short
+}
+
+// mainAlias is the main container's alias on the shared proxy network.
+func mainAlias(serverID string) string { return "oz-" + shortID(serverID) + "-main" }
+
+// proxyRoutesForNode builds the full Caddy route set for a VPS.
+func (s *Server) proxyRoutesForNode(nodeID string) []ProxyRoute {
+	routes := []ProxyRoute{}
+	for _, d := range s.store.ListDomainsByNode(nodeID) {
+		srv, ok := s.store.ServerByID(d.ServerID)
+		if !ok {
+			continue
+		}
+		main, ok := srv.Stack.MainService()
+		if !ok || main.ContainerPort == 0 {
+			continue
+		}
+		routes = append(routes, ProxyRoute{
+			Domain:   d.Hostname,
+			Upstream: fmt.Sprintf("%s:%d", mainAlias(srv.ID), main.ContainerPort),
+			ServerID: srv.ID,
+		})
+	}
+	return routes
+}
+
+// syncProxy pushes the node's full domain route set to its agent.
+func (s *Server) syncProxy(nodeID, serverID string) bool {
+	return s.hub.SendCommand(nodeID, AgentCommand{
+		Action: "proxy_sync",
+		Server: ServerSpec{ID: serverID},
+		Routes: s.proxyRoutesForNode(nodeID),
+	})
+}
+
+// resolvePlaceholders substitutes ${SECRET:k}, ${ENV:k}, ${DOMAIN},
+// ${APP_NAME} in stack env values.
+func resolvePlaceholders(value string, srv store.Server, domain string) string {
+	out := value
+	for k, v := range srv.Secrets {
+		out = strings.ReplaceAll(out, "${SECRET:"+k+"}", v)
+	}
+	for k, v := range srv.Env {
+		out = strings.ReplaceAll(out, "${ENV:"+k+"}", v)
+	}
+	out = strings.ReplaceAll(out, "${DOMAIN}", domain)
+	out = strings.ReplaceAll(out, "${APP_NAME}", srv.Name)
+	return out
+}
+
+// specFor builds the resolved agent stack spec for a stored app.
 func (s *Server) specFor(srv store.Server) ServerSpec {
-	image := ""
-	if tpl, ok := s.store.TemplateByID(srv.TemplateID); ok {
-		image = tpl.DockerImage
+	stack := srv.Stack
+	if len(stack.Services) == 0 {
+		// Phase 1 rows: synthesize a single-service stack from the template.
+		if tpl, ok := s.store.TemplateByID(srv.TemplateID); ok {
+			stack = tpl.Stack
+		}
+	}
+	domains := s.store.ListDomainsByServer(srv.ID)
+	domainNames := make([]string, 0, len(domains))
+	for _, d := range domains {
+		domainNames = append(domainNames, d.Hostname)
+	}
+	primaryDomain := ""
+	if len(domainNames) > 0 {
+		primaryDomain = domainNames[0]
+	}
+	services := make([]ServiceSpec, 0, len(stack.Services))
+	var mainSpec ServiceSpec
+	for _, svc := range stack.Services {
+		env := map[string]string{}
+		for k, v := range svc.Env {
+			env[k] = resolvePlaceholders(v, srv, primaryDomain)
+		}
+		if svc.Main {
+			// User env vars apply to the main service (custom images rely
+			// on this; catalog vars are already referenced via ${ENV:}).
+			for k, v := range srv.Env {
+				if _, exists := env[k]; !exists {
+					env[k] = v
+				}
+			}
+		}
+		spec := ServiceSpec{
+			Name: svc.Name, Image: svc.Image, Env: env, Command: svc.Command,
+			Volumes: svc.Volumes, ContainerPort: svc.ContainerPort,
+			Main: svc.Main, DependsOn: svc.DependsOn,
+		}
+		services = append(services, spec)
+		if svc.Main {
+			mainSpec = spec
+		}
+	}
+	if mainSpec.Name == "" && len(services) > 0 {
+		mainSpec = services[0]
 	}
 	return ServerSpec{
-		ID: srv.ID, Name: srv.Name, Image: image, Env: srv.Env,
+		ID: srv.ID, Name: srv.Name, Image: mainSpec.Image, Env: mainSpec.Env,
 		MemoryMB: srv.MemoryMB, CPULimit: srv.CPULimit, Port: srv.Port,
-		Protocol: srv.Protocol, ContainerID: srv.ContainerID,
+		ContainerPort: mainSpec.ContainerPort, Protocol: srv.Protocol,
+		ContainerID: srv.ContainerID, Services: services, Domains: domainNames,
 	}
 }

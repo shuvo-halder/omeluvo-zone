@@ -47,14 +47,13 @@ export default function BillingPage() {
           <p className="kpi-label">Current plan</p>
           <p className="kpi-value">{currentPlan.name}</p>
           <p className="kpi-sub">
-            {currentPlan.node_limit} node
-            {currentPlan.node_limit === 1 ? "" : "s"} ·{" "}
-            {currentPlan.server_limit} server
-            {currentPlan.server_limit === 1 ? "" : "s"} ·{" "}
+            {currentPlan.vps_limit ?? currentPlan.node_limit} VPS ·{" "}
+            {currentPlan.app_limit ?? currentPlan.server_limit} app
+            {(currentPlan.app_limit ?? currentPlan.server_limit) === 1 ? "" : "s"} ·{" "}
             {currentPlan.subuser_limit} subuser
             {currentPlan.subuser_limit === 1 ? "" : "s"}
             {usage
-              ? ` — currently using ${usage.nodes}/${usage.node_limit} nodes and ${usage.servers}/${usage.server_limit} servers.`
+              ? ` — currently using ${usage.vps ?? usage.nodes}/${usage.vps_limit ?? usage.node_limit} VPS and ${usage.apps ?? usage.servers}/${usage.app_limit ?? usage.server_limit} apps.`
               : "."}
           </p>
         </section>
@@ -84,8 +83,8 @@ export default function BillingPage() {
                   <th scope="col">Plan</th>
                   <th scope="col">Price (USD)</th>
                   <th scope="col">Price (BDT)</th>
-                  <th scope="col">Nodes</th>
-                  <th scope="col">Servers</th>
+                  <th scope="col">VPS</th>
+                  <th scope="col">Apps</th>
                   <th scope="col">Subusers</th>
                   <th scope="col">
                     <span className="mono">Action</span>
@@ -116,8 +115,8 @@ export default function BillingPage() {
                           <span className="muted"> /mo</span>
                         ) : null}
                       </td>
-                      <td>{plan.node_limit}</td>
-                      <td>{plan.server_limit}</td>
+                      <td>{plan.vps_limit ?? plan.node_limit}</td>
+                      <td>{plan.app_limit ?? plan.server_limit}</td>
                       <td>{plan.subuser_limit}</td>
                       <td>
                         <button

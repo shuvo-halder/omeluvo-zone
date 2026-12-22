@@ -11,8 +11,8 @@ function DashboardShell({ children }: { children: ReactNode }) {
     {
       items: [
         { href: "/dashboard", label: "Dashboard", exact: true },
-        { href: "/dashboard/nodes", label: "My Nodes" },
-        { href: "/dashboard/servers", label: "Servers" },
+        { href: "/dashboard/vps", label: "My VPS" },
+        { href: "/dashboard/apps", label: "Apps" },
         { href: "/dashboard/billing", label: "Billing" },
         { href: "/dashboard/settings", label: "Settings" },
       ],

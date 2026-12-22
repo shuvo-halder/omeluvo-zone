@@ -56,8 +56,14 @@ func TestPostgresStoreLive(t *testing.T) {
 	if plans := st.Plans(); len(plans) != 3 {
 		t.Fatalf("plans=%d want 3", len(plans))
 	}
-	tpl, ok := st.TemplateBySlug("minecraft-java")
-	if !ok || len(tpl.Variables) == 0 {
-		t.Fatalf("minecraft template missing: %+v", tpl)
+	if catalog := st.ListTemplates(); len(catalog) != 10 {
+		t.Fatalf("catalog=%d want 10", len(catalog))
+	}
+	wp, ok := st.TemplateBySlug("wordpress")
+	if !ok || len(wp.Stack.Services) != 2 || len(wp.GeneratedSecretKeys()) != 2 {
+		t.Fatalf("wordpress catalog entry wrong: %+v", wp)
+	}
+	if mc, ok := st.TemplateBySlug("minecraft-java"); !ok || mc.Active {
+		t.Fatalf("minecraft must be inactive after 0003: %+v %v", mc, ok)
 	}
 }

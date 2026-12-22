@@ -37,6 +37,9 @@ export interface Plan {
   node_limit: number;
   server_limit: number;
   subuser_limit: number;
+  /** Phase 2 aliases (VPS = node, app = server) when the API sends them. */
+  vps_limit?: number;
+  app_limit?: number;
   price_usd_cents?: number;
   price_bdt_paisa?: number;
 }
@@ -46,6 +49,11 @@ export interface Usage {
   servers: number;
   node_limit: number;
   server_limit: number;
+  /** Phase 2 aliases (VPS = node, app = server) when the API sends them. */
+  vps?: number;
+  apps?: number;
+  vps_limit?: number;
+  app_limit?: number;
 }
 
 export interface MeResponse {
@@ -76,6 +84,8 @@ export interface PanelNode {
   id: string;
   name: string;
   status: NodeStatus;
+  /** Public IP of the VPS, when the agent/API knows it (Phase 2). */
+  public_ip?: string | null;
   hostname: string | null;
   os: string | null;
   arch: string | null;
@@ -127,7 +137,17 @@ export interface TemplateVariable {
   label: string;
   default_value: string;
   is_secret: boolean;
+  /** True when the API generates the value (e.g. a DB password) at create. */
+  generated?: boolean;
   rules?: string;
+}
+
+export type TemplateCategory = "website" | "app" | "database" | (string & {});
+
+export interface TemplateStackService {
+  name?: string;
+  image?: string;
+  [key: string]: unknown;
 }
 
 export interface PanelTemplate {
@@ -135,13 +155,98 @@ export interface PanelTemplate {
   slug: string;
   name: string;
   description: string;
-  docker_image: string;
+  category?: TemplateCategory;
+  /** True when the app is reached through a domain (websites / web apps). */
+  needs_domain?: boolean;
+  default_memory_mb?: number;
+  docker_image?: string;
   default_port: number;
   variables: TemplateVariable[];
+  stack?: { services: TemplateStackService[] };
 }
 
 export interface TemplatesResponse {
   templates: PanelTemplate[];
+}
+
+/* ------------------------------------------------------------------ */
+/* Phase 2: VPS + apps (a VPS is a node; an app is a deployed server)  */
+/* ------------------------------------------------------------------ */
+
+export interface VpsResponse {
+  vps: PanelNode[];
+  nodes: PanelNode[];
+}
+
+export type AppStatus = ServerStatus;
+
+export interface AppDomain {
+  hostname: string;
+  status: string;
+}
+
+export interface PanelApp {
+  id: string;
+  name: string;
+  status: AppStatus;
+  node_id: string;
+  node_name?: string | null;
+  node_public_ip?: string | null;
+  template_slug?: string | null;
+  category?: TemplateCategory | null;
+  memory_mb: number;
+  cpu_limit?: number;
+  /** Container port the app listens on. */
+  port: number;
+  /** Host port exposed publicly, when enabled. */
+  public_port?: number | null;
+  domains: AppDomain[];
+  env: Record<string, string>;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface AppsResponse {
+  apps: PanelApp[];
+}
+
+/**
+ * One-time credentials returned only by POST /apps. Show once, let the
+ * user copy them, then drop them — never persist this anywhere.
+ */
+export interface CredentialsOnce {
+  connection_string?: string;
+  admin_user?: string;
+  admin_password?: string;
+  note?: string;
+  [key: string]: unknown;
+}
+
+/** DNS record the user must create for an attached domain. */
+export interface DnsGuidance {
+  record_type: string;
+  host: string;
+  value: string;
+  note?: string;
+}
+
+export interface CreateAppInput {
+  name: string;
+  node_id: string;
+  template_slug?: string;
+  custom_image?: string;
+  container_port?: number;
+  domain?: string;
+  /** Expose the app on a public host port (mainly for databases). */
+  public_port?: boolean;
+  memory_mb?: number;
+  env?: Record<string, string>;
+}
+
+export interface CreateAppResponse {
+  app: PanelApp;
+  credentials_once?: CredentialsOnce | null;
+  dns?: DnsGuidance | null;
 }
 
 export interface CreateServerInput {
@@ -428,6 +533,97 @@ export function consoleSocketUrl(id: string): string {
   const base = API_BASE_URL.replace(/^http/, "ws");
   const token = getToken();
   return `${base}/api/v1/servers/${id}/console${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+}
+
+/* Phase 2 endpoints ------------------------------------------------- */
+
+export function vps(): Promise<VpsResponse> {
+  return apiFetch<VpsResponse>("/api/v1/vps");
+}
+
+export function apps(): Promise<AppsResponse> {
+  return apiFetch<AppsResponse>("/api/v1/apps");
+}
+
+export function createApp(input: CreateAppInput): Promise<CreateAppResponse> {
+  return apiFetch<CreateAppResponse>("/api/v1/apps", {
+    method: "POST",
+    body: input,
+  });
+}
+
+export function app(id: string): Promise<{ app: PanelApp }> {
+  return apiFetch<{ app: PanelApp }>(`/api/v1/apps/${id}`);
+}
+
+export function deleteApp(
+  id: string,
+): Promise<{ ok: boolean; agent_notified: boolean }> {
+  return apiFetch(`/api/v1/apps/${id}`, { method: "DELETE" });
+}
+
+export function appPower(
+  id: string,
+  action: PowerAction,
+): Promise<{ app: PanelApp }> {
+  return apiFetch<{ app: PanelApp }>(`/api/v1/apps/${id}/power`, {
+    method: "POST",
+    body: { action },
+  });
+}
+
+export function appStats(
+  id: string,
+): Promise<{ stats: ServerStats | null; status: string }> {
+  return apiFetch(`/api/v1/apps/${id}/stats`);
+}
+
+/** WebSocket URL for an app's live logs console (same pattern as servers). */
+export function appConsoleSocketUrl(id: string): string {
+  const base = API_BASE_URL.replace(/^http/, "ws");
+  const token = getToken();
+  return `${base}/api/v1/apps/${id}/console${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+}
+
+export function addAppDomain(
+  id: string,
+  hostname: string,
+): Promise<{ app: PanelApp; dns: DnsGuidance }> {
+  return apiFetch(`/api/v1/apps/${id}/domains`, {
+    method: "POST",
+    body: { hostname },
+  });
+}
+
+export function removeAppDomain(
+  id: string,
+  hostname: string,
+): Promise<{ app: PanelApp }> {
+  return apiFetch(
+    `/api/v1/apps/${id}/domains/${encodeURIComponent(hostname)}`,
+    { method: "DELETE" },
+  );
+}
+
+/** Replace the app's env. `applied` is false when it needs a recreate. */
+export function updateAppEnv(
+  id: string,
+  env: Record<string, string>,
+): Promise<{ app: PanelApp; applied: boolean }> {
+  return apiFetch(`/api/v1/apps/${id}/env`, {
+    method: "PUT",
+    body: { env },
+  });
+}
+
+export function setAppPublicPort(
+  id: string,
+  enabled: boolean,
+): Promise<{ app: PanelApp; applied: boolean }> {
+  return apiFetch(`/api/v1/apps/${id}/public-port`, {
+    method: "POST",
+    body: { enabled },
+  });
 }
 
 export function adminOverview(): Promise<AdminOverview> {
