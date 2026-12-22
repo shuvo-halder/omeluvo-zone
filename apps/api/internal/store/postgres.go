@@ -112,11 +112,10 @@ func (s *PostgresStore) migrate() error {
 // seed upserts plans and templates idempotently (safe on every boot).
 func (s *PostgresStore) seed() error {
 	for _, p := range SeedPlans() {
+		// DO NOTHING: admin plan edits (Phase 4 CRUD) must survive restarts.
 		if _, err := s.db.Exec(`INSERT INTO plans(slug,name,node_limit,server_limit,subuser_limit,backup_limit,price_usd_cents,price_bdt_paisa)
 			VALUES($1,$2,$3,$4,$5,$6,$7,$8)
-			ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,node_limit=EXCLUDED.node_limit,
-			server_limit=EXCLUDED.server_limit,subuser_limit=EXCLUDED.subuser_limit,backup_limit=EXCLUDED.backup_limit,
-			price_usd_cents=EXCLUDED.price_usd_cents,price_bdt_paisa=EXCLUDED.price_bdt_paisa,updated_at=now()`,
+			ON CONFLICT(slug) DO NOTHING`,
 			p.Slug, p.Name, p.NodeLimit, p.ServerLimit, p.SubuserLimit, p.BackupLimit, p.PriceUSDCents, p.PriceBDTPaisa); err != nil {
 			return fmt.Errorf("seed plan %s: %w", p.Slug, err)
 		}
@@ -128,7 +127,7 @@ func (s *PostgresStore) seed() error {
 			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 			ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,
 			docker_image=EXCLUDED.docker_image,default_port=EXCLUDED.default_port,
-			category=EXCLUDED.category,is_public=EXCLUDED.is_public,needs_domain=EXCLUDED.needs_domain,
+			category=EXCLUDED.category,needs_domain=EXCLUDED.needs_domain,
 			default_memory_mb=EXCLUDED.default_memory_mb,stack=EXCLUDED.stack,updated_at=now()`,
 			t.ID, t.Slug, t.Name, t.Description, t.DockerImage, t.StartupCommand, t.DefaultPort,
 			t.Category, t.Active, t.NeedsDomain, t.DefaultMemoryMB, stackJSON); err != nil {
@@ -157,7 +156,7 @@ func (s *PostgresStore) logErr(op string, err error) {
 // --- Plans -----------------------------------------------------------------
 
 func (s *PostgresStore) Plans() []Plan {
-	rows, err := s.db.Query(`SELECT slug,name,node_limit,server_limit,subuser_limit,backup_limit,price_usd_cents,price_bdt_paisa
+	rows, err := s.db.Query(`SELECT slug,name,node_limit,server_limit,subuser_limit,backup_limit,price_usd_cents,price_bdt_paisa,is_active
 		FROM plans WHERE is_active ORDER BY price_usd_cents, slug`)
 	if err != nil {
 		s.logErr("Plans", err)
@@ -167,7 +166,7 @@ func (s *PostgresStore) Plans() []Plan {
 	var out []Plan
 	for rows.Next() {
 		var p Plan
-		if err := rows.Scan(&p.Slug, &p.Name, &p.NodeLimit, &p.ServerLimit, &p.SubuserLimit, &p.BackupLimit, &p.PriceUSDCents, &p.PriceBDTPaisa); err == nil {
+		if err := rows.Scan(&p.Slug, &p.Name, &p.NodeLimit, &p.ServerLimit, &p.SubuserLimit, &p.BackupLimit, &p.PriceUSDCents, &p.PriceBDTPaisa, &p.IsActive); err == nil {
 			out = append(out, p)
 		}
 	}
@@ -176,9 +175,9 @@ func (s *PostgresStore) Plans() []Plan {
 
 func (s *PostgresStore) PlanBySlug(slug string) (Plan, bool) {
 	var p Plan
-	err := s.db.QueryRow(`SELECT slug,name,node_limit,server_limit,subuser_limit,backup_limit,price_usd_cents,price_bdt_paisa
+	err := s.db.QueryRow(`SELECT slug,name,node_limit,server_limit,subuser_limit,backup_limit,price_usd_cents,price_bdt_paisa,is_active
 		FROM plans WHERE slug=$1`, slug).
-		Scan(&p.Slug, &p.Name, &p.NodeLimit, &p.ServerLimit, &p.SubuserLimit, &p.BackupLimit, &p.PriceUSDCents, &p.PriceBDTPaisa)
+		Scan(&p.Slug, &p.Name, &p.NodeLimit, &p.ServerLimit, &p.SubuserLimit, &p.BackupLimit, &p.PriceUSDCents, &p.PriceBDTPaisa, &p.IsActive)
 	if err != nil {
 		s.logErr("PlanBySlug", err)
 		return Plan{}, false
@@ -188,12 +187,16 @@ func (s *PostgresStore) PlanBySlug(slug string) (Plan, bool) {
 
 // --- Users -----------------------------------------------------------------
 
-const userCols = `u.id::text,u.email::text,u.name,u.password_hash,u.role,COALESCE(p.slug,'free'),u.created_at`
+const userCols = `u.id::text,u.email::text,u.name,u.password_hash,u.role,COALESCE(p.slug,'free'),u.created_at,u.suspended_at,u.suspension_reason`
 const userJoin = `FROM users u LEFT JOIN plans p ON p.id=u.plan_id`
 
 func scanUser(row interface{ Scan(...any) error }) (User, error) {
 	var u User
-	err := row.Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.Role, &u.PlanSlug, &u.CreatedAt)
+	var suspendedAt sql.NullTime
+	err := row.Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.Role, &u.PlanSlug, &u.CreatedAt, &suspendedAt, &u.SuspensionReason)
+	if suspendedAt.Valid {
+		u.SuspendedAt = &suspendedAt.Time
+	}
 	return u, err
 }
 

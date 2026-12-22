@@ -964,6 +964,7 @@ func (s *Server) schedulerTick(now time.Time) {
 		}
 		go s.runCronJob(job)
 	}
+	s.billingTick(now)
 	s.store.PruneMetrics(now.Add(-7 * 24 * time.Hour))
 	for _, node := range s.store.ListAllNodes() {
 		if node.Status == store.NodeStatusOnline && node.LastHeartbeatAt != nil &&

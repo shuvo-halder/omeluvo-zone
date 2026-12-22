@@ -28,6 +28,8 @@ export interface User {
   name: string;
   role: Role;
   plan_slug: string;
+  suspended?: boolean;
+  suspension_reason?: string;
   created_at?: string;
 }
 
@@ -42,6 +44,8 @@ export interface Plan {
   app_limit?: number;
   price_usd_cents?: number;
   price_bdt_paisa?: number;
+  backup_limit?: number;
+  is_active?: boolean;
 }
 
 export interface Usage {
@@ -272,6 +276,17 @@ export interface AdminOverview {
   nodes_total: number;
   nodes_online: number;
   servers: number;
+  apps?: number;
+  vps_total?: number;
+  vps_online?: number;
+  plans?: Plan[];
+  mrr_minor?: Record<string, number>;
+  active_subscriptions?: number;
+  open_invoices?: number;
+  open_invoice_amount_minor?: Record<string, number>;
+  suspended_users?: number;
+  open_tickets?: number;
+  gateways?: GatewayStatus[];
 }
 
 export interface AdminUser {
@@ -280,6 +295,11 @@ export interface AdminUser {
   name: string;
   role: Role;
   plan_slug: string;
+  suspended?: boolean;
+  suspension_reason?: string;
+  vps_count?: number;
+  app_count?: number;
+  subscription?: Subscription;
   created_at?: string;
 }
 
@@ -632,6 +652,302 @@ export function adminOverview(): Promise<AdminOverview> {
 
 export function adminUsers(): Promise<AdminUsersResponse> {
   return apiFetch<AdminUsersResponse>("/api/v1/admin/users");
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Phase 4: billing, admin, tickets, announcements                     */
+/* ------------------------------------------------------------------ */
+
+export interface GatewayStatus {
+  name: string;
+  currency: string;
+  configured: boolean;
+}
+
+export interface Subscription {
+  id: string;
+  plan_slug: string;
+  status: string;
+  gateway: string;
+  currency: string;
+  current_period_start?: string | null;
+  current_period_end?: string | null;
+  grace_ends_at?: string | null;
+  cancel_at_period_end: boolean;
+  pending_plan_slug?: string;
+}
+
+export interface Invoice {
+  id: string;
+  number: string;
+  user_id: string;
+  plan_slug: string;
+  description: string;
+  amount_minor: number;
+  currency: string;
+  status: string;
+  gateway: string;
+  due_at?: string | null;
+  paid_at?: string | null;
+  created_at: string;
+  owner_email?: string;
+}
+
+export interface Payment {
+  id: string;
+  invoice_id: string;
+  invoice_number?: string;
+  owner_email?: string;
+  gateway: string;
+  currency: string;
+  amount_minor: number;
+  status: string;
+  gateway_txn_id: string;
+  reference: string;
+  created_at: string;
+}
+
+export interface BillingResponse {
+  plan: Plan;
+  plans: Plan[];
+  subscription: Subscription;
+  usage: Usage;
+  gateways: GatewayStatus[];
+  invoices: Invoice[];
+  payments: Payment[];
+  suspended: boolean;
+  prices_are_draft: boolean;
+}
+
+export interface CheckoutResponse {
+  invoice: Invoice;
+  payment: Payment;
+  redirect_url?: string;
+  instructions?: string;
+  gateway: string;
+}
+
+export interface Announcement {
+  id: string;
+  title: string;
+  body: string;
+  active: boolean;
+  starts_at?: string | null;
+  ends_at?: string | null;
+  created_at: string;
+}
+
+export interface TicketReply {
+  id: string;
+  body: string;
+  is_admin: boolean;
+  author: string;
+  created_at: string;
+}
+
+export interface Ticket {
+  id: string;
+  user_id: string;
+  owner_email?: string;
+  subject: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+  replies?: TicketReply[];
+}
+
+export function billing(): Promise<BillingResponse> {
+  return apiFetch<BillingResponse>("/api/v1/billing");
+}
+
+export function checkout(planSlug: string, gateway: string): Promise<CheckoutResponse> {
+  return apiFetch<CheckoutResponse>("/api/v1/billing/checkout", {
+    method: "POST",
+    body: {
+      plan_slug: planSlug,
+      gateway,
+      idempotency_key: `web-${planSlug}-${gateway}-${Date.now()}`,
+    },
+  });
+}
+
+export function mockComplete(paymentId: string): Promise<{ ok: boolean; invoice: Invoice }> {
+  return apiFetch("/api/v1/billing/mock/complete", {
+    method: "POST",
+    body: { payment_id: paymentId },
+  });
+}
+
+export function cancelSubscription(immediate: boolean): Promise<{ subscription: Subscription }> {
+  return apiFetch("/api/v1/billing/cancel", { method: "POST", body: { immediate } });
+}
+
+export function downgradePlan(planSlug: string): Promise<{ subscription: Subscription }> {
+  return apiFetch("/api/v1/billing/downgrade", {
+    method: "POST",
+    body: { plan_slug: planSlug },
+  });
+}
+
+export function invoiceDetail(id: string): Promise<{
+  invoice: Invoice;
+  payments: Payment[];
+  receipt: { billed_to: string; billed_name: string; seller: string };
+}> {
+  return apiFetch(`/api/v1/billing/invoices/${id}`);
+}
+
+export function announcements(): Promise<{ announcements: Announcement[]; banner: string }> {
+  return apiFetch("/api/v1/announcements");
+}
+
+export function tickets(): Promise<{ tickets: Ticket[] }> {
+  return apiFetch("/api/v1/tickets");
+}
+
+export function createTicket(subject: string, body: string): Promise<{ ticket: Ticket }> {
+  return apiFetch("/api/v1/tickets", { method: "POST", body: { subject, body } });
+}
+
+export function ticketDetail(id: string): Promise<{ ticket: Ticket }> {
+  return apiFetch(`/api/v1/tickets/${id}`);
+}
+
+export function replyTicket(id: string, body: string): Promise<{ ticket: Ticket }> {
+  return apiFetch(`/api/v1/tickets/${id}/replies`, { method: "POST", body: { body } });
+}
+
+export function closeTicket(id: string): Promise<{ ticket: Ticket }> {
+  return apiFetch(`/api/v1/tickets/${id}/close`, { method: "POST", body: {} });
+}
+
+/* Admin */
+
+export function adminUserDetail(id: string): Promise<{
+  user: AdminUser;
+  vps: PanelNode[];
+  apps: Array<Record<string, unknown>>;
+  invoices: Invoice[];
+}> {
+  return apiFetch(`/api/v1/admin/users/${id}`);
+}
+
+export function adminSetUserPlan(id: string, planSlug: string): Promise<{ user: AdminUser }> {
+  return apiFetch(`/api/v1/admin/users/${id}/plan`, {
+    method: "POST",
+    body: { plan_slug: planSlug },
+  });
+}
+
+export function adminSuspendUser(id: string, reason: string): Promise<{ user: AdminUser }> {
+  return apiFetch(`/api/v1/admin/users/${id}/suspend`, {
+    method: "POST",
+    body: { reason },
+  });
+}
+
+export function adminUnsuspendUser(id: string): Promise<{ user: AdminUser }> {
+  return apiFetch(`/api/v1/admin/users/${id}/unsuspend`, { method: "POST", body: {} });
+}
+
+export function adminVps(): Promise<{ vps: Array<Record<string, any>> }> {
+  return apiFetch("/api/v1/admin/vps");
+}
+
+export function adminApps(): Promise<{ apps: Array<Record<string, any>> }> {
+  return apiFetch("/api/v1/admin/apps");
+}
+
+export function adminPlans(): Promise<{ plans: Plan[]; prices_are_draft: boolean }> {
+  return apiFetch("/api/v1/admin/plans");
+}
+
+export function adminCreatePlan(plan: Record<string, unknown>): Promise<{ plan: Plan }> {
+  return apiFetch("/api/v1/admin/plans", { method: "POST", body: plan });
+}
+
+export function adminUpdatePlan(slug: string, plan: Record<string, unknown>): Promise<{ plan: Plan }> {
+  return apiFetch(`/api/v1/admin/plans/${slug}`, { method: "PUT", body: plan });
+}
+
+export function adminTemplates(): Promise<{ templates: Array<Record<string, any>> }> {
+  return apiFetch("/api/v1/admin/templates");
+}
+
+export function adminToggleTemplate(slug: string): Promise<{ slug: string; active: boolean }> {
+  return apiFetch(`/api/v1/admin/templates/${slug}/toggle`, { method: "POST", body: {} });
+}
+
+export function adminInvoices(): Promise<{ invoices: Invoice[] }> {
+  return apiFetch("/api/v1/admin/invoices");
+}
+
+export function adminMarkPaid(id: string, reference: string): Promise<{ invoice: Invoice }> {
+  return apiFetch(`/api/v1/admin/invoices/${id}/mark-paid`, {
+    method: "POST",
+    body: { reference },
+  });
+}
+
+export function adminVoidInvoice(id: string): Promise<{ invoice: Invoice }> {
+  return apiFetch(`/api/v1/admin/invoices/${id}/void`, { method: "POST", body: {} });
+}
+
+export function adminPayments(): Promise<{ payments: Payment[] }> {
+  return apiFetch("/api/v1/admin/payments");
+}
+
+export function adminRefundRecord(id: string, note: string): Promise<{ payment: Payment }> {
+  return apiFetch(`/api/v1/admin/payments/${id}/refund`, {
+    method: "POST",
+    body: { note },
+  });
+}
+
+export function adminAnnouncements(): Promise<{ announcements: Announcement[] }> {
+  return apiFetch("/api/v1/admin/announcements");
+}
+
+export function adminCreateAnnouncement(body: Record<string, unknown>): Promise<{ announcement: Announcement }> {
+  return apiFetch("/api/v1/admin/announcements", { method: "POST", body });
+}
+
+export function adminUpdateAnnouncement(id: string, body: Record<string, unknown>): Promise<{ announcement: Announcement }> {
+  return apiFetch(`/api/v1/admin/announcements/${id}`, { method: "PUT", body });
+}
+
+export function adminDeleteAnnouncement(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/v1/admin/announcements/${id}`, { method: "DELETE" });
+}
+
+export function adminTickets(): Promise<{ tickets: Ticket[] }> {
+  return apiFetch("/api/v1/admin/tickets");
+}
+
+export function adminReplyTicket(id: string, body: string): Promise<{ ticket: Ticket }> {
+  return apiFetch(`/api/v1/admin/tickets/${id}/replies`, { method: "POST", body: { body } });
+}
+
+export function adminCloseTicket(id: string): Promise<{ ticket: Ticket }> {
+  return apiFetch(`/api/v1/admin/tickets/${id}/close`, { method: "POST", body: {} });
+}
+
+export function adminAudit(): Promise<{ audit: Array<Record<string, any>> }> {
+  return apiFetch("/api/v1/admin/audit");
+}
+
+export function adminSettings(): Promise<Record<string, any>> {
+  return apiFetch("/api/v1/admin/settings");
+}
+
+export function adminUpdateSettings(body: Record<string, unknown>): Promise<Record<string, any>> {
+  return apiFetch("/api/v1/admin/settings", { method: "PUT", body });
+}
+
+export function formatMoney(minor: number, currency: string): string {
+  const major = (minor / 100).toFixed(2);
+  return currency === "USD" ? `$${major}` : `৳${major}`;
 }
 
 /* ------------------------------------------------------------------ */

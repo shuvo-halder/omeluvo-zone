@@ -17,22 +17,24 @@ import (
 	"time"
 
 	"github.com/omeluvo-zone/api/internal/auth"
+	"github.com/omeluvo-zone/api/internal/billing"
 	"github.com/omeluvo-zone/api/internal/config"
 	"github.com/omeluvo-zone/api/internal/store"
 )
 
 // Version is reported by /healthz.
-const Version = "0.4.0"
+const Version = "0.5.0"
 
 const sessionCookieName = "oz_session"
 
 // Server wires configuration and storage to HTTP handlers.
 type Server struct {
-	cfg    config.Config
-	store  store.Store
-	logger *log.Logger
-	mux    *http.ServeMux
-	hub    *Hub
+	cfg      config.Config
+	store    store.Store
+	logger   *log.Logger
+	mux      *http.ServeMux
+	hub      *Hub
+	gateways *billing.Registry
 }
 
 // New builds a Server with all routes registered.
@@ -40,7 +42,7 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	if logger == nil {
 		logger = log.Default()
 	}
-	s := &Server{cfg: cfg, store: st, logger: logger, mux: http.NewServeMux(), hub: NewHub()}
+	s := &Server{cfg: cfg, store: st, logger: logger, mux: http.NewServeMux(), hub: NewHub(), gateways: billing.NewRegistry(cfg, nil)}
 
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 
@@ -106,8 +108,53 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	s.mux.HandleFunc("POST /api/v1/agent/heartbeat", s.handleAgentHeartbeat)
 	s.mux.HandleFunc("GET /api/v1/agent/ws", s.handleAgentWS)
 
+	// Phase 4: billing + announcements + tickets.
+	s.mux.HandleFunc("GET /api/v1/billing", s.handleBilling)
+	s.mux.HandleFunc("POST /api/v1/billing/checkout", s.handleCheckout)
+	s.mux.HandleFunc("POST /api/v1/billing/cancel", s.handleCancelSubscription)
+	s.mux.HandleFunc("POST /api/v1/billing/downgrade", s.handleDowngrade)
+	s.mux.HandleFunc("GET /api/v1/billing/invoices", s.handleListInvoices)
+	s.mux.HandleFunc("GET /api/v1/billing/invoices/{id}", s.handleGetInvoice)
+	s.mux.HandleFunc("POST /api/v1/billing/mock/complete", s.handleMockComplete)
+	s.mux.HandleFunc("GET /api/v1/billing/bkash/callback", s.handleBkashCallback)
+	s.mux.HandleFunc("GET /api/v1/billing/nagad/callback", s.handleNagadCallback)
+	s.mux.HandleFunc("POST /api/v1/webhooks/stripe", s.handleStripeWebhook)
+	s.mux.HandleFunc("GET /api/v1/announcements", s.handleAnnouncements)
+	s.mux.HandleFunc("GET /api/v1/tickets", s.handleListTickets)
+	s.mux.HandleFunc("POST /api/v1/tickets", s.handleCreateTicket)
+	s.mux.HandleFunc("GET /api/v1/tickets/{id}", s.handleGetTicket)
+	s.mux.HandleFunc("POST /api/v1/tickets/{id}/replies", s.handleTicketReply)
+	s.mux.HandleFunc("POST /api/v1/tickets/{id}/close", s.handleCloseTicket)
+
 	s.mux.HandleFunc("GET /api/v1/admin/overview", s.handleAdminOverview)
 	s.mux.HandleFunc("GET /api/v1/admin/users", s.handleAdminUsers)
+	s.mux.HandleFunc("GET /api/v1/admin/users/{id}", s.handleAdminUserDetail)
+	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/plan", s.handleAdminSetUserPlan)
+	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/suspend", s.handleAdminSuspendUser)
+	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/unsuspend", s.handleAdminUnsuspendUser)
+	s.mux.HandleFunc("GET /api/v1/admin/vps", s.handleAdminVPS)
+	s.mux.HandleFunc("GET /api/v1/admin/apps", s.handleAdminApps)
+	s.mux.HandleFunc("GET /api/v1/admin/plans", s.handleAdminPlans)
+	s.mux.HandleFunc("POST /api/v1/admin/plans", s.handleAdminCreatePlan)
+	s.mux.HandleFunc("PUT /api/v1/admin/plans/{slug}", s.handleAdminUpdatePlan)
+	s.mux.HandleFunc("GET /api/v1/admin/templates", s.handleAdminTemplates)
+	s.mux.HandleFunc("POST /api/v1/admin/templates/{slug}/toggle", s.handleAdminToggleTemplate)
+	s.mux.HandleFunc("GET /api/v1/admin/invoices", s.handleAdminInvoices)
+	s.mux.HandleFunc("POST /api/v1/admin/invoices/{id}/mark-paid", s.handleAdminMarkPaid)
+	s.mux.HandleFunc("POST /api/v1/admin/invoices/{id}/void", s.handleAdminVoidInvoice)
+	s.mux.HandleFunc("GET /api/v1/admin/payments", s.handleAdminPayments)
+	s.mux.HandleFunc("POST /api/v1/admin/payments/{id}/refund", s.handleAdminRefundRecord)
+	s.mux.HandleFunc("GET /api/v1/admin/announcements", s.handleAdminAnnouncements)
+	s.mux.HandleFunc("POST /api/v1/admin/announcements", s.handleAdminCreateAnnouncement)
+	s.mux.HandleFunc("PUT /api/v1/admin/announcements/{id}", s.handleAdminUpdateAnnouncement)
+	s.mux.HandleFunc("DELETE /api/v1/admin/announcements/{id}", s.handleAdminDeleteAnnouncement)
+	s.mux.HandleFunc("GET /api/v1/admin/tickets", s.handleAdminTickets)
+	s.mux.HandleFunc("POST /api/v1/admin/tickets/{id}/replies", s.handleAdminTicketReply)
+	s.mux.HandleFunc("POST /api/v1/admin/tickets/{id}/close", s.handleAdminCloseTicket)
+	s.mux.HandleFunc("GET /api/v1/admin/audit", s.handleAdminAudit)
+	s.mux.HandleFunc("GET /api/v1/admin/settings", s.handleAdminSettings)
+	s.mux.HandleFunc("PUT /api/v1/admin/settings", s.handleAdminUpdateSettings)
+	s.mux.HandleFunc("GET /api/v1/admin/webhooks", s.handleAdminWebhooks)
 
 	return s
 }

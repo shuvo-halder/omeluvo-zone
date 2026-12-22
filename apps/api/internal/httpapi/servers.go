@@ -176,6 +176,9 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	if !s.requireNotSuspended(w, user) {
+		return
+	}
 	name := strings.TrimSpace(req.Name)
 	if !serverNameRe.MatchString(name) {
 		writeError(w, http.StatusBadRequest, "validation_error",

@@ -15,16 +15,18 @@ import (
 // --- response shapes ------------------------------------------------------
 
 type userJSON struct {
-	ID        string `json:"id"`
-	Email     string `json:"email"`
-	Name      string `json:"name"`
-	Role      string `json:"role"`
-	PlanSlug  string `json:"plan_slug"`
-	CreatedAt string `json:"created_at,omitempty"`
+	ID               string `json:"id"`
+	Email            string `json:"email"`
+	Name             string `json:"name"`
+	Role             string `json:"role"`
+	PlanSlug         string `json:"plan_slug"`
+	Suspended        bool   `json:"suspended"`
+	SuspensionReason string `json:"suspension_reason,omitempty"`
+	CreatedAt        string `json:"created_at,omitempty"`
 }
 
 func toUserJSON(u store.User, withCreatedAt bool) userJSON {
-	out := userJSON{ID: u.ID, Email: u.Email, Name: u.Name, Role: u.Role, PlanSlug: u.PlanSlug}
+	out := userJSON{ID: u.ID, Email: u.Email, Name: u.Name, Role: u.Role, PlanSlug: u.PlanSlug, Suspended: u.Suspended(), SuspensionReason: u.SuspensionReason}
 	if withCreatedAt {
 		out.CreatedAt = u.CreatedAt.UTC().Format(time.RFC3339)
 	}
@@ -259,6 +261,9 @@ func (s *Server) handleCreateJoinToken(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	if !s.requireNotSuspended(w, user) {
+		return
+	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		name = "My Node"
@@ -335,6 +340,10 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if owner, ok := s.store.UserByID(joinToken.OwnerID); ok && owner.Suspended() {
+		writeError(w, http.StatusForbidden, "account_suspended", "This account is suspended. Existing apps keep running; contact support.")
+		return
+	}
 	agentToken, err := auth.GenerateToken()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Could not register agent.")
@@ -398,34 +407,6 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		"ok":          true,
 		"server_time": now.Format(time.RFC3339),
 	})
-}
-
-// --- admin ----------------------------------------------------------------
-
-func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAdmin(w, r); !ok {
-		return
-	}
-	users, nodesTotal, nodesOnline, servers := s.store.Counts()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"users":        users,
-		"nodes_total":  nodesTotal,
-		"nodes_online": nodesOnline,
-		"servers":      servers,
-		"plans":        s.store.Plans(),
-	})
-}
-
-func (s *Server) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAdmin(w, r); !ok {
-		return
-	}
-	users := s.store.ListUsers()
-	out := make([]userJSON, 0, len(users))
-	for _, u := range users {
-		out = append(out, toUserJSON(u, true))
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"users": out})
 }
 
 // clientIP extracts the peer IP (X-Forwarded-For first hop when proxied).
