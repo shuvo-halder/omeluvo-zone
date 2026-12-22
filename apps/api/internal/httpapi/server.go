@@ -6,10 +6,12 @@
 package httpapi
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -20,7 +22,7 @@ import (
 )
 
 // Version is reported by /healthz.
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 const sessionCookieName = "oz_session"
 
@@ -30,14 +32,15 @@ type Server struct {
 	store  store.Store
 	logger *log.Logger
 	mux    *http.ServeMux
+	hub    *Hub
 }
 
-// New builds a Server with all Phase 0 routes registered.
+// New builds a Server with all routes registered.
 func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	if logger == nil {
 		logger = log.Default()
 	}
-	s := &Server{cfg: cfg, store: st, logger: logger, mux: http.NewServeMux()}
+	s := &Server{cfg: cfg, store: st, logger: logger, mux: http.NewServeMux(), hub: NewHub()}
 
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 
@@ -49,10 +52,18 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	s.mux.HandleFunc("GET /api/v1/plans", s.handlePlans)
 	s.mux.HandleFunc("GET /api/v1/nodes", s.handleListNodes)
 	s.mux.HandleFunc("POST /api/v1/nodes/join-token", s.handleCreateJoinToken)
-	s.mux.HandleFunc("GET /api/v1/servers", s.handleListServers)
+	s.mux.HandleFunc("GET /api/v1/templates", s.handleListTemplates)
+	s.mux.HandleFunc("GET /api/v1/servers", s.handleListServersV1)
+	s.mux.HandleFunc("POST /api/v1/servers", s.handleCreateServer)
+	s.mux.HandleFunc("GET /api/v1/servers/{id}", s.handleGetServer)
+	s.mux.HandleFunc("DELETE /api/v1/servers/{id}", s.handleDeleteServer)
+	s.mux.HandleFunc("POST /api/v1/servers/{id}/power", s.handleServerPower)
+	s.mux.HandleFunc("GET /api/v1/servers/{id}/stats", s.handleServerStats)
+	s.mux.HandleFunc("GET /api/v1/servers/{id}/console", s.handleServerConsoleWS)
 
 	s.mux.HandleFunc("POST /api/v1/agent/register", s.handleAgentRegister)
 	s.mux.HandleFunc("POST /api/v1/agent/heartbeat", s.handleAgentHeartbeat)
+	s.mux.HandleFunc("GET /api/v1/agent/ws", s.handleAgentWS)
 
 	s.mux.HandleFunc("GET /api/v1/admin/overview", s.handleAdminOverview)
 	s.mux.HandleFunc("GET /api/v1/admin/users", s.handleAdminUsers)
@@ -75,6 +86,22 @@ type statusRecorder struct {
 func (r *statusRecorder) WriteHeader(code int) {
 	r.status = code
 	r.ResponseWriter.WriteHeader(code)
+}
+
+// Hijack passes through so WebSocket upgrades work behind the logger.
+func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := r.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("hijacking not supported")
+	}
+	r.status = http.StatusSwitchingProtocols
+	return hj.Hijack()
+}
+
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 func (s *Server) withLogging(next http.Handler) http.Handler {

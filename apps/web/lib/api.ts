@@ -96,23 +96,70 @@ export interface JoinTokenResponse {
   install_command: string;
 }
 
-/**
- * Server creation lands in Phase 1, so the Phase 0 contract only
- * guarantees `GET /servers -> { servers: [] }`. Fields beyond `id`
- * are optional so the list page renders whatever the API sends.
- */
+export type ServerStatus =
+  | "installing" | "starting" | "online" | "stopping" | "offline" | "error"
+  | (string & {});
+
 export interface PanelServer {
   id: string;
-  name?: string;
-  status?: string;
-  node_id?: string;
+  name: string;
+  status: ServerStatus;
+  node_id: string;
   node_name?: string;
-  created_at?: string;
-  [key: string]: unknown;
+  template_id: string;
+  template_slug: string;
+  container_id?: string;
+  memory_mb: number;
+  cpu_limit: number;
+  disk_mb: number;
+  port: number;
+  protocol: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface ServersResponse {
   servers: PanelServer[];
+}
+
+export interface TemplateVariable {
+  key: string;
+  label: string;
+  default_value: string;
+  is_secret: boolean;
+  rules?: string;
+}
+
+export interface PanelTemplate {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  docker_image: string;
+  default_port: number;
+  variables: TemplateVariable[];
+}
+
+export interface TemplatesResponse {
+  templates: PanelTemplate[];
+}
+
+export interface CreateServerInput {
+  name: string;
+  node_id: string;
+  template_slug: string;
+  memory_mb: number;
+  cpu_limit?: number;
+  env?: Record<string, string>;
+}
+
+export interface ServerStats {
+  cpu_percent: number;
+  memory_mb: number;
+  memory_percent: number;
+  net_rx_mb: number;
+  net_tx_mb: number;
+  at?: string;
 }
 
 export interface AdminOverview {
@@ -333,6 +380,54 @@ export function createJoinToken(name: string): Promise<JoinTokenResponse> {
 
 export function servers(): Promise<ServersResponse> {
   return apiFetch<ServersResponse>("/api/v1/servers");
+}
+
+export function templates(): Promise<TemplatesResponse> {
+  return apiFetch<TemplatesResponse>("/api/v1/templates");
+}
+
+export function createServer(
+  input: CreateServerInput,
+): Promise<{ server: PanelServer }> {
+  return apiFetch<{ server: PanelServer }>("/api/v1/servers", {
+    method: "POST",
+    body: input,
+  });
+}
+
+export function server(id: string): Promise<{ server: PanelServer }> {
+  return apiFetch<{ server: PanelServer }>(`/api/v1/servers/${id}`);
+}
+
+export type PowerAction = "start" | "stop" | "restart" | "kill";
+
+export function serverPower(
+  id: string,
+  action: PowerAction,
+): Promise<{ server: PanelServer }> {
+  return apiFetch<{ server: PanelServer }>(`/api/v1/servers/${id}/power`, {
+    method: "POST",
+    body: { action },
+  });
+}
+
+export function deleteServer(
+  id: string,
+): Promise<{ ok: boolean; agent_notified: boolean }> {
+  return apiFetch(`/api/v1/servers/${id}`, { method: "DELETE" });
+}
+
+export function serverStats(
+  id: string,
+): Promise<{ stats: ServerStats | null; status: string }> {
+  return apiFetch(`/api/v1/servers/${id}/stats`);
+}
+
+/** WebSocket URL for the live console (token via query: browsers cannot set WS headers). */
+export function consoleSocketUrl(id: string): string {
+  const base = API_BASE_URL.replace(/^http/, "ws");
+  const token = getToken();
+  return `${base}/api/v1/servers/${id}/console${token ? `?token=${encodeURIComponent(token)}` : ""}`;
 }
 
 export function adminOverview(): Promise<AdminOverview> {

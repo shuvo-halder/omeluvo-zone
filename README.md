@@ -9,7 +9,7 @@ sell hosting: the servers run on hardware the customer already owns or rents.
 - Model: freemium — limits are on nodes / servers / subusers, not on the
   customer's own hardware
 - Payments (Phase 3): bKash / Nagad in BDT, Stripe in USD. The schema fields
-  for both gateways already exist; no payment code runs in Phase 0.
+  for both gateways already exist; no payment code runs yet.
 
 | Plan | Price (draft) | Nodes | Servers | Subusers |
 |------|---------------|-------|---------|----------|
@@ -32,7 +32,7 @@ sell hosting: the servers run on hardware the customer already owns or rents.
                         └──────┼──────────────────────────────────┘
                                │  join token (one-time, hashed)
                                │  agent token (hashed at rest)
-                               │  Phase 1: WSS / mTLS channel
+                               │  WSS agent channel (mTLS optional)
               ┌────────────────┼────────────────┐
               ▼                ▼                ▼
         Customer VPS     Customer VPS     Customer VPS
@@ -45,14 +45,16 @@ sell hosting: the servers run on hardware the customer already owns or rents.
 ```
 
 - **apps/api** — Go panel API. Auth, plans/limits, nodes, servers, templates,
-  billing records, admin. Phase 0 uses an **in-memory store**; the PostgreSQL
-  schema in `db/migrations/` is ready for the Phase 1 swap.
+  billing records, admin. PostgreSQL store when `DATABASE_URL` is set
+  (migrations + seeds run at boot); in-memory fallback for dev/tests.
 - **apps/agent** — Go daemon the customer installs on their own VPS. It joins
-  with a one-time join token, then heartbeats and (Phase 1+) controls Docker
+  with a one-time join token, holds an outbound WebSocket to the panel
+  (heartbeat, commands, console/stats events) and controls Docker
   containers on that machine. The panel never logs into the VPS.
-- **apps/web** — Next.js customer + admin panel shell.
-- **PostgreSQL 16** — system of record from Phase 1 (schema ships now).
-- **Redis 7** — sessions / queues / rate limits / pub-sub from Phase 1+.
+- **apps/web** — Next.js customer + admin panel (create-server wizard,
+  live console, power controls).
+- **PostgreSQL 16** — system of record (schema in `db/migrations/`).
+- **Redis 7** — in compose; sessions/queues/rate limits land in later phases.
 
 ## Repo layout
 
@@ -68,9 +70,11 @@ omeluvo-zone/
 │   └── web/                   # Next.js panel       (:3000)
 ├── db/
 │   └── migrations/
-│       └── 0001_init.sql      # full PostgreSQL schema + plan seeds
+│       ├── 0001_init.sql      # full PostgreSQL schema + plan seeds
+│       └── 0002_phase1.sql    # sessions.revoked_at, server env, Minecraft seed
 └── docs/
-    └── PHASE0.md              # what Phase 0 built, what is stubbed, Phase 1 list
+    ├── PHASE0.md              # Phase 0 foundation notes
+    └── PHASE1.md              # Phase 1 vertical slice: what works, evidence, gaps
 ```
 
 ## Quickstart
@@ -128,38 +132,41 @@ before any deployment.
 | `NEXT_PUBLIC_API_URL` | `http://localhost:8080` | API URL the browser calls (baked into web build) |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `omeluvo` / `omeluvo` / `omeluvo` | Compose Postgres credentials |
 
-## Phase 0 scope
+## Status — Phase 1 (vertical slice)
 
-Phase 0 is the **foundation**: repo shape, schema, API/agent/web skeletons that
-boot and talk to each other. It is not yet usable to run a real game server.
+Register → connect your own VPS with the agent → create a Minecraft server
+from the panel → live console, commands, power controls, stats, delete —
+with freemium plan limits enforced. See [`docs/PHASE1.md`](docs/PHASE1.md)
+for details, verification evidence and honest gaps (notably: real-Docker
+boot not yet verified on a VPS, mTLS cert issuance is Phase 4).
 
 **Built**
 
-- Go API skeleton (health check, auth + panel endpoints) on an in-memory store
-- Go agent skeleton (join/heartbeat shape, no Docker control yet)
-- Next.js web shell (customer + admin routes, wired to the API URL)
-- Full PostgreSQL schema (`db/migrations/0001_init.sql`) incl. plans,
-  subscriptions, invoices, payments, nodes, servers, templates, subusers,
-  backups, databases, schedules, API keys, audit logs, tickets, announcements
+- PostgreSQL store (embedded migrations + idempotent plan/template seeds),
+  in-memory fallback when `DATABASE_URL` is unset
+- Agent WebSocket channel (outbound from the VPS, hashed credential,
+  heartbeat, commands, console/stats events, reconnect/backoff)
+- Docker lifecycle in the agent via the Engine API over the unix socket
+  (create/start/stop/restart/kill/remove, logs, stdin, stats, isolation
+  limits) with the Minecraft (Java) template seeded
+- Server APIs + audit log; web create-server wizard, server list with live
+  status, server detail page with live console
 - Docker Compose stack: Postgres + Redis + API + Web with healthchecks
 
 **Stubbed / intentionally not yet**
 
-- In-memory store in the API (data resets on restart) — Postgres store is Phase 1
-- No Docker lifecycle control, console streaming, file manager, or backups
+- No file manager, backups, subusers, databases, schedules (Phase 2)
 - No payments (bKash/Nagad/Stripe are Phase 3; schema only for now)
-- No email verification or 2FA enforcement (fields exist in the schema)
-- `install-agent.sh` is not served yet — agent install is manual in Phase 0
-
-See [`docs/PHASE0.md`](docs/PHASE0.md) for the full list and the Phase 1
-checklist.
+- No email verification or 2FA enforcement (Phase 4)
+- mTLS certificate issuance/rotation (Phase 4); optional mTLS config exists
+- `install-agent.sh` is not served yet — agent install is manual for now
 
 ## Roadmap
 
 | Phase | Focus |
 |-------|-------|
-| **0 — Foundation** (this) | Repo, schema, API/agent/web skeletons, compose stack |
-| 1 — Core panel | Postgres store, agent WSS/mTLS channel, Docker lifecycle, Minecraft template, console streaming, server-create wizard, hosted install script |
+| 0 — Foundation | Repo, schema, API/agent/web skeletons, compose stack |
+| **1 — Core panel** (this) | Postgres store, agent WS channel, Docker lifecycle, Minecraft template, console streaming, server-create wizard |
 | 2 — Panel depth | File manager, backups, subusers/permissions, databases, schedules, API keys, tickets, announcements |
 | 3 — Billing | bKash/Nagad (BDT) + Stripe (USD), subscriptions, invoices, plan-limit enforcement, dunning |
 | 4 — Hardening & launch | Email verification, 2FA, rate limits, audit review, backups/DR, deploy to `zone.omeluvo.online` |
@@ -182,9 +189,7 @@ checklist.
 
 ## Next steps
 
-1. Phase 1: implement the Postgres-backed store behind the existing API
-   interfaces and drop the in-memory store.
-2. Agent ↔ panel WSS/mTLS channel with heartbeat + Docker lifecycle.
-3. First template (Minecraft) end to end: create → install → console → stop.
-4. Host `install-agent.sh` so node join is one copy-pasted command.
-5. Verify the compose stack and web shell on a real browser at 390px width.
+1. Verify on a real VPS with Docker: agent join → Minecraft boot → console.
+2. Host `install-agent.sh` so node join is one copy-pasted command.
+3. Phase 2: file manager, backups, subusers, databases, schedules.
+4. Verify the compose stack and web shell on a real browser at 390px width.

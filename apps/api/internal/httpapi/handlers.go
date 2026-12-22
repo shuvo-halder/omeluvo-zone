@@ -206,6 +206,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		plan, _ = s.store.PlanBySlug("free")
 	}
 	nodes := s.store.CountNodesByOwner(user.ID)
+	servers := s.store.CountServersByOwner(user.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user": toUserJSON(user, false),
 		"plan": map[string]any{
@@ -217,7 +218,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		},
 		"usage": map[string]any{
 			"nodes":        nodes,
-			"servers":      0,
+			"servers":      servers,
 			"node_limit":   plan.NodeLimit,
 			"server_limit": plan.ServerLimit,
 		},
@@ -301,14 +302,6 @@ func (s *Server) handleCreateJoinToken(w http.ResponseWriter, r *http.Request) {
 		"expires_at":      expiresAt.Format(time.RFC3339),
 		"install_command": installCommand,
 	})
-}
-
-func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authenticate(w, r); !ok {
-		return
-	}
-	// Phase 0: game servers arrive in a later phase.
-	writeJSON(w, http.StatusOK, map[string]any{"servers": []any{}})
 }
 
 // --- agent ----------------------------------------------------------------
