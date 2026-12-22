@@ -1031,3 +1031,22 @@ select.input {
   flex-direction: column;
   gap: 0.45rem;
 }
+
+/* Phase 5 landing */
+.landing { max-width: 1100px; margin: 0 auto; padding: 1.5rem 1.25rem 3rem; }
+.landing-nav { display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; }
+.landing-nav-links { display: flex; gap: 1.1rem; align-items: center; flex-wrap: wrap; }
+.landing-nav-links a { color: var(--text-muted); text-decoration: none; }
+.landing-nav-links a:hover { color: var(--text); }
+.landing-hero { text-align: center; padding: 4.5rem 0 3rem; display: flex; flex-direction: column; align-items: center; gap: 1.1rem; }
+.landing-hero h1 { font-size: clamp(2.4rem, 6vw, 4rem); margin: 0; }
+.landing-hero .tagline { color: var(--text-muted); max-width: 62ch; margin: 0; font-size: 1.08rem; }
+.landing-hero .actions-row { justify-content: center; }
+.landing-install { background: var(--bg-inset); border: 1px solid var(--border); border-radius: 10px; padding: 0.8rem 1rem; max-width: 100%; overflow-x: auto; font-size: 0.82rem; }
+.landing-section { padding: 2.2rem 0 0.5rem; }
+.landing-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; }
+.landing-grid .card + .card { margin-top: 0; }
+.landing-catalog { list-style: none; display: flex; flex-wrap: wrap; gap: 0.5rem; padding: 0; }
+.landing-price { font-size: 1.7rem; font-weight: 700; margin: 0.4rem 0 0; }
+.landing-faq summary { cursor: pointer; font-weight: 600; }
+.landing-footer { text-align: center; padding-top: 3rem; }

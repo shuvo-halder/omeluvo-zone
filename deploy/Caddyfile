@@ -1,0 +1,18 @@
+# Omeluvo Zone production reverse proxy.
+# DNS: zone.omeluvo.online A record -> this VPS. Caddy gets the
+# Let's Encrypt certificate automatically on first request.
+
+zone.omeluvo.online {
+	encode zstd gzip
+
+	# API + agent channel + install script live on the Go API.
+	@api path /api/* /install-agent.sh /healthz
+	handle @api {
+		reverse_proxy api:8080
+	}
+
+	# Everything else is the Next.js landing + panel.
+	handle {
+		reverse_proxy web:3000
+	}
+}

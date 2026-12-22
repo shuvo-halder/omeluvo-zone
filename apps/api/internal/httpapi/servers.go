@@ -330,7 +330,7 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		TemplateID: tpl.ID, TemplateSlug: tpl.Slug, Name: name,
 		Status: store.ServerStatusInstalling, MemoryMB: memoryMB,
 		CPULimit: cpuLimit, DiskMB: 10240, Port: port, PublicPort: publicPort,
-		Protocol: "tcp", Env: env, Stack: stack, Secrets: secrets,
+		Protocol: "tcp", Env: env, Stack: stack, Secrets: s.encryptSecretsMap(secrets),
 		CreatedAt: now, UpdatedAt: now,
 	}
 	if err := s.store.CreateServer(srv); err != nil {
@@ -366,7 +366,9 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]any{"server": s.toServerJSON(srv), "app": s.toServerJSON(srv)}
-	if creds := credentialsOnce(tpl, srv, node); len(creds) > 0 {
+	plainSrv := srv
+	plainSrv.Secrets = secrets // shown once, never stored in plaintext
+	if creds := credentialsOnce(tpl, plainSrv, node); len(creds) > 0 {
 		resp["credentials_once"] = creds
 	}
 	if domain != "" {

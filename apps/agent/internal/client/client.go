@@ -48,11 +48,26 @@ type RegisterRequest struct {
 	Capacity     sysinfo.Capacity `json:"capacity"`
 }
 
+// MTLSMaterial is the panel-issued client certificate bundle (Phase 5).
+type MTLSMaterial struct {
+	CertPEM   string `json:"cert_pem"`
+	KeyPEM    string `json:"key_pem"`
+	CAPEM     string `json:"ca_pem"`
+	Serial    string `json:"serial"`
+	ExpiresAt string `json:"expires_at"`
+}
+
 // RegisterResponse carries the node ID and the one-time agent credential.
 type RegisterResponse struct {
-	NodeID                   string `json:"node_id"`
-	AgentToken               string `json:"agent_token"`
-	HeartbeatIntervalSeconds int    `json:"heartbeat_interval_seconds"`
+	NodeID                   string        `json:"node_id"`
+	AgentToken               string        `json:"agent_token"`
+	HeartbeatIntervalSeconds int           `json:"heartbeat_interval_seconds"`
+	MTLS                     *MTLSMaterial `json:"mtls,omitempty"`
+}
+
+// RotateCertResponse wraps a freshly issued certificate.
+type RotateCertResponse struct {
+	MTLS *MTLSMaterial `json:"mtls"`
 }
 
 // HeartbeatRequest is POST /api/v1/agent/heartbeat.
@@ -71,6 +86,13 @@ type HeartbeatResponse struct {
 func (c *Client) Register(ctx context.Context, req RegisterRequest) (RegisterResponse, error) {
 	var out RegisterResponse
 	err := c.postJSON(ctx, "/api/v1/agent/register", "", req, &out)
+	return out, err
+}
+
+// RotateCert asks the panel to re-issue this node's client certificate.
+func (c *Client) RotateCert(ctx context.Context, agentToken string) (RotateCertResponse, error) {
+	var out RotateCertResponse
+	err := c.postJSON(ctx, "/api/v1/agent/cert/rotate", agentToken, map[string]any{}, &out)
 	return out, err
 }
 

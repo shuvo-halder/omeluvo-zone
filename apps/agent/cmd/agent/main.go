@@ -25,8 +25,9 @@ import (
 	"github.com/omeluvo-zone/agent/internal/sysinfo"
 )
 
-// Version is the agent release reported to the panel.
-const Version = "0.2.0"
+// Version is the agent release reported to the panel. Release builds set
+// it via -ldflags "-X main.Version=vX.Y.Z" (scripts/build-agent-release.sh).
+var Version = "0.6.0-dev"
 
 const defaultHeartbeatInterval = 15 * time.Second
 
@@ -36,6 +37,11 @@ type state struct {
 	AgentToken string `json:"agent_token"`
 	PanelURL   string `json:"panel_url"`
 	SavedAt    string `json:"saved_at"`
+	// Panel-issued mTLS material (Phase 5); empty on token-only panels.
+	CertPEM       string `json:"cert_pem,omitempty"`
+	KeyPEM        string `json:"key_pem,omitempty"`
+	CAPEM         string `json:"ca_pem,omitempty"`
+	CertExpiresAt string `json:"cert_expires_at,omitempty"`
 }
 
 func main() {
@@ -100,6 +106,13 @@ func run(logger *slog.Logger) error {
 			PanelURL:   panelURL,
 			SavedAt:    time.Now().UTC().Format(time.RFC3339),
 		}
+		if resp.MTLS != nil {
+			saved.CertPEM = resp.MTLS.CertPEM
+			saved.KeyPEM = resp.MTLS.KeyPEM
+			saved.CAPEM = resp.MTLS.CAPEM
+			saved.CertExpiresAt = resp.MTLS.ExpiresAt
+			logger.Info("panel issued mTLS client certificate", "expires_at", resp.MTLS.ExpiresAt)
+		}
 		if err := saveState(statePath, saved); err != nil {
 			return fmt.Errorf("save agent state: %w", err)
 		}
@@ -107,6 +120,24 @@ func run(logger *slog.Logger) error {
 			heartbeatInterval = time.Duration(resp.HeartbeatIntervalSeconds) * time.Second
 		}
 		logger.Info("registered with panel", "node_id", saved.NodeID, "heartbeat_interval", heartbeatInterval.String())
+	}
+
+	// Rotate the client certificate when it is missing or expiring soon.
+	// Failure is non-fatal: the bearer token still authenticates.
+	if saved.CertPEM == "" || certExpiringSoon(saved.CertExpiresAt) {
+		if rotated, err := api.RotateCert(ctx, saved.AgentToken); err == nil && rotated.MTLS != nil {
+			saved.CertPEM = rotated.MTLS.CertPEM
+			saved.KeyPEM = rotated.MTLS.KeyPEM
+			saved.CAPEM = rotated.MTLS.CAPEM
+			saved.CertExpiresAt = rotated.MTLS.ExpiresAt
+			if err := saveState(statePath, saved); err != nil {
+				logger.Warn("save rotated certificate state", "error", err)
+			} else {
+				logger.Info("rotated mTLS client certificate", "expires_at", rotated.MTLS.ExpiresAt)
+			}
+		} else if err != nil {
+			logger.Info("certificate rotation not available (token-only panel?)", "error", err)
+		}
 	}
 
 	_ = heartbeatInterval // heartbeat now rides the WebSocket channel
@@ -120,6 +151,9 @@ func run(logger *slog.Logger) error {
 		TLSCAFile:    firstNonEmpty(*tlsCAFlag, os.Getenv("PANEL_TLS_CA")),
 		TLSCertFile:  firstNonEmpty(*tlsCertFlag, os.Getenv("PANEL_TLS_CERT")),
 		TLSKeyFile:   firstNonEmpty(*tlsKeyFlag, os.Getenv("PANEL_TLS_KEY")),
+		TLSCAPEM:     saved.CAPEM,
+		TLSCertPEM:   saved.CertPEM,
+		TLSKeyPEM:    saved.KeyPEM,
 	}, logger)
 }
 
@@ -165,4 +199,17 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// certExpiringSoon reports whether the stored certificate expires within
+// 30 days (or its expiry is unparseable).
+func certExpiringSoon(expiresAt string) bool {
+	if expiresAt == "" {
+		return true
+	}
+	exp, err := time.Parse(time.RFC3339, expiresAt)
+	if err != nil {
+		return true
+	}
+	return time.Until(exp) < 30*24*time.Hour
 }
