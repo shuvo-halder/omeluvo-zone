@@ -2,6 +2,7 @@
 
 import { useAuth } from "@/lib/auth-context";
 import SettingsPhase3 from "@/components/SettingsPhase3";
+import SecuritySettings from "@/components/SecuritySettings";
 
 export default function SettingsPage() {
   const { user, plan } = useAuth();
@@ -43,30 +44,18 @@ export default function SettingsPage() {
         </dl>
       </section>
 
-      <section className="card">
-        <h2>
-          Two-factor authentication{" "}
-          <span className="badge badge-muted">coming in Phase 2</span>
-        </h2>
-        <p className="muted">
-          TOTP-based 2FA for your panel login is planned for Phase 2. Until
-          then, use a strong, unique password for Omeluvo Zone.
-        </p>
-        <button type="button" className="btn btn-ghost" disabled>
-          Enable 2FA — Phase 2
-        </button>
-      </section>
+      <SecuritySettings />
 
       <section className="card">
         <h2>
-          API keys <span className="badge badge-muted">coming in Phase 2</span>
+          API keys <span className="badge badge-muted">planned</span>
         </h2>
         <p className="muted">
-          Personal API keys for automating your nodes and servers arrive in
-          Phase 2, alongside the public API documentation.
+          Personal API keys for automating your VPS and apps are planned
+          alongside public API documentation.
         </p>
         <button type="button" className="btn btn-ghost" disabled>
-          Create API key — Phase 2
+          Create API key — planned
         </button>
       </section>
 

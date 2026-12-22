@@ -44,23 +44,38 @@ func main() {
 	}
 
 	server := httpapi.New(cfg, st, logger)
+	if n := server.MigratePlaintextSecrets(); n > 0 {
+		logger.Printf("encrypted %d app(s) with legacy plaintext secrets", n)
+	}
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           server.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	useTLS := cfg.TLSCertFile != "" && cfg.TLSKeyFile != ""
+	// Client CA: explicit API_CLIENT_CA file, else the agent-issuance CA
+	// (AGENT_CA_CERT_PEM / AGENT_CA_CERT) so issued certs verify here.
+	clientCAPEM := cfg.AgentCACertPEM
 	if cfg.ClientCAFile != "" {
-		caPEM, err := os.ReadFile(cfg.ClientCAFile)
+		data, err := os.ReadFile(cfg.ClientCAFile)
 		if err != nil {
 			logger.Fatalf("read API_CLIENT_CA: %v", err)
 		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(caPEM) {
-			logger.Fatalf("API_CLIENT_CA: no certificates parsed")
+		clientCAPEM = string(data)
+	} else if clientCAPEM == "" && cfg.AgentCACertFile != "" {
+		data, err := os.ReadFile(cfg.AgentCACertFile)
+		if err != nil {
+			logger.Fatalf("read AGENT_CA_CERT: %v", err)
 		}
-		// VerifyClientCertIfGiven: agents with a cert are verified;
-		// token-only agents still work until cert issuance lands (Phase 4).
+		clientCAPEM = string(data)
+	}
+	if clientCAPEM != "" {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM([]byte(clientCAPEM)) {
+			logger.Fatalf("client CA: no certificates parsed")
+		}
+		// VerifyClientCertIfGiven: agents with a cert are verified and
+		// bound to their node; token-only agents still work (fallback).
 		httpServer.TLSConfig = &tls.Config{
 			ClientAuth: tls.VerifyClientCertIfGiven,
 			ClientCAs:  pool,
@@ -115,14 +130,16 @@ func seedAdmin(cfg config.Config, st store.Store, logger *log.Logger) error {
 	if err != nil {
 		return err
 	}
+	now := time.Now().UTC()
 	admin := store.User{
-		ID:           auth.NewID(),
-		Email:        cfg.AdminEmail,
-		Name:         strings.SplitN(cfg.AdminEmail, "@", 2)[0],
-		PasswordHash: hash,
-		Role:         store.RoleAdmin,
-		PlanSlug:     "team",
-		CreatedAt:    time.Now().UTC(),
+		EmailVerifiedAt: &now,
+		ID:              auth.NewID(),
+		Email:           cfg.AdminEmail,
+		Name:            strings.SplitN(cfg.AdminEmail, "@", 2)[0],
+		PasswordHash:    hash,
+		Role:            store.RoleAdmin,
+		PlanSlug:        "team",
+		CreatedAt:       time.Now().UTC(),
 	}
 	if err := st.CreateUser(admin); err != nil {
 		if errors.Is(err, store.ErrEmailTaken) {

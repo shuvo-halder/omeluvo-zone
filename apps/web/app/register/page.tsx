@@ -37,8 +37,8 @@ export default function RegisterPage() {
       <section className="card auth-card">
         <h1>Create your account</h1>
         <p className="muted">
-          Start free: connect one node and run your first game server on your
-          own machine.
+          Start free: connect one VPS and run your first app on your own
+          server. We email you a verification link.
         </p>
 
         {error ? (
@@ -82,12 +82,12 @@ export default function RegisterPage() {
               type="password"
               autoComplete="new-password"
               required
-              minLength={8}
+              minLength={10}
               value={password}
               onChange={(event) => setPassword(event.target.value)}
               placeholder="At least 8 characters"
             />
-            <p className="field-hint">Use at least 8 characters.</p>
+            <p className="field-hint">Use at least 10 characters with letters and numbers.</p>
           </div>
           <button
             type="submit"

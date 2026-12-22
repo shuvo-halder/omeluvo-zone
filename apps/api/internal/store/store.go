@@ -57,7 +57,12 @@ type User struct {
 	PlanSlug         string
 	SuspendedAt      *time.Time
 	SuspensionReason string
-	CreatedAt        time.Time
+	// Phase 5 account security.
+	EmailVerifiedAt    *time.Time
+	TOTPSecret         string // encrypted at rest (httpapi layer); "" = not enrolled
+	TOTPEnabled        bool
+	RecoveryCodeHashes []string // SHA-256 hashes, consumed on use
+	CreatedAt          time.Time
 }
 
 // Suspended reports whether an admin has suspended the account.
@@ -69,9 +74,22 @@ type Session struct {
 	ID        string
 	UserID    string
 	TokenHash string
+	IP        string
+	UserAgent string
 	CreatedAt time.Time
 	ExpiresAt time.Time
 	Revoked   bool
+}
+
+// AuthToken is a single-use, expiring, hashed token (email verification).
+type AuthToken struct {
+	ID        string
+	UserID    string
+	Kind      string // "email_verify"
+	TokenHash string
+	ExpiresAt time.Time
+	UsedAt    *time.Time
+	CreatedAt time.Time
 }
 
 // Capacity describes a node's hardware as reported by the agent.
@@ -93,9 +111,12 @@ type Node struct {
 	Arch         string
 	AgentVersion string
 	// PublicIP is the address the agent connected from (DNS guidance).
-	PublicIP        string
-	Capacity        Capacity
-	AgentTokenHash  string
+	PublicIP       string
+	Capacity       Capacity
+	AgentTokenHash string
+	// Phase 5 mTLS: issued client-certificate serial + expiry ("" = none).
+	CertSerial      string
+	CertExpiresAt   *time.Time
 	LastHeartbeatAt *time.Time
 	CreatedAt       time.Time
 }
@@ -252,8 +273,19 @@ type Store interface {
 	GetSetting(key string) (string, bool)
 	SetSetting(key, value string) error
 
+	// Phase 5: account security, sessions, agent certs, secret rotation
+	UpdateUserSecurity(u User) error
+	ListSessionsByUser(userID string) []Session
+	RevokeSessionByID(userID, sessionID string) error
+	CreateAuthToken(t AuthToken) error
+	ConsumeAuthToken(kind, tokenHash string, now time.Time) (AuthToken, error)
+	UpdateServerSecrets(serverID string, secrets map[string]string) error
+	UpdateNodeCert(nodeID, serial string, expiresAt time.Time) error
+
 	// Aggregates for the admin overview.
 	Counts() (users, nodesTotal, nodesOnline, servers int)
+	// Ping checks backend health (deep /healthz).
+	Ping() error
 
 	// Audit
 	AddAudit(e AuditEntry)
@@ -300,6 +332,7 @@ type MemoryStore struct {
 	ticketsByID     map[string]Ticket
 	ticketReplies   []TicketReply
 	settings        map[string]string
+	authTokens      map[string]AuthToken // by token hash
 	invoiceSeq      int64
 }
 
@@ -316,6 +349,7 @@ func NewMemoryStore() *MemoryStore {
 		templates:    SeedTemplates(),
 		serversByID:  make(map[string]Server),
 		domainsByID:  make(map[string]Domain),
+		authTokens:   make(map[string]AuthToken),
 	}
 }
 
@@ -544,3 +578,6 @@ func (s *MemoryStore) UpdateNodePublicIP(nodeID, ip string) error {
 	}
 	return nil
 }
+
+// Ping for the in-memory store is always healthy.
+func (s *MemoryStore) Ping() error { return nil }

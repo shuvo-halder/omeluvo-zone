@@ -1,0 +1,132 @@
+# Deploying Omeluvo Zone to zone.omeluvo.online
+
+Owner runbook. Nothing here has been run against a real VPS yet — the
+first production deploy doubles as the acceptance gate at the bottom.
+Work through it in order and tick each box.
+
+## 1. Panel VPS
+
+- [ ] Rent a VPS: **2 vCPU / 4 GB RAM / 40 GB SSD** minimum (API + web +
+      Postgres + Redis + Caddy). Ubuntu 24.04 LTS.
+- [ ] Point DNS: `zone.omeluvo.online` **A record → panel VPS IPv4**
+      (add AAAA only if IPv6 is configured end-to-end).
+- [ ] Firewall: allow `22` (SSH, key-only), `80`, `443`. Nothing else —
+      Postgres/Redis/API/web are internal to the compose network.
+- [ ] Install Docker Engine + compose plugin (official Docker apt repo,
+      same as `scripts/install-agent.sh` does for customer VPS).
+
+## 2. Code + environment
+
+```bash
+git clone https://github.com/shuvo-halder/omeluvo-zone.git /opt/omeluvo-zone
+cd /opt/omeluvo-zone
+cp .env.production.example .env.production
+chmod 600 .env.production
+```
+
+- [ ] Fill **every** `CHANGE_ME` in `.env.production`:
+  - `POSTGRES_PASSWORD` — `openssl rand -hex 24`
+  - `ADMIN_EMAIL` / `ADMIN_PASSWORD` — first admin (10+ chars, letters+numbers)
+  - `SECRET_ENCRYPTION_KEY` — `openssl rand -hex 32`. **Back this up
+    offline.** It encrypts app secrets, TOTP secrets and stored
+    S3/Telegram credentials; losing it loses them.
+- [ ] Agent mTLS CA (recommended): generate a private CA and paste the
+      PEMs into `AGENT_CA_CERT_PEM` / `AGENT_CA_KEY_PEM` with literal
+      `\n` escapes:
+
+```bash
+openssl ecparam -genkey -name prime256v1 -noout -out agent-ca.key
+openssl req -x509 -new -key agent-ca.key -days 3650 \
+  -subj "/CN=Omeluvo Zone Agent CA" -out agent-ca.crt
+# then in .env.production (one line each, \n-escaped):
+# AGENT_CA_CERT_PEM=-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----
+# AGENT_CA_KEY_PEM=-----BEGIN EC PRIVATE KEY-----\n...\n-----END EC PRIVATE KEY-----
+```
+
+  Keep `agent-ca.key` only in `.env.production` (chmod 600) + offline
+  backup. Without a CA the panel still works — agents use bearer-token
+  auth only and `/agent/cert/rotate` returns 503.
+- [ ] SMTP (`SMTP_HOST` etc.) for email verification + alerts. Without
+      it, verification links only appear in the API log.
+- [ ] Payment gateway keys — only for merchant accounts you actually
+      have (see `docs/LAUNCH-CHECKLIST.md`). Empty = gateway disabled.
+
+## 3. Start the stack
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build
+docker compose -f docker-compose.prod.yml ps
+curl -s https://zone.omeluvo.online/healthz
+```
+
+- [ ] All five services up; `api` and `postgres` report `(healthy)`.
+- [ ] `/healthz` returns `{"status":"ok","database":"ok",...}` over
+      HTTPS with a valid Let's Encrypt certificate (Caddy issues it on
+      first request once DNS resolves).
+- [ ] Landing page loads at `https://zone.omeluvo.online/`.
+- [ ] Log in with `ADMIN_EMAIL` / `ADMIN_PASSWORD`, then immediately
+      enable **2FA** in Dashboard → Settings and save the recovery codes.
+- [ ] Register a test customer account; verification email arrives.
+
+## 4. Agent release (needed before customers can connect a VPS)
+
+The install script downloads the agent from GitHub Releases:
+
+```bash
+git tag v0.6.0 && git push origin v0.6.0   # release.yml builds + publishes
+```
+
+- [ ] Release `v0.6.0` exists with `zone-agent-linux-amd64`,
+      `zone-agent-linux-arm64`, `sha256sums.txt`.
+- [ ] `curl -sSL https://zone.omeluvo.online/install-agent.sh | head`
+      shows the script with the real panel URL templated in.
+
+## 5. Panel database backups
+
+```bash
+crontab -e
+# 15 3 * * *  cd /opt/omeluvo-zone && scripts/backup-panel-db.sh /var/backups/omeluvo-zone
+```
+
+- [ ] Cron installed; first backup file written.
+- [ ] Backups copied **off** the VPS (rclone to S3/B2, or scp home).
+- [ ] Restore rehearsed once on a scratch stack:
+
+```bash
+gunzip -c omeluvo-zone-YYYYMMDD-HHMMSS.sql.gz | \
+  docker compose -f docker-compose.prod.yml --env-file .env.production \
+  exec -T postgres psql -U omeluvo omeluvo_zone
+```
+
+## 6. First real-VPS acceptance gate (do not skip)
+
+Use a throwaway customer VPS (Ubuntu 24.04, 2 GB+ RAM). This is the
+first time real Docker/Caddy/Let's Encrypt run — every earlier phase
+was verified with fakes because the build VM has no Docker daemon.
+
+- [ ] Create join token in panel → run the curl install command on the
+      test VPS → `systemctl status zone-agent` active, VPS shows
+      **online** in My VPS with correct CPU/RAM/disk.
+- [ ] If mTLS CA configured: agent log shows certificate issued; state
+      file `/var/lib/omeluvo-zone/agent.json` contains `cert_pem`.
+- [ ] Install **WordPress** one-click → container stack boots, site
+      answers on its host port, credentials shown once work.
+- [ ] Install **n8n** → UI loads, data survives app restart.
+- [ ] Attach a real domain (A record → test VPS) to WordPress →
+      HTTPS certificate issued, site loads over `https://`, HTTP
+      redirects.
+- [ ] File manager: upload/edit/download a file in the WordPress volume.
+- [ ] Web terminal opens into the WordPress container.
+- [ ] Manual backup → delete a file → restore → file is back.
+- [ ] Scheduled backup + retention behave; S3 backup to a real bucket
+      if you offer it.
+- [ ] Kill the agent (`systemctl stop zone-agent`) → VPS offline alert
+      arrives (Telegram/email); start it → back online, domains still
+      routed.
+- [ ] Re-run the install command (upgrade path) → agent restarts, same
+      node, apps untouched. `--uninstall` removes cleanly.
+- [ ] Payment sandbox: bKash sandbox checkout end-to-end; Stripe test
+      checkout + webhook; then one small live transaction per gateway
+      you launch with.
+
+Only after this gate passes is the panel ready for beta customers.

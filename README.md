@@ -8,8 +8,8 @@ databases, backups and monitoring — no SSH needed. Omeluvo Zone does
 owns or rents. Bangladesh-first: Bangla support and bKash/Nagad payment.
 Full plan: [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
-- Panel: <https://zone.omeluvo.online> (marketing landing exists separately;
-  it is not in this repo yet)
+- Panel: <https://zone.omeluvo.online> (landing + panel in `apps/web`;
+  production deploy prep in `docs/DEPLOY.md` — not deployed yet)
 - Model: freemium — limits are on VPS / apps / team members, not on the
   customer's own hardware
 - Payments (Phase 4): bKash / Nagad in BDT, Stripe in USD, manual fallback.
@@ -84,7 +84,10 @@ omeluvo-zone/
     ├── PHASE1.md              # Phase 1 vertical slice: what works, evidence, gaps
     ├── PHASE2.md              # Phase 2 VPS core: catalog, domains/Caddy, databases, gaps
     ├── PHASE3.md              # Phase 3 files/terminal/backups/monitoring/cron, gaps
-    └── PHASE4.md              # Phase 4 billing + admin, gateway setup, gaps
+    ├── PHASE4.md              # Phase 4 billing + admin, gateway setup, gaps
+    ├── PHASE5.md              # Phase 5 hardening + launch prep, gaps
+    ├── DEPLOY.md              # production deploy runbook + acceptance gate
+    └── LAUNCH-CHECKLIST.md    # owner actions: merchants, prices, legal
 ```
 
 ## Quickstart
@@ -142,7 +145,7 @@ before any deployment.
 | `NEXT_PUBLIC_API_URL` | `http://localhost:8080` | API URL the browser calls (baked into web build) |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `omeluvo` / `omeluvo` / `omeluvo` | Compose Postgres credentials |
 
-## Status — Phase 4 (billing + admin completion)
+## Status — Phase 5 (hardening + launch prep)
 
 Register → connect your own VPS with the agent → install one-click apps
 (WordPress, n8n, Nextcloud, Ghost, Uptime Kuma, static site, Node.js,
@@ -158,13 +161,19 @@ Stripe/bKash/Nagad/manual/mock gateway adapters (config-gated; no real
 merchant credentials yet), support tickets, announcements, suspension
 enforcement, and a complete admin panel (KPIs/MRR, users, plans CRUD,
 catalog toggle, payments, audit, settings). See
-[`docs/PHASE4.md`](docs/PHASE4.md) for gateway setup steps, verification
-evidence and honest gaps (notably: no real gateway has moved money yet,
-and real Docker/Caddy/SSL/S3 remain unverified without a VPS).
+[`docs/PHASE4.md`](docs/PHASE4.md) for gateway setup steps. Phase 5 adds
+the agent install script + releases/CI, app-secret encryption at rest,
+TOTP 2FA with recovery codes, email verification, rate limiting,
+security headers, agent mTLS certificate issuance, a VPS-panel landing
+page, and production deploy prep (`docker-compose.prod.yml`, Caddy,
+backup script, runbooks). See [`docs/PHASE5.md`](docs/PHASE5.md) for
+evidence and honest gaps (notably: nothing is deployed yet, no real
+gateway has moved money, and real Docker/Caddy/SSL/S3 remain unverified
+without a VPS — the acceptance gate is in `docs/DEPLOY.md`).
 
 **Built**
 
-- PostgreSQL store (embedded migrations 0001–0005 + idempotent
+- PostgreSQL store (embedded migrations 0001–0006 + idempotent
   plan/catalog seeds), in-memory fallback when `DATABASE_URL` is unset
 - Agent WebSocket channel (outbound from the VPS, hashed credential,
   heartbeat, commands, console/stats events, reconnect/backoff)

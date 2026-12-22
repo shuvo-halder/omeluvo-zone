@@ -569,6 +569,10 @@ type Config struct {
 	TLSCAFile   string
 	TLSCertFile string
 	TLSKeyFile  string
+	// Panel-issued mTLS material (Phase 5); files above take precedence.
+	TLSCAPEM   string
+	TLSCertPEM string
+	TLSKeyPEM  string
 }
 
 func wsURL(panelURL string) string {
@@ -579,25 +583,36 @@ func wsURL(panelURL string) string {
 }
 
 func (cfg Config) tlsConfig() (*tls.Config, error) {
-	if cfg.TLSCAFile == "" && cfg.TLSCertFile == "" {
+	if cfg.TLSCAFile == "" && cfg.TLSCertFile == "" && cfg.TLSCertPEM == "" {
 		return nil, nil
 	}
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
-	if cfg.TLSCAFile != "" {
-		pem, err := os.ReadFile(cfg.TLSCAFile)
-		if err != nil {
-			return nil, err
+	if cfg.TLSCAFile != "" || cfg.TLSCAPEM != "" {
+		caPEM := []byte(cfg.TLSCAPEM)
+		if cfg.TLSCAFile != "" {
+			data, err := os.ReadFile(cfg.TLSCAFile)
+			if err != nil {
+				return nil, err
+			}
+			caPEM = data
 		}
 		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("TLS CA file %s: no certificates parsed", cfg.TLSCAFile)
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("TLS CA: no certificates parsed")
 		}
 		tlsCfg.RootCAs = pool
 	}
-	if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
+	switch {
+	case cfg.TLSCertFile != "" && cfg.TLSKeyFile != "":
 		cert, err := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile)
 		if err != nil {
 			return nil, err
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	case cfg.TLSCertPEM != "" && cfg.TLSKeyPEM != "":
+		cert, err := tls.X509KeyPair([]byte(cfg.TLSCertPEM), []byte(cfg.TLSKeyPEM))
+		if err != nil {
+			return nil, fmt.Errorf("panel-issued client certificate: %w", err)
 		}
 		tlsCfg.Certificates = []tls.Certificate{cert}
 	}

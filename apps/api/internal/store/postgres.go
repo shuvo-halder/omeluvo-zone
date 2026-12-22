@@ -187,23 +187,32 @@ func (s *PostgresStore) PlanBySlug(slug string) (Plan, bool) {
 
 // --- Users -----------------------------------------------------------------
 
-const userCols = `u.id::text,u.email::text,u.name,u.password_hash,u.role,COALESCE(p.slug,'free'),u.created_at,u.suspended_at,u.suspension_reason`
+const userCols = `u.id::text,u.email::text,u.name,u.password_hash,u.role,COALESCE(p.slug,'free'),u.created_at,u.suspended_at,u.suspension_reason,u.email_verified_at,COALESCE(u.totp_secret,''),u.totp_enabled,u.recovery_code_hashes`
 const userJoin = `FROM users u LEFT JOIN plans p ON p.id=u.plan_id`
 
 func scanUser(row interface{ Scan(...any) error }) (User, error) {
 	var u User
-	var suspendedAt sql.NullTime
-	err := row.Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.Role, &u.PlanSlug, &u.CreatedAt, &suspendedAt, &u.SuspensionReason)
+	var suspendedAt, verifiedAt sql.NullTime
+	var recoveryJSON []byte
+	err := row.Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.Role, &u.PlanSlug, &u.CreatedAt, &suspendedAt, &u.SuspensionReason, &verifiedAt, &u.TOTPSecret, &u.TOTPEnabled, &recoveryJSON)
 	if suspendedAt.Valid {
 		u.SuspendedAt = &suspendedAt.Time
 	}
+	if verifiedAt.Valid {
+		u.EmailVerifiedAt = &verifiedAt.Time
+	}
+	_ = json.Unmarshal(recoveryJSON, &u.RecoveryCodeHashes)
 	return u, err
 }
 
 func (s *PostgresStore) CreateUser(u User) error {
-	_, err := s.db.Exec(`INSERT INTO users(id,email,password_hash,name,role,plan_id,created_at)
-		VALUES($1,$2,$3,$4,$5,(SELECT id FROM plans WHERE slug=$6),$7)`,
-		u.ID, u.Email, u.PasswordHash, u.Name, u.Role, u.PlanSlug, u.CreatedAt)
+	recoveryJSON, _ := json.Marshal(u.RecoveryCodeHashes)
+	if u.RecoveryCodeHashes == nil {
+		recoveryJSON = []byte("[]")
+	}
+	_, err := s.db.Exec(`INSERT INTO users(id,email,password_hash,name,role,plan_id,created_at,email_verified_at,totp_secret,totp_enabled,recovery_code_hashes)
+		VALUES($1,$2,$3,$4,$5,(SELECT id FROM plans WHERE slug=$6),$7,$8,NULLIF($9,''),$10,$11)`,
+		u.ID, u.Email, u.PasswordHash, u.Name, u.Role, u.PlanSlug, u.CreatedAt, u.EmailVerifiedAt, u.TOTPSecret, u.TOTPEnabled, recoveryJSON)
 	if err != nil {
 		if strings.Contains(err.Error(), "users_email_key") || strings.Contains(err.Error(), "duplicate key") {
 			return ErrEmailTaken
@@ -250,17 +259,19 @@ func (s *PostgresStore) ListUsers() []User {
 // --- Sessions --------------------------------------------------------------
 
 func (s *PostgresStore) CreateSession(sess Session) error {
-	_, err := s.db.Exec(`INSERT INTO sessions(id,token_hash,user_id,expires_at,created_at) VALUES($1,$2,$3,$4,$5)`,
-		sess.ID, sess.TokenHash, sess.UserID, sess.ExpiresAt, sess.CreatedAt)
+	_, err := s.db.Exec(`INSERT INTO sessions(id,token_hash,user_id,expires_at,created_at,ip,user_agent)
+		VALUES($1,$2,$3,$4,$5,NULLIF($6,'')::inet,$7)`,
+		sess.ID, sess.TokenHash, sess.UserID, sess.ExpiresAt, sess.CreatedAt, sess.IP, sess.UserAgent)
 	return err
 }
 
 func (s *PostgresStore) SessionByTokenHash(hash string) (Session, bool) {
 	var sess Session
 	var revokedAt sql.NullTime
-	err := s.db.QueryRow(`SELECT id::text,user_id::text,token_hash,created_at,expires_at,revoked_at
+	err := s.db.QueryRow(`SELECT id::text,user_id::text,token_hash,created_at,expires_at,revoked_at,
+		COALESCE(host(ip),''),user_agent
 		FROM sessions WHERE token_hash=$1`, hash).
-		Scan(&sess.ID, &sess.UserID, &sess.TokenHash, &sess.CreatedAt, &sess.ExpiresAt, &revokedAt)
+		Scan(&sess.ID, &sess.UserID, &sess.TokenHash, &sess.CreatedAt, &sess.ExpiresAt, &revokedAt, &sess.IP, &sess.UserAgent)
 	if err != nil {
 		s.logErr("SessionByTokenHash", err)
 		return Session{}, false
@@ -283,16 +294,20 @@ func (s *PostgresStore) RevokeSessionByTokenHash(hash string) error {
 // --- Nodes -----------------------------------------------------------------
 
 const nodeCols = `id::text,owner_id::text,name,status,hostname,os,arch,agent_version,
-	COALESCE(agent_token_hash,''),cpu_cores,memory_mb,disk_mb,last_heartbeat_at,created_at,public_ip`
+	COALESCE(agent_token_hash,''),cpu_cores,memory_mb,disk_mb,last_heartbeat_at,created_at,public_ip,
+	cert_serial,cert_expires_at`
 
 func scanNode(row interface{ Scan(...any) error }) (Node, error) {
 	var n Node
-	var hb sql.NullTime
+	var hb, certExp sql.NullTime
 	err := row.Scan(&n.ID, &n.OwnerID, &n.Name, &n.Status, &n.Hostname, &n.OS, &n.Arch,
 		&n.AgentVersion, &n.AgentTokenHash, &n.Capacity.CPUCores, &n.Capacity.MemoryMB,
-		&n.Capacity.DiskMB, &hb, &n.CreatedAt, &n.PublicIP)
+		&n.Capacity.DiskMB, &hb, &n.CreatedAt, &n.PublicIP, &n.CertSerial, &certExp)
 	if hb.Valid {
 		n.LastHeartbeatAt = &hb.Time
+	}
+	if certExp.Valid {
+		n.CertExpiresAt = &certExp.Time
 	}
 	return n, err
 }

@@ -47,6 +47,13 @@ type Config struct {
 	NagadPublicKeyPEM         string
 	NagadPrivateKeyPEM        string
 	ManualPaymentInstructions string
+	// Phase 5 hardening.
+	AgentCACertPEM         string // AGENT_CA_CERT_PEM: panel CA for agent mTLS issuance
+	AgentCAKeyPEM          string // AGENT_CA_KEY_PEM (ECDSA)
+	AgentCACertFile        string // AGENT_CA_CERT file alternative
+	AgentCAKeyFile         string // AGENT_CA_KEY file alternative
+	RateLimitAuthPerMinute int    // RATE_LIMIT_AUTH_PER_MINUTE (default 30)
+	RateLimitAPIPerMinute  int    // RATE_LIMIT_API_PER_MINUTE (default 600)
 }
 
 // Load reads configuration from the environment, applying defaults:
@@ -95,6 +102,12 @@ func Load() Config {
 		NagadPublicKeyPEM:         pemEnv("NAGAD_PUBLIC_KEY_PEM"),
 		NagadPrivateKeyPEM:        pemEnv("NAGAD_PRIVATE_KEY_PEM"),
 		ManualPaymentInstructions: strings.TrimSpace(os.Getenv("MANUAL_PAYMENT_INSTRUCTIONS")),
+		AgentCACertPEM:            pemEnv("AGENT_CA_CERT_PEM"),
+		AgentCAKeyPEM:             pemEnv("AGENT_CA_KEY_PEM"),
+		AgentCACertFile:           strings.TrimSpace(os.Getenv("AGENT_CA_CERT")),
+		AgentCAKeyFile:            strings.TrimSpace(os.Getenv("AGENT_CA_KEY")),
+		RateLimitAuthPerMinute:    envIntOr("RATE_LIMIT_AUTH_PER_MINUTE", 30),
+		RateLimitAPIPerMinute:     envIntOr("RATE_LIMIT_API_PER_MINUTE", 600),
 	}
 }
 

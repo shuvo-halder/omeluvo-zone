@@ -1,9 +1,7 @@
 # syntax=docker/dockerfile:1
 FROM golang:1.23-alpine AS build
 WORKDIR /src
-COPY go.mod ./
-# Phase 0 has no external dependencies; this is a no-op but keeps the
-# layer cache correct once dependencies appear.
+COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal

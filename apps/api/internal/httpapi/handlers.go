@@ -22,11 +22,13 @@ type userJSON struct {
 	PlanSlug         string `json:"plan_slug"`
 	Suspended        bool   `json:"suspended"`
 	SuspensionReason string `json:"suspension_reason,omitempty"`
+	EmailVerified    bool   `json:"email_verified"`
+	TOTPEnabled      bool   `json:"totp_enabled"`
 	CreatedAt        string `json:"created_at,omitempty"`
 }
 
 func toUserJSON(u store.User, withCreatedAt bool) userJSON {
-	out := userJSON{ID: u.ID, Email: u.Email, Name: u.Name, Role: u.Role, PlanSlug: u.PlanSlug, Suspended: u.Suspended(), SuspensionReason: u.SuspensionReason}
+	out := userJSON{ID: u.ID, Email: u.Email, Name: u.Name, Role: u.Role, PlanSlug: u.PlanSlug, Suspended: u.Suspended(), SuspensionReason: u.SuspensionReason, EmailVerified: u.EmailVerifiedAt != nil, TOTPEnabled: u.TOTPEnabled}
 	if withCreatedAt {
 		out.CreatedAt = u.CreatedAt.UTC().Format(time.RFC3339)
 	}
@@ -69,11 +71,25 @@ func toNodeJSON(n store.Node) nodeJSON {
 
 // --- health ---------------------------------------------------------------
 
+// handleHealth is a deep check: process up + store reachable. Load
+// balancers and compose healthchecks key off the HTTP status.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":  "ok",
-		"service": "omeluvo-zone-api",
-		"version": Version,
+	dbStatus := "ok"
+	status := http.StatusOK
+	overall := "ok"
+	if err := s.store.Ping(); err != nil {
+		dbStatus = "error"
+		overall = "degraded"
+		status = http.StatusServiceUnavailable
+		s.logger.Printf("healthz store ping failed: %v", err)
+	}
+	writeJSON(w, status, map[string]any{
+		"status":         overall,
+		"service":        "omeluvo-zone-api",
+		"version":        Version,
+		"database":       dbStatus,
+		"uptime_seconds": int(time.Since(s.startedAt).Seconds()),
+		"mtls_issuance":  s.ca != nil,
 	})
 }
 
@@ -86,8 +102,10 @@ type registerRequest struct {
 }
 
 type loginRequest struct {
-	Email    string `json:"email"`
-	Password string `json:"password"`
+	Email        string `json:"email"`
+	Password     string `json:"password"`
+	TOTPCode     string `json:"totp_code"`
+	RecoveryCode string `json:"recovery_code"`
 }
 
 func normalizeEmail(raw string) string {
@@ -113,8 +131,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "validation_error", "A valid email address is required.")
 		return
 	}
-	if len(req.Password) < 8 {
-		writeError(w, http.StatusBadRequest, "validation_error", "Password must be at least 8 characters.")
+	if msg := validatePassword(req.Password, email); msg != "" {
+		writeError(w, http.StatusBadRequest, "validation_error", msg)
 		return
 	}
 	if name == "" {
@@ -144,8 +162,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(user.ID, "auth.register", email)
+	s.sendVerificationEmail(user)
 
-	token, err := s.issueSession(w, user)
+	token, err := s.issueSession(w, r, user)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Could not create session.")
 		return
@@ -168,9 +187,18 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "Email or password is incorrect.")
 		return
 	}
+	if code := s.checkSecondFactor(user, req.TOTPCode, req.RecoveryCode); code != "" {
+		s.audit(user.ID, "auth.login_totp_failed", email)
+		msg := "Enter the 6-digit code from your authenticator app."
+		if code == "invalid_totp" {
+			msg = "That authenticator or recovery code is not correct."
+		}
+		writeError(w, http.StatusUnauthorized, code, msg)
+		return
+	}
 	s.audit(user.ID, "auth.login", email)
 
-	token, err := s.issueSession(w, user)
+	token, err := s.issueSession(w, r, user)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Could not create session.")
 		return
@@ -371,11 +399,15 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(joinToken.OwnerID, "agent.register", node.ID+" "+node.Name)
 
-	writeJSON(w, http.StatusCreated, map[string]any{
+	resp := map[string]any{
 		"node_id":                    node.ID,
 		"agent_token":                agentToken,
 		"heartbeat_interval_seconds": heartbeatIntervalSeconds,
-	})
+	}
+	if issued := s.issueAgentCert(node.ID); issued != nil {
+		resp["mtls"] = issued
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 type agentHeartbeatRequest struct {

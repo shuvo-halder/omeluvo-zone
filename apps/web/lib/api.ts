@@ -30,6 +30,8 @@ export interface User {
   plan_slug: string;
   suspended?: boolean;
   suspension_reason?: string;
+  email_verified?: boolean;
+  totp_enabled?: boolean;
   created_at?: string;
 }
 
@@ -440,9 +442,13 @@ export async function apiFetch<T>(
   }
 
   if (!response.ok) {
-    // A 401 means the stored token is dead — drop it so guards redirect.
-    if (response.status === 401) clearToken();
-    throw toApiError(response.status, parsed);
+    const error = toApiError(response.status, parsed);
+    // A dead session token is dropped so guards redirect — but a wrong
+    // 2FA code (invalid_totp) or password must not log the user out.
+    if (response.status === 401 && auth && error.code === "unauthorized") {
+      clearToken();
+    }
+    throw error;
   }
 
   return parsed as T;
@@ -455,10 +461,16 @@ export async function apiFetch<T>(
 export async function login(
   email: string,
   password: string,
+  secondFactor?: { totpCode?: string; recoveryCode?: string },
 ): Promise<AuthResponse> {
   const result = await apiFetch<AuthResponse>("/api/v1/auth/login", {
     method: "POST",
-    body: { email, password },
+    body: {
+      email,
+      password,
+      totp_code: secondFactor?.totpCode || undefined,
+      recovery_code: secondFactor?.recoveryCode || undefined,
+    },
     auth: false,
   });
   setToken(result.token);
@@ -1189,4 +1201,67 @@ export function listAlerts(): Promise<{ alerts: AlertItem[] }> {
 
 export function testAlert(): Promise<{ alert: { status: string; delivered_via: string } }> {
   return apiFetch("/api/v1/alerts/test", { method: "POST" });
+}
+
+/* ------------------------------------------------------------------ */
+/* Phase 5: email verification, 2FA, sessions                          */
+/* ------------------------------------------------------------------ */
+
+export interface TwoFactorStatus {
+  enabled: boolean;
+  pending: boolean;
+  recovery_codes_left: number;
+  email_verified: boolean;
+}
+
+export interface PanelSession {
+  id: string;
+  ip: string;
+  user_agent: string;
+  created_at: string;
+  expires_at: string;
+  revoked: boolean;
+  expired: boolean;
+  current: boolean;
+}
+
+export function verifyEmail(token: string): Promise<{ ok: boolean }> {
+  return apiFetch("/api/v1/auth/verify-email", {
+    method: "POST",
+    body: { token },
+    auth: false,
+  });
+}
+
+export function resendVerification(): Promise<{ ok: boolean; email_verified: boolean }> {
+  return apiFetch("/api/v1/auth/resend-verification", { method: "POST", body: {} });
+}
+
+export function twoFactorStatus(): Promise<TwoFactorStatus> {
+  return apiFetch("/api/v1/auth/2fa");
+}
+
+export function twoFactorEnroll(): Promise<{ secret: string; otpauth_url: string }> {
+  return apiFetch("/api/v1/auth/2fa/enroll", { method: "POST", body: {} });
+}
+
+export function twoFactorVerify(code: string): Promise<{ enabled: boolean; recovery_codes: string[] }> {
+  return apiFetch("/api/v1/auth/2fa/verify", { method: "POST", body: { code } });
+}
+
+export function twoFactorDisable(password: string, code: string): Promise<{ enabled: boolean }> {
+  return apiFetch("/api/v1/auth/2fa/disable", {
+    method: "POST",
+    body: { password, code },
+  });
+}
+
+export function listSessions(): Promise<{ sessions: PanelSession[] }> {
+  return apiFetch("/api/v1/auth/sessions");
+}
+
+export function revokeSession(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/v1/auth/sessions/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
 }

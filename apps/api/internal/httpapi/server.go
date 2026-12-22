@@ -23,18 +23,21 @@ import (
 )
 
 // Version is reported by /healthz.
-const Version = "0.5.0"
+const Version = "0.6.0"
 
 const sessionCookieName = "oz_session"
 
 // Server wires configuration and storage to HTTP handlers.
 type Server struct {
-	cfg      config.Config
-	store    store.Store
-	logger   *log.Logger
-	mux      *http.ServeMux
-	hub      *Hub
-	gateways *billing.Registry
+	cfg       config.Config
+	store     store.Store
+	logger    *log.Logger
+	mux       *http.ServeMux
+	hub       *Hub
+	gateways  *billing.Registry
+	limiter   *rateLimiter
+	ca        *agentCA
+	startedAt time.Time
 }
 
 // New builds a Server with all routes registered.
@@ -42,13 +45,29 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	if logger == nil {
 		logger = log.Default()
 	}
-	s := &Server{cfg: cfg, store: st, logger: logger, mux: http.NewServeMux(), hub: NewHub(), gateways: billing.NewRegistry(cfg, nil)}
+	s := &Server{cfg: cfg, store: st, logger: logger, mux: http.NewServeMux(), hub: NewHub(), gateways: billing.NewRegistry(cfg, nil), limiter: newRateLimiter(), startedAt: time.Now().UTC()}
+	if ca, err := loadAgentCA(cfg); err != nil {
+		logger.Printf("agent mTLS CA disabled: %v", err)
+	} else if ca != nil {
+		s.ca = ca
+		logger.Printf("agent mTLS: certificate issuance enabled")
+	}
 
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
+	s.mux.HandleFunc("GET /install-agent.sh", s.handleInstallAgentScript)
 
 	s.mux.HandleFunc("POST /api/v1/auth/register", s.handleRegister)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+	// Phase 5: email verification, 2FA, sessions.
+	s.mux.HandleFunc("POST /api/v1/auth/verify-email", s.handleVerifyEmail)
+	s.mux.HandleFunc("POST /api/v1/auth/resend-verification", s.handleResendVerification)
+	s.mux.HandleFunc("GET /api/v1/auth/2fa", s.handleTwoFactorStatus)
+	s.mux.HandleFunc("POST /api/v1/auth/2fa/enroll", s.handleTwoFactorEnroll)
+	s.mux.HandleFunc("POST /api/v1/auth/2fa/verify", s.handleTwoFactorVerify)
+	s.mux.HandleFunc("POST /api/v1/auth/2fa/disable", s.handleTwoFactorDisable)
+	s.mux.HandleFunc("GET /api/v1/auth/sessions", s.handleListSessions)
+	s.mux.HandleFunc("DELETE /api/v1/auth/sessions/{id}", s.handleRevokeSession)
 
 	s.mux.HandleFunc("GET /api/v1/me", s.handleMe)
 	s.mux.HandleFunc("GET /api/v1/plans", s.handlePlans)
@@ -107,6 +126,7 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	s.mux.HandleFunc("POST /api/v1/agent/register", s.handleAgentRegister)
 	s.mux.HandleFunc("POST /api/v1/agent/heartbeat", s.handleAgentHeartbeat)
 	s.mux.HandleFunc("GET /api/v1/agent/ws", s.handleAgentWS)
+	s.mux.HandleFunc("POST /api/v1/agent/cert/rotate", s.handleAgentCertRotate)
 
 	// Phase 4: billing + announcements + tickets.
 	s.mux.HandleFunc("GET /api/v1/billing", s.handleBilling)
@@ -159,9 +179,10 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	return s
 }
 
-// Handler returns the full middleware chain: request logging + CORS.
+// Handler returns the full middleware chain: logging, security headers,
+// rate limiting, CORS.
 func (s *Server) Handler() http.Handler {
-	return s.withLogging(s.withCORS(s.mux))
+	return s.withLogging(s.withSecurityHeaders(s.withRateLimit(s.withCORS(s.mux))))
 }
 
 // --- middleware -----------------------------------------------------------
@@ -195,9 +216,16 @@ func (r *statusRecorder) Flush() {
 func (s *Server) withLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		reqID := r.Header.Get("X-Request-Id")
+		if reqID == "" || len(reqID) > 64 {
+			reqID = auth.NewID()
+		}
+		w.Header().Set("X-Request-Id", reqID)
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		s.logger.Printf("%s %s %d %s", r.Method, r.URL.Path, rec.status, time.Since(start).Round(time.Millisecond))
+		// Structured key=value access log; never log tokens or bodies.
+		s.logger.Printf("method=%s path=%s status=%d duration_ms=%d ip=%s request_id=%s",
+			r.Method, r.URL.Path, rec.status, time.Since(start).Milliseconds(), clientIP(r), reqID)
 	})
 }
 
@@ -315,7 +343,7 @@ func (s *Server) audit(actorID, action, detail string) {
 
 // issueSession creates a session for user, sets the cookie, and returns the
 // plaintext token (only its hash is stored).
-func (s *Server) issueSession(w http.ResponseWriter, user store.User) (string, error) {
+func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, user store.User) (string, error) {
 	token, err := auth.GenerateToken()
 	if err != nil {
 		return "", err
@@ -325,6 +353,8 @@ func (s *Server) issueSession(w http.ResponseWriter, user store.User) (string, e
 		ID:        auth.NewID(),
 		UserID:    user.ID,
 		TokenHash: auth.HashToken(token),
+		IP:        clientIP(r),
+		UserAgent: r.UserAgent(),
 		CreatedAt: now,
 		ExpiresAt: now.Add(s.cfg.SessionTTL),
 	}); err != nil {
@@ -335,6 +365,9 @@ func (s *Server) issueSession(w http.ResponseWriter, user store.User) (string, e
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
+		// Secure whenever the panel is served over HTTPS (production);
+		// plain-http localhost dev keeps working without it.
+		Secure:   strings.HasPrefix(s.cfg.PanelPublicURL, "https://") || r.TLS != nil,
 		SameSite: http.SameSiteLaxMode,
 		Expires:  now.Add(s.cfg.SessionTTL),
 		MaxAge:   int(s.cfg.SessionTTL.Seconds()),

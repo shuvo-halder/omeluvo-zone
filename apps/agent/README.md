@@ -1,4 +1,4 @@
-# Omeluvo Zone Agent (Phase 0)
+# Omeluvo Zone Agent
 
 Runs on the **customer's own VPS** (BYOS). Go 1.23, standard library only.
 
@@ -9,7 +9,7 @@ credential — no new join token needed. If the panel rejects the credential
 (401), the agent exits with instructions to delete the state file and
 re-join.
 
-## Install (shape)
+## Install
 
 The panel returns this command when a customer creates a join token:
 
@@ -17,8 +17,14 @@ The panel returns this command when a customer creates a join token:
 curl -sSL <PANEL_PUBLIC_URL>/install-agent.sh | sudo bash -s -- --panel <PANEL_PUBLIC_URL> --token <join_token>
 ```
 
-`install-agent.sh` (Phase 1) will download the agent binary, install it as a
-systemd service, and start it with those flags. Until then, run it manually:
+`install-agent.sh` (served by the panel at `/install-agent.sh`, source in
+`scripts/install-agent.sh`) checks the OS (Ubuntu 22.04/24.04, Debian 12),
+installs Docker from the official apt repo if missing, downloads the agent
+binary from the GitHub release (checksum-verified when `--checksum` is
+given), writes `/etc/omeluvo-zone/agent.env` (0600) and a `zone-agent`
+systemd unit, and starts it. Re-running upgrades in place and keeps the
+saved credential. `--uninstall` removes it (`--purge` also deletes state).
+Manual run for development:
 
 ```bash
 cd apps/agent
@@ -55,10 +61,10 @@ internal/sysinfo/       hostname / OS / arch / CPU / memory / disk collection
 internal/client/        panel API client (register, heartbeat)
 ```
 
-## Phase 1 TODO
+## Notes
 
-- Docker management: create/start/stop/restart game-server containers,
-  resource limits per plan, console streaming, file access
-- Receive commands from the panel (poll or websocket) and report results
-- Self-update, systemd unit + `install-agent.sh`
-- Disk/memory usage (not just totals), per-server stats
+- Manages Docker app stacks on the VPS (create/start/stop/restart, Caddy
+  reverse proxy, files, backups, terminal, metrics) over an outbound
+  WebSocket to the panel; see `docs/PHASE1.md`–`docs/PHASE3.md`.
+- Release binaries: `scripts/build-agent-release.sh` (linux amd64/arm64 +
+  sha256sums), published by the `release.yml` workflow on version tags.

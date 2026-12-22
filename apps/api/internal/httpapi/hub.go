@@ -262,6 +262,12 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "Agent token is invalid.")
 		return
 	}
+	// When a client certificate is presented it must belong to this node.
+	if certNode := peerCertNodeID(r); certNode != "" && certNode != node.ID {
+		s.audit(node.OwnerID, "agent.cert_mismatch", node.ID+" cert="+certNode)
+		writeError(w, http.StatusUnauthorized, "unauthorized", "Agent certificate does not match this node.")
+		return
+	}
 	ws, err := wsUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
@@ -512,6 +518,7 @@ func resolvePlaceholders(value string, srv store.Server, domain string) string {
 
 // specFor builds the resolved agent stack spec for a stored app.
 func (s *Server) specFor(srv store.Server) ServerSpec {
+	srv.Secrets = s.decryptSecretsMap(srv.Secrets)
 	stack := srv.Stack
 	if len(stack.Services) == 0 {
 		// Phase 1 rows: synthesize a single-service stack from the template.

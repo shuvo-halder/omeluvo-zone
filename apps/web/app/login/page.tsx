@@ -12,20 +12,32 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [needsTotp, setNeedsTotp] = useState(false);
+  const [totpCode, setTotpCode] = useState("");
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     setError(null);
     setSubmitting(true);
     try {
-      await login(email.trim(), password);
+      const code = totpCode.trim();
+      await login(email.trim(), password, {
+        // 6 digits = authenticator code; anything else = recovery code.
+        totpCode: /^\d{6}$/.test(code) ? code : undefined,
+        recoveryCode: code && !/^\d{6}$/.test(code) ? code : undefined,
+      });
       router.push("/dashboard");
     } catch (err) {
-      setError(
-        err instanceof ApiError
-          ? err.message
-          : "Something went wrong. Please try again.",
-      );
+      if (err instanceof ApiError && err.code === "totp_required") {
+        setNeedsTotp(true);
+        setError(null);
+      } else {
+        setError(
+          err instanceof ApiError
+            ? err.message
+            : "Something went wrong. Please try again.",
+        );
+      }
       setSubmitting(false);
     }
   }
@@ -35,7 +47,7 @@ export default function LoginPage() {
       <BrandMark />
       <section className="card auth-card">
         <h1>Welcome back</h1>
-        <p className="muted">Log in to manage your nodes and game servers.</p>
+        <p className="muted">Log in to manage your VPS and apps.</p>
 
         {error ? (
           <div className="alert alert-error" role="alert">
@@ -70,12 +82,33 @@ export default function LoginPage() {
               placeholder="Your password"
             />
           </div>
+          {needsTotp ? (
+            <div className="field">
+              <label htmlFor="totp">Authenticator code</label>
+              <input
+                id="totp"
+                className="input"
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                autoFocus
+                required
+                value={totpCode}
+                onChange={(event) => setTotpCode(event.target.value)}
+                placeholder="6-digit code or recovery code"
+              />
+              <p className="small muted">
+                Two-factor authentication is on for this account. Lost your
+                authenticator? Enter one of your recovery codes instead.
+              </p>
+            </div>
+          ) : null}
           <button
             type="submit"
             className="btn btn-primary btn-block"
             disabled={submitting}
           >
-            {submitting ? "Logging in…" : "Log in"}
+            {submitting ? "Logging in…" : needsTotp ? "Verify and log in" : "Log in"}
           </button>
         </form>
 
