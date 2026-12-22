@@ -126,12 +126,16 @@ func TestDockerClientAgainstFakeDaemon(t *testing.T) {
 	if err := client.Ping(ctx); err != nil {
 		t.Fatalf("Ping: %v", err)
 	}
-	if err := client.EnsureImage(ctx, "itzg/minecraft-server:latest"); err != nil {
+	if err := client.EnsureImage(ctx, "wordpress:latest"); err != nil {
 		t.Fatalf("EnsureImage: %v", err)
 	}
-	spec := Spec{ServerID: "11111111-2222-4333-8444-555555555555", Name: "Survival",
-		Image: "itzg/minecraft-server:latest", Env: map[string]string{"EULA": "TRUE", "TYPE": "PAPER"},
-		MemoryMB: 2048, CPULimit: 150, Port: 25565, Protocol: "tcp"}
+	spec := Spec{ServerID: "11111111-2222-4333-8444-555555555555", Name: "Blog",
+		ContainerName: "oz-1111111122224333-wordpress",
+		Image:         "wordpress:latest", Env: map[string]string{"WORDPRESS_DB_HOST": "db:3306"},
+		MemoryMB: 1024, CPULimit: 150, Port: 20000, ContainerPort: 80, Protocol: "tcp",
+		Volumes: []VolumeBind{{Volume: "oz-1111111122224333-wp-content", Mount: "/var/www/html/wp-content"}},
+		Network: "oz-1111111122224333-net", Alias: "wordpress",
+		ProxyNetwork: "oz-proxy", ProxyAlias: "oz-1111111122224333-main"}
 	id, err := client.Create(ctx, spec)
 	if err != nil || id != "fakecontainer123" {
 		t.Fatalf("Create: id=%s err=%v", id, err)
@@ -141,7 +145,7 @@ func TestDockerClientAgainstFakeDaemon(t *testing.T) {
 	payload := fake.create
 	fake.mu.Unlock()
 	host := payload["HostConfig"].(map[string]any)
-	if host["Memory"].(float64) != 2048*1024*1024 {
+	if host["Memory"].(float64) != 1024*1024*1024 {
 		t.Fatalf("memory limit: %v", host["Memory"])
 	}
 	if host["NanoCpus"].(float64) != 150*10_000_000 {
@@ -151,16 +155,27 @@ func TestDockerClientAgainstFakeDaemon(t *testing.T) {
 		t.Fatalf("capdrop: %v", host["CapDrop"])
 	}
 	binds := fmt.Sprint(host["Binds"])
-	if !strings.Contains(binds, ":/data") {
+	if !strings.Contains(binds, "wp-content:/var/www/html/wp-content") {
 		t.Fatalf("binds: %s", binds)
 	}
 	env := fmt.Sprint(payload["Env"])
-	if !strings.Contains(env, "EULA=TRUE") || !strings.Contains(env, "MEMORY=1536M") {
+	if !strings.Contains(env, "WORDPRESS_DB_HOST=db:3306") {
 		t.Fatalf("env: %s", env)
 	}
 	portBindings := fmt.Sprint(host["PortBindings"])
-	if !strings.Contains(portBindings, "25565") {
+	if !strings.Contains(portBindings, "20000") || !strings.Contains(portBindings, "80/tcp") {
 		t.Fatalf("port bindings: %s", portBindings)
+	}
+
+	networking := fmt.Sprint(payload["NetworkingConfig"])
+	if !strings.Contains(networking, "oz-proxy") || !strings.Contains(networking, "oz-1111111122224333-main") {
+		t.Fatalf("networking: %s", networking)
+	}
+	// Private container (database): no host port binding.
+	priv := CreatePayload(Spec{ServerID: spec.ServerID, Image: "postgres:16", ContainerPort: 5432})
+	privHost := priv["HostConfig"].(map[string]any)
+	if fmt.Sprint(privHost["PortBindings"]) != "map[]" {
+		t.Fatalf("private port bindings: %v", privHost["PortBindings"])
 	}
 
 	if err := client.Start(ctx, id); err != nil {

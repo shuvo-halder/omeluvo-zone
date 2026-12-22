@@ -4,11 +4,11 @@
 // remove/inspect, log streaming, stdin attach and one-shot stats.
 //
 // Isolation defaults for every container: CapDrop ALL with only the caps
-// the itzg/minecraft-server entrypoint needs to chown /data and drop to
-// its unprivileged user (CHOWN, DAC_OVERRIDE, SETUID, SETGID),
-// no-new-privileges, pids limit, memory + CPU limits, log rotation.
-// The Minecraft image starts as root then drops privileges itself; that
-// is why User is not forced here (documented in docs/PHASE1.md).
+// common entrypoints need to chown data volumes, drop to an unprivileged
+// user and bind low ports (CHOWN, DAC_OVERRIDE, SETUID, SETGID,
+// NET_BIND_SERVICE), no-new-privileges, pids limit, memory + CPU limits,
+// log rotation. Images that start as root drop privileges themselves;
+// User is not forced (documented in docs/PHASE2.md).
 package docker
 
 import (
@@ -27,16 +27,48 @@ import (
 	"time"
 )
 
-// Spec describes one server container to create.
+// VolumeBind is a named volume mounted into a container.
+type VolumeBind struct {
+	Volume string // full Docker volume name
+	Mount  string
+}
+
+// PortBind publishes one container port on the host.
+type PortBind struct {
+	HostIP        string // "" = 0.0.0.0
+	HostPort      int
+	ContainerPort int
+	Protocol      string
+}
+
+// Spec describes one container to create (one service of an app stack, or
+// the Caddy reverse proxy).
 type Spec struct {
-	ServerID string
+	ServerID string // app id (labels/naming); "" for the proxy
 	Name     string
-	Image    string
-	Env      map[string]string
-	MemoryMB int
-	CPULimit int // percent of one core
-	Port     int
-	Protocol string
+	// ContainerName overrides the deterministic oz-<id> name.
+	ContainerName string
+	Image         string
+	Env           map[string]string
+	Command       []string
+	MemoryMB      int
+	CPULimit      int // percent of one core
+	// Port is the host port for ContainerPort (0 = not published).
+	Port          int
+	ContainerPort int
+	Protocol      string
+	// ExtraPorts publishes additional ports (proxy 80/443/2019).
+	ExtraPorts []PortBind
+	// Volumes defaults to oz-<id>-data:/data when empty.
+	Volumes []VolumeBind
+	// Network is the app network; Alias is this container's DNS name on it.
+	Network string
+	Alias   string
+	// ProxyNetwork, when set, also attaches the container there with
+	// ProxyAlias (main services, so Caddy can reach them).
+	ProxyNetwork string
+	ProxyAlias   string
+	Labels       map[string]string
 }
 
 // Stats is a parsed one-shot container stats snapshot.
@@ -164,25 +196,64 @@ func CreatePayload(spec Spec) map[string]any {
 	if protocol == "" {
 		protocol = "tcp"
 	}
-	env := make(map[string]string, len(spec.Env)+1)
+	env := make(map[string]string, len(spec.Env))
 	for k, v := range spec.Env {
 		env[k] = v
-	}
-	// itzg/minecraft-server sizes the JVM heap from MEMORY; leave headroom
-	// under the container memory limit for the JVM itself.
-	if strings.Contains(spec.Image, "minecraft") {
-		if _, ok := env["MEMORY"]; !ok && spec.MemoryMB > 768 {
-			env["MEMORY"] = fmt.Sprintf("%dM", spec.MemoryMB-512)
-		}
 	}
 	envList := make([]string, 0, len(env))
 	for k, v := range env {
 		envList = append(envList, k+"="+v)
 	}
 	sort.Strings(envList)
-	portKey := fmt.Sprintf("%d/%s", spec.Port, protocol)
+
+	labels := map[string]string{
+		"omeluvo.zone/server-id":   spec.ServerID,
+		"omeluvo.zone/server-name": spec.Name,
+	}
+	for k, v := range spec.Labels {
+		labels[k] = v
+	}
+
+	volumes := spec.Volumes
+	if len(volumes) == 0 && spec.ServerID != "" {
+		volumes = []VolumeBind{{Volume: VolumeName(spec.ServerID), Mount: "/data"}}
+	}
+	binds := make([]string, 0, len(volumes))
+	for _, v := range volumes {
+		binds = append(binds, v.Volume+":"+v.Mount)
+	}
+
+	exposed := map[string]any{}
+	portBindings := map[string]any{}
+	addPort := func(pb PortBind) {
+		proto := pb.Protocol
+		if proto == "" {
+			proto = "tcp"
+		}
+		key := fmt.Sprintf("%d/%s", pb.ContainerPort, proto)
+		exposed[key] = map[string]any{}
+		if pb.HostPort > 0 {
+			hostIP := pb.HostIP
+			if hostIP == "" {
+				hostIP = "0.0.0.0"
+			}
+			portBindings[key] = []map[string]string{
+				{"HostIp": hostIP, "HostPort": fmt.Sprintf("%d", pb.HostPort)},
+			}
+		}
+	}
+	if spec.ContainerPort > 0 {
+		addPort(PortBind{HostPort: spec.Port, ContainerPort: spec.ContainerPort, Protocol: protocol})
+	} else if spec.Port > 0 {
+		// Phase 1 shape: host port == container port.
+		addPort(PortBind{HostPort: spec.Port, ContainerPort: spec.Port, Protocol: protocol})
+	}
+	for _, pb := range spec.ExtraPorts {
+		addPort(pb)
+	}
+
 	pids := int64(512)
-	return map[string]any{
+	payload := map[string]any{
 		"Image":        spec.Image,
 		"Env":          envList,
 		"OpenStdin":    true,
@@ -190,22 +261,17 @@ func CreatePayload(spec Spec) map[string]any {
 		"AttachStdout": true,
 		"AttachStderr": true,
 		"Tty":          false,
-		"Labels": map[string]string{
-			"omeluvo.zone/server-id":   spec.ServerID,
-			"omeluvo.zone/server-name": spec.Name,
-		},
-		"ExposedPorts": map[string]any{portKey: map[string]any{}},
+		"Labels":       labels,
+		"ExposedPorts": exposed,
 		"HostConfig": map[string]any{
-			"Binds": []string{VolumeName(spec.ServerID) + ":/data"},
-			"PortBindings": map[string]any{
-				portKey: []map[string]string{{"HostIp": "0.0.0.0", "HostPort": fmt.Sprintf("%d", spec.Port)}},
-			},
-			"Memory":      int64(spec.MemoryMB) * 1024 * 1024,
-			"NanoCpus":    int64(spec.CPULimit) * 10_000_000, // 100% = 1e9
-			"PidsLimit":   pids,
-			"CapDrop":     []string{"ALL"},
-			"CapAdd":      []string{"CHOWN", "DAC_OVERRIDE", "SETUID", "SETGID"},
-			"SecurityOpt": []string{"no-new-privileges:true"},
+			"Binds":        binds,
+			"PortBindings": portBindings,
+			"Memory":       int64(spec.MemoryMB) * 1024 * 1024,
+			"NanoCpus":     int64(spec.CPULimit) * 10_000_000, // 100% = 1e9
+			"PidsLimit":    pids,
+			"CapDrop":      []string{"ALL"},
+			"CapAdd":       []string{"CHOWN", "DAC_OVERRIDE", "SETUID", "SETGID", "NET_BIND_SERVICE"},
+			"SecurityOpt":  []string{"no-new-privileges:true"},
 			"LogConfig": map[string]any{
 				"Type":   "json-file",
 				"Config": map[string]string{"max-size": "10m", "max-file": "3"},
@@ -213,12 +279,37 @@ func CreatePayload(spec Spec) map[string]any {
 			"RestartPolicy": map[string]string{"Name": "unless-stopped"},
 		},
 	}
+	if len(spec.Command) > 0 {
+		payload["Cmd"] = spec.Command
+	}
+	endpoints := map[string]any{}
+	if spec.Network != "" {
+		ep := map[string]any{}
+		if spec.Alias != "" {
+			ep["Aliases"] = []string{spec.Alias}
+		}
+		endpoints[spec.Network] = ep
+	}
+	if spec.ProxyNetwork != "" {
+		ep := map[string]any{}
+		if spec.ProxyAlias != "" {
+			ep["Aliases"] = []string{spec.ProxyAlias}
+		}
+		endpoints[spec.ProxyNetwork] = ep
+	}
+	if len(endpoints) > 0 {
+		payload["NetworkingConfig"] = map[string]any{"EndpointsConfig": endpoints}
+	}
+	return payload
 }
 
 // Create creates (but does not start) the container; returns its ID.
 // An existing container with the same deterministic name is removed first.
 func (c *Client) Create(ctx context.Context, spec Spec) (string, error) {
-	name := ContainerName(spec.ServerID)
+	name := spec.ContainerName
+	if name == "" {
+		name = ContainerName(spec.ServerID)
+	}
 	if id, _, err := c.Inspect(ctx, name); err == nil && id != "" {
 		_ = c.Remove(ctx, id, false)
 	}
@@ -496,4 +587,47 @@ func (c *Client) Stats(ctx context.Context, id string) (Stats, error) {
 		out.NetTxMB += float64(n.TxBytes) / (1024 * 1024)
 	}
 	return out, nil
+}
+
+// EnsureNetwork creates a bridge network when missing (idempotent).
+func (c *Client) EnsureNetwork(ctx context.Context, name string) error {
+	resp, err := c.do(ctx, http.MethodGet, "/networks/"+url.PathEscape(name), nil)
+	if err == nil {
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return nil
+		}
+	}
+	resp, err = c.do(ctx, http.MethodPost, "/networks/create", map[string]any{
+		"Name":   name,
+		"Driver": "bridge",
+		"Labels": map[string]string{"omeluvo.zone/managed": "true"},
+	})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	// 409 = already exists (race), fine.
+	return check(resp, http.StatusCreated, http.StatusConflict)
+}
+
+// RemoveNetwork deletes a network (best effort; missing is success).
+func (c *Client) RemoveNetwork(ctx context.Context, name string) error {
+	resp, err := c.do(ctx, http.MethodDelete, "/networks/"+url.PathEscape(name), nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return check(resp, http.StatusNoContent, http.StatusNotFound)
+}
+
+// RemoveVolume deletes a named volume (best effort; missing is success).
+func (c *Client) RemoveVolume(ctx context.Context, name string) error {
+	resp, err := c.do(ctx, http.MethodDelete,
+		"/volumes/"+url.PathEscape(name)+"?force=true", nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return check(resp, http.StatusNoContent, http.StatusNotFound)
 }

@@ -39,6 +39,7 @@ type nodeJSON struct {
 	OS              string         `json:"os"`
 	Arch            string         `json:"arch"`
 	AgentVersion    string         `json:"agent_version"`
+	PublicIP        string         `json:"public_ip,omitempty"`
 	Capacity        store.Capacity `json:"capacity"`
 	LastHeartbeatAt *string        `json:"last_heartbeat_at"`
 	CreatedAt       string         `json:"created_at"`
@@ -53,6 +54,7 @@ func toNodeJSON(n store.Node) nodeJSON {
 		OS:           n.OS,
 		Arch:         n.Arch,
 		AgentVersion: n.AgentVersion,
+		PublicIP:     n.PublicIP,
 		Capacity:     n.Capacity,
 		CreatedAt:    n.CreatedAt.UTC().Format(time.RFC3339),
 	}
@@ -241,7 +243,7 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	for _, n := range nodes {
 		out = append(out, toNodeJSON(n))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"nodes": out})
+	writeJSON(w, http.StatusOK, map[string]any{"nodes": out, "vps": out})
 }
 
 type joinTokenRequest struct {
@@ -351,6 +353,7 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 		Capacity:        req.Capacity,
 		AgentTokenHash:  auth.HashToken(agentToken),
 		LastHeartbeatAt: &heartbeat,
+		PublicIP:        clientIP(r),
 		CreatedAt:       now,
 	}
 	if err := s.store.CreateNode(node); err != nil {
@@ -423,4 +426,19 @@ func (s *Server) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
 		out = append(out, toUserJSON(u, true))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"users": out})
+}
+
+// clientIP extracts the peer IP (X-Forwarded-For first hop when proxied).
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if i := strings.Index(xff, ","); i > 0 {
+			return strings.TrimSpace(xff[:i])
+		}
+		return strings.TrimSpace(xff)
+	}
+	host := r.RemoteAddr
+	if i := strings.LastIndex(host, ":"); i > 0 {
+		host = host[:i]
+	}
+	return strings.Trim(host, "[]")
 }

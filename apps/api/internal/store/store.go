@@ -31,6 +31,7 @@ var (
 	ErrEmailTaken       = errors.New("email already taken")
 	ErrInvalidJoinToken = errors.New("invalid join token")
 	ErrNotFound         = errors.New("not found")
+	ErrDomainTaken      = errors.New("domain already in use on this VPS")
 )
 
 // Plan is a freemium subscription tier.
@@ -76,14 +77,16 @@ type Capacity struct {
 // Node is a customer-owned VPS connected via the agent (BYOS).
 // AgentTokenHash is the SHA-256 hash of the agent credential.
 type Node struct {
-	ID              string
-	OwnerID         string
-	Name            string
-	Status          string
-	Hostname        string
-	OS              string
-	Arch            string
-	AgentVersion    string
+	ID           string
+	OwnerID      string
+	Name         string
+	Status       string
+	Hostname     string
+	OS           string
+	Arch         string
+	AgentVersion string
+	// PublicIP is the address the agent connected from (DNS guidance).
+	PublicIP        string
 	Capacity        Capacity
 	AgentTokenHash  string
 	LastHeartbeatAt *time.Time
@@ -158,6 +161,16 @@ type Store interface {
 	UsedPortsByNode(nodeID string) map[int]bool
 	UpdateServerState(serverID, status, containerID string) error
 	DeleteServer(serverID string) error
+	UpdateServerEnv(serverID string, env map[string]string) error
+	UpdateServerPort(serverID string, port int, public bool) error
+	UpdateNodePublicIP(nodeID, ip string) error
+
+	// Domains (Phase 2 reverse proxy)
+	CreateDomain(d Domain) error // ErrDomainTaken on (node, hostname) clash
+	ListDomainsByServer(serverID string) []Domain
+	ListDomainsByNode(nodeID string) []Domain
+	DeleteDomain(serverID, hostname string) error
+	SetDomainStatus(nodeID, hostname, status string) error
 
 	// Aggregates for the admin overview.
 	Counts() (users, nodesTotal, nodesOnline, servers int)
@@ -189,6 +202,7 @@ type MemoryStore struct {
 	joinTokens   map[string]JoinToken // by token hash
 	templates    []Template
 	serversByID  map[string]Server
+	domainsByID  map[string]Domain
 	audit        []AuditEntry
 }
 
@@ -204,6 +218,7 @@ func NewMemoryStore() *MemoryStore {
 		joinTokens:   make(map[string]JoinToken),
 		templates:    SeedTemplates(),
 		serversByID:  make(map[string]Server),
+		domainsByID:  make(map[string]Domain),
 	}
 }
 
@@ -412,4 +427,19 @@ func (s *MemoryStore) AuditEntries() []AuditEntry {
 	out := make([]AuditEntry, len(s.audit))
 	copy(out, s.audit)
 	return out
+}
+
+// UpdateNodePublicIP records the address the agent connected from.
+func (s *MemoryStore) UpdateNodePublicIP(nodeID, ip string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodesByID[nodeID]
+	if !ok {
+		return ErrNotFound
+	}
+	if ip != "" {
+		n.PublicIP = ip
+		s.nodesByID[nodeID] = n
+	}
+	return nil
 }

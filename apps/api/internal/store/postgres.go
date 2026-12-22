@@ -122,19 +122,25 @@ func (s *PostgresStore) seed() error {
 		}
 	}
 	for _, t := range SeedTemplates() {
-		if _, err := s.db.Exec(`INSERT INTO templates(id,slug,name,description,docker_image,startup_command,default_port)
-			VALUES($1,$2,$3,$4,$5,$6,$7)
+		stackJSON, _ := json.Marshal(t.Stack)
+		if _, err := s.db.Exec(`INSERT INTO templates(id,slug,name,description,docker_image,startup_command,default_port,
+			category,is_public,needs_domain,default_memory_mb,stack)
+			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 			ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,
-			docker_image=EXCLUDED.docker_image,default_port=EXCLUDED.default_port,updated_at=now()`,
-			t.ID, t.Slug, t.Name, t.Description, t.DockerImage, t.StartupCommand, t.DefaultPort); err != nil {
+			docker_image=EXCLUDED.docker_image,default_port=EXCLUDED.default_port,
+			category=EXCLUDED.category,is_public=EXCLUDED.is_public,needs_domain=EXCLUDED.needs_domain,
+			default_memory_mb=EXCLUDED.default_memory_mb,stack=EXCLUDED.stack,updated_at=now()`,
+			t.ID, t.Slug, t.Name, t.Description, t.DockerImage, t.StartupCommand, t.DefaultPort,
+			t.Category, t.Active, t.NeedsDomain, t.DefaultMemoryMB, stackJSON); err != nil {
 			return fmt.Errorf("seed template %s: %w", t.Slug, err)
 		}
 		for _, v := range t.Variables {
-			if _, err := s.db.Exec(`INSERT INTO template_variables(template_id,key,label,default_value,is_secret,rules)
-				VALUES($1,$2,$3,$4,$5,$6)
+			if _, err := s.db.Exec(`INSERT INTO template_variables(template_id,key,label,default_value,is_secret,rules,is_generated)
+				VALUES($1,$2,$3,$4,$5,$6,$7)
 				ON CONFLICT(template_id,key) DO UPDATE SET label=EXCLUDED.label,
-				default_value=EXCLUDED.default_value,is_secret=EXCLUDED.is_secret,rules=EXCLUDED.rules`,
-				t.ID, v.Key, v.Label, v.DefaultValue, v.IsSecret, v.Rules); err != nil {
+				default_value=EXCLUDED.default_value,is_secret=EXCLUDED.is_secret,rules=EXCLUDED.rules,
+				is_generated=EXCLUDED.is_generated`,
+				t.ID, v.Key, v.Label, v.DefaultValue, v.IsSecret, v.Rules, v.Generated); err != nil {
 				return fmt.Errorf("seed template variable %s: %w", v.Key, err)
 			}
 		}
@@ -274,14 +280,14 @@ func (s *PostgresStore) RevokeSessionByTokenHash(hash string) error {
 // --- Nodes -----------------------------------------------------------------
 
 const nodeCols = `id::text,owner_id::text,name,status,hostname,os,arch,agent_version,
-	COALESCE(agent_token_hash,''),cpu_cores,memory_mb,disk_mb,last_heartbeat_at,created_at`
+	COALESCE(agent_token_hash,''),cpu_cores,memory_mb,disk_mb,last_heartbeat_at,created_at,public_ip`
 
 func scanNode(row interface{ Scan(...any) error }) (Node, error) {
 	var n Node
 	var hb sql.NullTime
 	err := row.Scan(&n.ID, &n.OwnerID, &n.Name, &n.Status, &n.Hostname, &n.OS, &n.Arch,
 		&n.AgentVersion, &n.AgentTokenHash, &n.Capacity.CPUCores, &n.Capacity.MemoryMB,
-		&n.Capacity.DiskMB, &hb, &n.CreatedAt)
+		&n.Capacity.DiskMB, &hb, &n.CreatedAt, &n.PublicIP)
 	if hb.Valid {
 		n.LastHeartbeatAt = &hb.Time
 	}
@@ -314,11 +320,11 @@ func (s *PostgresStore) ListNodesByOwner(ownerID string) []Node {
 
 func (s *PostgresStore) CreateNode(n Node) error {
 	_, err := s.db.Exec(`INSERT INTO nodes(id,owner_id,name,status,hostname,os,arch,agent_version,
-		agent_token_hash,cpu_cores,memory_mb,disk_mb,last_heartbeat_at,created_at)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,''),$10,$11,$12,$13,$14)`,
+		agent_token_hash,cpu_cores,memory_mb,disk_mb,last_heartbeat_at,created_at,public_ip)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,''),$10,$11,$12,$13,$14,$15)`,
 		n.ID, n.OwnerID, n.Name, n.Status, n.Hostname, n.OS, n.Arch, n.AgentVersion,
 		n.AgentTokenHash, n.Capacity.CPUCores, n.Capacity.MemoryMB, n.Capacity.DiskMB,
-		n.LastHeartbeatAt, n.CreatedAt)
+		n.LastHeartbeatAt, n.CreatedAt, n.PublicIP)
 	return err
 }
 
@@ -393,7 +399,7 @@ func (s *PostgresStore) ConsumeJoinToken(tokenHash string, now time.Time) (JoinT
 // --- Templates -------------------------------------------------------------
 
 func (s *PostgresStore) loadVariables(t *Template) {
-	rows, err := s.db.Query(`SELECT key,label,default_value,is_secret,rules
+	rows, err := s.db.Query(`SELECT key,label,default_value,is_secret,rules,is_generated
 		FROM template_variables WHERE template_id=$1 ORDER BY key`, t.ID)
 	if err != nil {
 		s.logErr("loadVariables", err)
@@ -403,17 +409,22 @@ func (s *PostgresStore) loadVariables(t *Template) {
 	t.Variables = []TemplateVariable{}
 	for rows.Next() {
 		var v TemplateVariable
-		if err := rows.Scan(&v.Key, &v.Label, &v.DefaultValue, &v.IsSecret, &v.Rules); err == nil {
+		if err := rows.Scan(&v.Key, &v.Label, &v.DefaultValue, &v.IsSecret, &v.Rules, &v.Generated); err == nil {
 			t.Variables = append(t.Variables, v)
 		}
 	}
 }
 
-const templateCols = `id::text,slug,name,description,docker_image,startup_command,COALESCE(default_port,0)`
+const templateCols = `id::text,slug,name,description,docker_image,startup_command,COALESCE(default_port,0),category,is_public,needs_domain,default_memory_mb,stack`
 
 func scanTemplate(row interface{ Scan(...any) error }) (Template, error) {
 	var t Template
-	err := row.Scan(&t.ID, &t.Slug, &t.Name, &t.Description, &t.DockerImage, &t.StartupCommand, &t.DefaultPort)
+	var stackJSON []byte
+	err := row.Scan(&t.ID, &t.Slug, &t.Name, &t.Description, &t.DockerImage, &t.StartupCommand, &t.DefaultPort,
+		&t.Category, &t.Active, &t.NeedsDomain, &t.DefaultMemoryMB, &stackJSON)
+	if err == nil && len(stackJSON) > 0 {
+		_ = json.Unmarshal(stackJSON, &t.Stack)
+	}
 	return t, err
 }
 
@@ -460,35 +471,42 @@ func (s *PostgresStore) TemplateByID(id string) (Template, bool) {
 
 const serverCols = `sv.id::text,sv.owner_id::text,sv.node_id::text,sv.template_id::text,t.slug,
 	sv.name,sv.status,sv.container_id,sv.memory_mb,sv.cpu_limit,sv.disk_mb,
-	COALESCE(sv.allocation_port,0),sv.allocation_protocol,sv.env,sv.created_at,sv.updated_at`
+	COALESCE(sv.allocation_port,0),sv.allocation_protocol,sv.env,sv.created_at,sv.updated_at,sv.stack,sv.secrets,sv.public_port`
 const serverJoin = `FROM servers sv JOIN templates t ON t.id=sv.template_id`
 
 func scanServer(row interface{ Scan(...any) error }) (Server, error) {
 	var srv Server
-	var envJSON []byte
+	var envJSON, stackJSON, secretsJSON []byte
 	err := row.Scan(&srv.ID, &srv.OwnerID, &srv.NodeID, &srv.TemplateID, &srv.TemplateSlug,
 		&srv.Name, &srv.Status, &srv.ContainerID, &srv.MemoryMB, &srv.CPULimit, &srv.DiskMB,
-		&srv.Port, &srv.Protocol, &envJSON, &srv.CreatedAt, &srv.UpdatedAt)
+		&srv.Port, &srv.Protocol, &envJSON, &srv.CreatedAt, &srv.UpdatedAt,
+		&stackJSON, &secretsJSON, &srv.PublicPort)
 	if err == nil {
 		srv.Env = map[string]string{}
 		_ = json.Unmarshal(envJSON, &srv.Env)
+		_ = json.Unmarshal(stackJSON, &srv.Stack)
+		srv.Secrets = map[string]string{}
+		_ = json.Unmarshal(secretsJSON, &srv.Secrets)
 	}
 	return srv, err
 }
 
 func (s *PostgresStore) CreateServer(srv Server) error {
 	envJSON, _ := json.Marshal(srv.Env)
+	stackJSON, _ := json.Marshal(srv.Stack)
+	secretsJSON, _ := json.Marshal(srv.Secrets)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck
 	if _, err := tx.Exec(`INSERT INTO servers(id,owner_id,node_id,template_id,name,status,cpu_limit,
-		memory_mb,disk_mb,container_id,env,allocation_port,allocation_protocol,created_at,updated_at)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+		memory_mb,disk_mb,container_id,env,allocation_port,allocation_protocol,created_at,updated_at,
+		stack,secrets,public_port)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULLIF($12,0),$13,$14,$15,$16,$17,$18)`,
 		srv.ID, srv.OwnerID, srv.NodeID, srv.TemplateID, srv.Name, srv.Status, srv.CPULimit,
 		srv.MemoryMB, srv.DiskMB, srv.ContainerID, envJSON, srv.Port, srv.Protocol,
-		srv.CreatedAt, srv.UpdatedAt); err != nil {
+		srv.CreatedAt, srv.UpdatedAt, stackJSON, secretsJSON, srv.PublicPort); err != nil {
 		return err
 	}
 	if srv.Port > 0 {
@@ -639,4 +657,120 @@ func (s *PostgresStore) AuditEntries() []AuditEntry {
 		}
 	}
 	return out
+}
+
+// --- Domains & app updates (Phase 2) ---------------------------------------
+
+func (s *PostgresStore) CreateDomain(d Domain) error {
+	_, err := s.db.Exec(`INSERT INTO domains(id,server_id,node_id,hostname,status,created_at)
+		VALUES($1,$2,$3,$4,$5,$6)`, d.ID, d.ServerID, d.NodeID, d.Hostname, d.Status, d.CreatedAt)
+	if err != nil && (strings.Contains(err.Error(), "domains_node_hostname") || strings.Contains(err.Error(), "duplicate key")) {
+		return ErrDomainTaken
+	}
+	return err
+}
+
+func (s *PostgresStore) listDomains(where, arg string) []Domain {
+	rows, err := s.db.Query(`SELECT id::text,server_id::text,node_id::text,hostname,status,created_at
+		FROM domains WHERE `+where+` ORDER BY created_at`, arg)
+	if err != nil {
+		s.logErr("listDomains", err)
+		return nil
+	}
+	defer rows.Close()
+	var out []Domain
+	for rows.Next() {
+		var d Domain
+		if err := rows.Scan(&d.ID, &d.ServerID, &d.NodeID, &d.Hostname, &d.Status, &d.CreatedAt); err == nil {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func (s *PostgresStore) ListDomainsByServer(serverID string) []Domain {
+	return s.listDomains(`server_id=$1`, serverID)
+}
+
+func (s *PostgresStore) ListDomainsByNode(nodeID string) []Domain {
+	return s.listDomains(`node_id=$1`, nodeID)
+}
+
+func (s *PostgresStore) DeleteDomain(serverID, hostname string) error {
+	res, err := s.db.Exec(`DELETE FROM domains WHERE server_id=$1 AND hostname=$2`, serverID, hostname)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PostgresStore) SetDomainStatus(nodeID, hostname, status string) error {
+	res, err := s.db.Exec(`UPDATE domains SET status=$3,updated_at=now() WHERE node_id=$1 AND hostname=$2`,
+		nodeID, hostname, status)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PostgresStore) UpdateServerEnv(serverID string, env map[string]string) error {
+	envJSON, _ := json.Marshal(env)
+	res, err := s.db.Exec(`UPDATE servers SET env=$2,updated_at=now() WHERE id=$1`, serverID, envJSON)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PostgresStore) UpdateServerPort(serverID string, port int, public bool) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var nodeID string
+	if err := tx.QueryRow(`SELECT node_id::text FROM servers WHERE id=$1`, serverID).Scan(&nodeID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE servers SET primary_allocation_id=NULL WHERE id=$1`, serverID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM server_allocations WHERE server_id=$1`, serverID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE servers SET allocation_port=NULLIF($2,0),public_port=$3,updated_at=now() WHERE id=$1`,
+		serverID, port, public); err != nil {
+		return err
+	}
+	if port > 0 {
+		var allocID string
+		if err := tx.QueryRow(`INSERT INTO server_allocations(node_id,server_id,ip,port,protocol)
+			VALUES($1,$2,'0.0.0.0',$3,'tcp') RETURNING id::text`, nodeID, serverID, port).Scan(&allocID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE servers SET primary_allocation_id=$2 WHERE id=$1`, serverID, allocID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *PostgresStore) UpdateNodePublicIP(nodeID, ip string) error {
+	if ip == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`UPDATE nodes SET public_ip=$2,updated_at=now() WHERE id=$1`, nodeID, ip)
+	return err
 }

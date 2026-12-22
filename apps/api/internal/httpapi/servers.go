@@ -1,8 +1,15 @@
 package httpapi
 
+// Apps API (Phase 2). Code keeps Phase 1 "server" names; routes are exposed
+// as both /servers (compat) and /apps (UI). An app is a container stack on
+// the customer's VPS, optionally with domains routed by the on-VPS Caddy
+// reverse proxy (automatic HTTPS).
+
 import (
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -11,22 +18,33 @@ import (
 	"github.com/omeluvo-zone/api/internal/store"
 )
 
+type domainJSON struct {
+	Hostname  string `json:"hostname"`
+	Status    string `json:"status"`
+	CreatedAt string `json:"created_at"`
+}
+
 type serverJSON struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	Status       string `json:"status"`
-	NodeID       string `json:"node_id"`
-	NodeName     string `json:"node_name,omitempty"`
-	TemplateID   string `json:"template_id"`
-	TemplateSlug string `json:"template_slug"`
-	ContainerID  string `json:"container_id,omitempty"`
-	MemoryMB     int    `json:"memory_mb"`
-	CPULimit     int    `json:"cpu_limit"`
-	DiskMB       int    `json:"disk_mb"`
-	Port         int    `json:"port"`
-	Protocol     string `json:"protocol"`
-	CreatedAt    string `json:"created_at"`
-	UpdatedAt    string `json:"updated_at"`
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	Status       string            `json:"status"`
+	NodeID       string            `json:"node_id"`
+	NodeName     string            `json:"node_name,omitempty"`
+	NodePublicIP string            `json:"node_public_ip,omitempty"`
+	TemplateID   string            `json:"template_id"`
+	TemplateSlug string            `json:"template_slug"`
+	Category     string            `json:"category,omitempty"`
+	ContainerID  string            `json:"container_id,omitempty"`
+	MemoryMB     int               `json:"memory_mb"`
+	CPULimit     int               `json:"cpu_limit"`
+	DiskMB       int               `json:"disk_mb"`
+	Port         int               `json:"port"`
+	PublicPort   bool              `json:"public_port"`
+	Protocol     string            `json:"protocol"`
+	Domains      []domainJSON      `json:"domains"`
+	Env          map[string]string `json:"env"`
+	CreatedAt    string            `json:"created_at"`
+	UpdatedAt    string            `json:"updated_at"`
 }
 
 func (s *Server) toServerJSON(srv store.Server) serverJSON {
@@ -34,21 +52,35 @@ func (s *Server) toServerJSON(srv store.Server) serverJSON {
 		ID: srv.ID, Name: srv.Name, Status: srv.Status, NodeID: srv.NodeID,
 		TemplateID: srv.TemplateID, TemplateSlug: srv.TemplateSlug,
 		ContainerID: srv.ContainerID, MemoryMB: srv.MemoryMB, CPULimit: srv.CPULimit,
-		DiskMB: srv.DiskMB, Port: srv.Port, Protocol: srv.Protocol,
+		DiskMB: srv.DiskMB, Port: srv.Port, PublicPort: srv.PublicPort, Protocol: srv.Protocol,
+		Domains: []domainJSON{}, Env: srv.Env,
 		CreatedAt: srv.CreatedAt.UTC().Format(time.RFC3339),
 		UpdatedAt: srv.UpdatedAt.UTC().Format(time.RFC3339),
 	}
+	if out.Env == nil {
+		out.Env = map[string]string{}
+	}
 	if node, ok := s.store.NodeByID(srv.NodeID); ok {
 		out.NodeName = node.Name
+		out.NodePublicIP = node.PublicIP
+	}
+	if tpl, ok := s.store.TemplateByID(srv.TemplateID); ok {
+		out.Category = tpl.Category
+	}
+	for _, d := range s.store.ListDomainsByServer(srv.ID) {
+		out.Domains = append(out.Domains, domainJSON{
+			Hostname: d.Hostname, Status: d.Status,
+			CreatedAt: d.CreatedAt.UTC().Format(time.RFC3339),
+		})
 	}
 	return out
 }
 
-// allocatePort picks the template default port when free on the node,
-// otherwise the next free port above it (then wraps to 20000+).
+// allocatePort picks the preferred port when free on the node, otherwise the
+// next free port above it (then wraps to 20000+).
 func allocatePort(used map[int]bool, preferred int) (int, bool) {
 	if preferred < 1 || preferred > 65535 {
-		preferred = 25565
+		preferred = 20000
 	}
 	for p := preferred; p <= 65535; p++ {
 		if !used[p] {
@@ -70,16 +102,69 @@ func (s *Server) handleListTemplates(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"templates": s.store.ListTemplates()})
 }
 
-var serverNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$`)
+var (
+	serverNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$`)
+	envKeyRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	hostnameRe   = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$`)
+	imageRe      = regexp.MustCompile(`^[a-z0-9][a-z0-9._\-/:@]{0,254}$`)
+)
+
+// validHostname normalizes and validates a domain name for the proxy.
+func validHostname(raw string) (string, bool) {
+	host := strings.ToLower(strings.TrimSpace(raw))
+	host = strings.TrimSuffix(host, ".")
+	if len(host) > 253 || !hostnameRe.MatchString(host) {
+		return "", false
+	}
+	return host, true
+}
+
+// validateEnv checks user env vars; generated-secret keys are rejected.
+func validateEnv(env map[string]string, generated map[string]bool) (map[string]string, string) {
+	if len(env) > 50 {
+		return nil, "Too many env vars (max 50)."
+	}
+	out := map[string]string{}
+	for k, v := range env {
+		if !envKeyRe.MatchString(k) {
+			return nil, fmt.Sprintf("Invalid env var name %q.", k)
+		}
+		if generated[k] {
+			return nil, fmt.Sprintf("Env var %s is generated by the panel and cannot be set.", k)
+		}
+		if len(v) > 1024 {
+			return nil, fmt.Sprintf("Env var %s is too long (max 1024 chars).", k)
+		}
+		out[k] = v
+	}
+	return out, ""
+}
+
+func generateSecret() string {
+	token, err := auth.GenerateToken()
+	if err != nil {
+		return auth.NewID()
+	}
+	// URL/connection-string friendly, 32 chars.
+	token = strings.NewReplacer("-", "", "_", "").Replace(token)
+	if len(token) > 32 {
+		token = token[:32]
+	}
+	return token
+}
 
 type createServerRequest struct {
-	Name         string            `json:"name"`
-	NodeID       string            `json:"node_id"`
-	TemplateSlug string            `json:"template_slug"`
-	TemplateID   string            `json:"template_id"`
-	MemoryMB     int               `json:"memory_mb"`
-	CPULimit     int               `json:"cpu_limit"`
-	Env          map[string]string `json:"env"`
+	Name          string            `json:"name"`
+	NodeID        string            `json:"node_id"`
+	TemplateSlug  string            `json:"template_slug"`
+	TemplateID    string            `json:"template_id"`
+	CustomImage   string            `json:"custom_image"`
+	ContainerPort int               `json:"container_port"`
+	Domain        string            `json:"domain"`
+	PublicPort    bool              `json:"public_port"`
+	MemoryMB      int               `json:"memory_mb"`
+	CPULimit      int               `json:"cpu_limit"`
+	Env           map[string]string `json:"env"`
 }
 
 func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
@@ -94,7 +179,7 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(req.Name)
 	if !serverNameRe.MatchString(name) {
 		writeError(w, http.StatusBadRequest, "validation_error",
-			"Server name must be 1-64 chars: letters, numbers, space, _ . -")
+			"App name must be 1-64 chars: letters, numbers, space, _ . -")
 		return
 	}
 	plan, found := s.store.PlanBySlug(user.PlanSlug)
@@ -103,37 +188,71 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.store.CountServersByOwner(user.ID) >= plan.ServerLimit {
 		writeError(w, http.StatusForbidden, "plan_limit_exceeded",
-			fmt.Sprintf("Your %s plan allows %d server(s). Upgrade to create more.", plan.Name, plan.ServerLimit))
+			fmt.Sprintf("Your %s plan allows %d app(s). Upgrade to create more.", plan.Name, plan.ServerLimit))
 		return
 	}
 	node, ok := s.store.NodeByID(strings.TrimSpace(req.NodeID))
 	if !ok || node.OwnerID != user.ID {
-		writeError(w, http.StatusNotFound, "not_found", "Node not found.")
+		writeError(w, http.StatusNotFound, "not_found", "VPS not found.")
 		return
 	}
 	if node.Status != store.NodeStatusOnline || !s.hub.AgentOnline(node.ID) {
 		writeError(w, http.StatusServiceUnavailable, "node_offline",
-			"Node agent is not connected. Start the agent on your VPS and try again.")
+			"VPS agent is not connected. Start the agent on your VPS and try again.")
 		return
 	}
+
+	// Resolve template: catalog slug/id, or a custom Docker image.
 	var tpl store.Template
-	if req.TemplateSlug != "" {
+	customImage := strings.TrimSpace(req.CustomImage)
+	if customImage != "" {
+		if !imageRe.MatchString(customImage) {
+			writeError(w, http.StatusBadRequest, "validation_error", "Invalid Docker image name.")
+			return
+		}
+		tpl, ok = s.store.TemplateBySlug("custom-image")
+		if !ok {
+			writeError(w, http.StatusInternalServerError, "internal_error", "Custom template missing.")
+			return
+		}
+	} else if req.TemplateSlug != "" {
 		tpl, ok = s.store.TemplateBySlug(strings.TrimSpace(req.TemplateSlug))
 	} else if req.TemplateID != "" {
 		tpl, ok = s.store.TemplateByID(strings.TrimSpace(req.TemplateID))
 	} else {
-		tpl, ok = s.store.TemplateBySlug("minecraft-java")
-	}
-	if !ok {
-		writeError(w, http.StatusNotFound, "not_found", "Template not found.")
+		writeError(w, http.StatusBadRequest, "validation_error",
+			"Pick an app from the catalog (template_slug) or provide custom_image.")
 		return
 	}
+	if !ok || (!tpl.Active && customImage == "") {
+		writeError(w, http.StatusNotFound, "not_found", "App template not found.")
+		return
+	}
+
+	// Stack snapshot + container port.
+	stack := tpl.Stack
+	containerPort := tpl.DefaultPort
+	if customImage != "" {
+		containerPort = req.ContainerPort
+		if containerPort == 0 {
+			containerPort = 8080
+		}
+		if containerPort < 1 || containerPort > 65535 {
+			writeError(w, http.StatusBadRequest, "validation_error", "container_port must be 1-65535.")
+			return
+		}
+		stack = store.StackDefinition{Services: []store.ServiceDef{{
+			Name: "app", Image: customImage, Main: true, ContainerPort: containerPort,
+			Volumes: []store.VolumeDef{{Name: "app-data", Mount: "/data"}},
+		}}}
+	}
+
 	memoryMB := req.MemoryMB
 	if memoryMB == 0 {
-		memoryMB = 2048
+		memoryMB = tpl.DefaultMemoryMB
 	}
-	if memoryMB < 512 || memoryMB > 65536 {
-		writeError(w, http.StatusBadRequest, "validation_error", "memory_mb must be between 512 and 65536.")
+	if memoryMB < 128 || memoryMB > 65536 {
+		writeError(w, http.StatusBadRequest, "validation_error", "memory_mb must be between 128 and 65536.")
 		return
 	}
 	cpuLimit := req.CPULimit
@@ -144,44 +263,169 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "validation_error", "cpu_limit must be between 10 and 1600 (percent of one core).")
 		return
 	}
-	// Resolve env: template defaults, then user overrides for known keys only.
+
+	// Env: template defaults + user overrides; generated secrets separate.
+	generated := map[string]bool{}
+	secrets := map[string]string{}
 	env := map[string]string{}
-	known := map[string]bool{}
 	for _, v := range tpl.Variables {
-		env[v.Key] = v.DefaultValue
-		known[v.Key] = true
-	}
-	for k, v := range req.Env {
-		if known[k] && len(v) <= 512 {
-			env[k] = v
+		if v.Generated {
+			generated[v.Key] = true
+			secrets[v.Key] = generateSecret()
+		} else {
+			env[v.Key] = v.DefaultValue
 		}
 	}
-	port, ok := allocatePort(s.store.UsedPortsByNode(node.ID), tpl.DefaultPort)
-	if !ok {
-		writeError(w, http.StatusConflict, "no_allocation", "No free port available on this node.")
+	userEnv, errMsg := validateEnv(req.Env, generated)
+	if errMsg != "" {
+		writeError(w, http.StatusBadRequest, "validation_error", errMsg)
 		return
 	}
+	for k, v := range userEnv {
+		env[k] = v
+	}
+
+	// Host port: databases private unless public_port; web/custom apps get a
+	// host port as proxy-less fallback (domain traffic goes via Caddy).
+	isDatabase := tpl.Category == store.CategoryDatabase
+	port := 0
+	publicPort := req.PublicPort
+	if !isDatabase || publicPort {
+		preferred := 20000
+		if isDatabase {
+			preferred = containerPort
+		}
+		allocated, ok := allocatePort(s.store.UsedPortsByNode(node.ID), preferred)
+		if !ok {
+			writeError(w, http.StatusConflict, "no_allocation", "No free port available on this VPS.")
+			return
+		}
+		port = allocated
+		publicPort = true
+	}
+
+	// Optional domain, validated before anything is created.
+	domain := ""
+	if strings.TrimSpace(req.Domain) != "" {
+		var valid bool
+		domain, valid = validHostname(req.Domain)
+		if !valid {
+			writeError(w, http.StatusBadRequest, "validation_error",
+				"Domain must be a valid hostname like app.example.com.")
+			return
+		}
+		if isDatabase {
+			writeError(w, http.StatusBadRequest, "validation_error",
+				"Databases cannot have a domain; use the public port instead.")
+			return
+		}
+	}
+
 	now := time.Now().UTC()
 	srv := store.Server{
 		ID: auth.NewID(), OwnerID: user.ID, NodeID: node.ID,
 		TemplateID: tpl.ID, TemplateSlug: tpl.Slug, Name: name,
 		Status: store.ServerStatusInstalling, MemoryMB: memoryMB,
-		CPULimit: cpuLimit, DiskMB: 10240, Port: port, Protocol: "tcp",
-		Env: env, CreatedAt: now, UpdatedAt: now,
+		CPULimit: cpuLimit, DiskMB: 10240, Port: port, PublicPort: publicPort,
+		Protocol: "tcp", Env: env, Stack: stack, Secrets: secrets,
+		CreatedAt: now, UpdatedAt: now,
 	}
 	if err := s.store.CreateServer(srv); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Could not create server.")
+		writeError(w, http.StatusInternalServerError, "internal_error", "Could not create app.")
 		return
+	}
+	if domain != "" {
+		err := s.store.CreateDomain(store.Domain{
+			ID: auth.NewID(), ServerID: srv.ID, NodeID: node.ID,
+			Hostname: domain, Status: store.DomainStatusPending, CreatedAt: now,
+		})
+		if err != nil {
+			_ = s.store.DeleteServer(srv.ID)
+			if errors.Is(err, store.ErrDomainTaken) {
+				writeError(w, http.StatusConflict, "domain_taken",
+					"That domain is already used by another app on this VPS.")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "internal_error", "Could not attach domain.")
+			return
+		}
 	}
 	s.audit(user.ID, "server.create", srv.ID+" "+name+" node="+node.ID+" template="+tpl.Slug)
 	if !s.hub.SendCommand(node.ID, AgentCommand{Action: "create", Server: s.specFor(srv)}) {
 		_ = s.store.UpdateServerState(srv.ID, store.ServerStatusError, "")
-		srv.Status = store.ServerStatusError
 		writeError(w, http.StatusServiceUnavailable, "node_offline",
-			"Server record created but the agent disconnected before provisioning; delete and retry when the node is online.")
+			"App record created but the agent disconnected before provisioning; delete and retry when the VPS is online.")
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"server": s.toServerJSON(srv)})
+	if domain != "" {
+		s.syncProxy(node.ID, srv.ID)
+		s.audit(user.ID, "domain.attach", srv.ID+" "+domain)
+	}
+
+	resp := map[string]any{"server": s.toServerJSON(srv), "app": s.toServerJSON(srv)}
+	if creds := credentialsOnce(tpl, srv, node); len(creds) > 0 {
+		resp["credentials_once"] = creds
+	}
+	if domain != "" {
+		resp["dns"] = dnsGuidance(domain, node)
+	}
+	writeJSON(w, http.StatusCreated, resp)
+}
+
+// credentialsOnce returns secrets shown exactly once at create: database
+// connection strings and admin passwords the owner must save.
+func credentialsOnce(tpl store.Template, srv store.Server, node store.Node) map[string]string {
+	host := node.PublicIP
+	if host == "" {
+		host = node.Hostname
+	}
+	if host == "" {
+		host = "your-vps-ip"
+	}
+	port := srv.Port
+	if port == 0 {
+		port = tpl.DefaultPort
+	}
+	esc := url.PathEscape
+	switch tpl.Slug {
+	case "mysql":
+		return map[string]string{
+			"connection_string": fmt.Sprintf("mysql://%s:%s@%s:%d/%s",
+				esc(srv.Env["MYSQL_USER"]), esc(srv.Secrets["db_password"]), host, port, srv.Env["MYSQL_DATABASE"]),
+			"note": "Save this now — it is shown only once. Port is private unless public port is enabled.",
+		}
+	case "postgresql":
+		return map[string]string{
+			"connection_string": fmt.Sprintf("postgres://%s:%s@%s:%d/%s",
+				esc(srv.Env["POSTGRES_USER"]), esc(srv.Secrets["db_password"]), host, port, srv.Env["POSTGRES_DB"]),
+			"note": "Save this now — it is shown only once. Port is private unless public port is enabled.",
+		}
+	case "redis":
+		return map[string]string{
+			"connection_string": fmt.Sprintf("redis://:%s@%s:%d", esc(srv.Secrets["redis_password"]), host, port),
+			"note":              "Save this now — it is shown only once. Port is private unless public port is enabled.",
+		}
+	case "nextcloud":
+		return map[string]string{
+			"admin_user":     srv.Env["NEXTCLOUD_ADMIN_USER"],
+			"admin_password": srv.Secrets["admin_password"],
+			"note":           "Save the admin password now — it is shown only once.",
+		}
+	}
+	return nil
+}
+
+func dnsGuidance(domain string, node store.Node) map[string]any {
+	ip := node.PublicIP
+	if ip == "" {
+		ip = "<your VPS public IP>"
+	}
+	return map[string]any{
+		"record_type": "A",
+		"host":        domain,
+		"value":       ip,
+		"note":        "Point an A record for " + domain + " to " + ip + ", then HTTPS is issued automatically by Caddy once DNS resolves.",
+	}
 }
 
 func (s *Server) ownedServer(w http.ResponseWriter, r *http.Request) (store.User, store.Server, bool) {
@@ -191,7 +435,7 @@ func (s *Server) ownedServer(w http.ResponseWriter, r *http.Request) (store.User
 	}
 	srv, ok := s.store.ServerByID(r.PathValue("id"))
 	if !ok || srv.OwnerID != user.ID {
-		writeError(w, http.StatusNotFound, "not_found", "Server not found.")
+		writeError(w, http.StatusNotFound, "not_found", "App not found.")
 		return store.User{}, store.Server{}, false
 	}
 	return user, srv, true
@@ -207,7 +451,7 @@ func (s *Server) handleListServersV1(w http.ResponseWriter, r *http.Request) {
 	for _, srv := range servers {
 		out = append(out, s.toServerJSON(srv))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"servers": out})
+	writeJSON(w, http.StatusOK, map[string]any{"servers": out, "apps": out})
 }
 
 func (s *Server) handleGetServer(w http.ResponseWriter, r *http.Request) {
@@ -215,7 +459,8 @@ func (s *Server) handleGetServer(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"server": s.toServerJSON(srv)})
+	app := s.toServerJSON(srv)
+	writeJSON(w, http.StatusOK, map[string]any{"server": app, "app": app})
 }
 
 type powerRequest struct {
@@ -242,13 +487,14 @@ func (s *Server) handleServerPower(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.hub.SendCommand(srv.NodeID, AgentCommand{Action: action, Server: s.specFor(srv)}) {
-		writeError(w, http.StatusServiceUnavailable, "node_offline", "Node agent is not connected.")
+		writeError(w, http.StatusServiceUnavailable, "node_offline", "VPS agent is not connected.")
 		return
 	}
 	_ = s.store.UpdateServerState(srv.ID, next, "")
 	s.audit(user.ID, "server.power."+action, srv.ID+" "+srv.Name)
 	srv.Status = next
-	writeJSON(w, http.StatusAccepted, map[string]any{"server": s.toServerJSON(srv)})
+	app := s.toServerJSON(srv)
+	writeJSON(w, http.StatusAccepted, map[string]any{"server": app, "app": app})
 }
 
 func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
@@ -256,12 +502,18 @@ func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Best effort: tell the agent to remove the container+volume. The record
-	// is deleted regardless so a dead node cannot trap the user's quota.
+	// Best effort: tell the agent to remove containers+volumes+network. The
+	// record is deleted regardless so a dead VPS cannot trap the quota.
 	sent := s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "remove", Server: s.specFor(srv)})
+	for _, d := range s.store.ListDomainsByServer(srv.ID) {
+		_ = s.store.DeleteDomain(srv.ID, d.Hostname)
+	}
 	if err := s.store.DeleteServer(srv.ID); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Could not delete server.")
+		writeError(w, http.StatusInternalServerError, "internal_error", "Could not delete app.")
 		return
+	}
+	if sent {
+		s.syncProxy(srv.NodeID, "")
 	}
 	s.audit(user.ID, "server.delete", fmt.Sprintf("%s %s agent_notified=%v", srv.ID, srv.Name, sent))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent_notified": sent})
@@ -272,11 +524,194 @@ func (s *Server) handleServerStats(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Ask the agent for a fresh snapshot; return the last known one now.
 	s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "stats", Server: s.specFor(srv)})
 	if stats, found := s.hub.LastStats(srv.ID); found {
 		writeJSON(w, http.StatusOK, map[string]any{"stats": stats, "status": srv.Status})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"stats": nil, "status": srv.Status})
+}
+
+// --- domains ---------------------------------------------------------------
+
+type domainRequest struct {
+	Hostname string `json:"hostname"`
+	Domain   string `json:"domain"`
+}
+
+func (s *Server) handleAttachDomain(w http.ResponseWriter, r *http.Request) {
+	user, srv, ok := s.ownedServer(w, r)
+	if !ok {
+		return
+	}
+	var req domainRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	raw := req.Hostname
+	if raw == "" {
+		raw = req.Domain
+	}
+	hostname, valid := validHostname(raw)
+	if !valid {
+		writeError(w, http.StatusBadRequest, "validation_error",
+			"Domain must be a valid hostname like app.example.com.")
+		return
+	}
+	if tpl, found := s.store.TemplateByID(srv.TemplateID); found && tpl.Category == store.CategoryDatabase {
+		writeError(w, http.StatusBadRequest, "validation_error",
+			"Databases cannot have a domain; use the public port instead.")
+		return
+	}
+	if !s.hub.AgentOnline(srv.NodeID) {
+		writeError(w, http.StatusServiceUnavailable, "node_offline", "VPS agent is not connected.")
+		return
+	}
+	now := time.Now().UTC()
+	err := s.store.CreateDomain(store.Domain{
+		ID: auth.NewID(), ServerID: srv.ID, NodeID: srv.NodeID,
+		Hostname: hostname, Status: store.DomainStatusPending, CreatedAt: now,
+	})
+	if errors.Is(err, store.ErrDomainTaken) {
+		writeError(w, http.StatusConflict, "domain_taken",
+			"That domain is already used by another app on this VPS.")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Could not attach domain.")
+		return
+	}
+	s.audit(user.ID, "domain.attach", srv.ID+" "+hostname)
+	// Recreate so domain-dependent env (N8N_HOST, WEBHOOK_URL, Ghost url,
+	// Nextcloud trusted domains) picks up the new domain, then sync proxy.
+	s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "create", Server: s.specFor(srv)})
+	s.syncProxy(srv.NodeID, srv.ID)
+	node, _ := s.store.NodeByID(srv.NodeID)
+	app := s.toServerJSON(srv)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"server": app, "app": app, "dns": dnsGuidance(hostname, node),
+	})
+}
+
+func (s *Server) handleDetachDomain(w http.ResponseWriter, r *http.Request) {
+	user, srv, ok := s.ownedServer(w, r)
+	if !ok {
+		return
+	}
+	hostname, valid := validHostname(r.PathValue("hostname"))
+	if !valid {
+		writeError(w, http.StatusBadRequest, "validation_error", "Invalid hostname.")
+		return
+	}
+	if err := s.store.DeleteDomain(srv.ID, hostname); err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "Domain not attached to this app.")
+		return
+	}
+	s.audit(user.ID, "domain.detach", srv.ID+" "+hostname)
+	if s.hub.AgentOnline(srv.NodeID) {
+		s.syncProxy(srv.NodeID, srv.ID)
+	}
+	app := s.toServerJSON(srv)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "server": app, "app": app})
+}
+
+// --- env vars & public port ------------------------------------------------
+
+type envRequest struct {
+	Env map[string]string `json:"env"`
+}
+
+func (s *Server) handleUpdateEnv(w http.ResponseWriter, r *http.Request) {
+	user, srv, ok := s.ownedServer(w, r)
+	if !ok {
+		return
+	}
+	var req envRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	generated := map[string]bool{}
+	if tpl, found := s.store.TemplateByID(srv.TemplateID); found {
+		for _, key := range tpl.GeneratedSecretKeys() {
+			generated[key] = true
+		}
+	}
+	env, errMsg := validateEnv(req.Env, generated)
+	if errMsg != "" {
+		writeError(w, http.StatusBadRequest, "validation_error", errMsg)
+		return
+	}
+	// Keep template defaults for keys the client omitted.
+	if tpl, found := s.store.TemplateByID(srv.TemplateID); found {
+		for _, v := range tpl.Variables {
+			if !v.Generated {
+				if _, exists := env[v.Key]; !exists {
+					env[v.Key] = v.DefaultValue
+				}
+			}
+		}
+	}
+	if err := s.store.UpdateServerEnv(srv.ID, env); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Could not update env vars.")
+		return
+	}
+	srv.Env = env
+	s.audit(user.ID, "server.env.update", srv.ID+" "+srv.Name)
+	applied := false
+	if s.hub.AgentOnline(srv.NodeID) {
+		// Recreate containers (volumes kept) so new env takes effect.
+		applied = s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "create", Server: s.specFor(srv)})
+		if applied {
+			_ = s.store.UpdateServerState(srv.ID, store.ServerStatusStarting, "")
+			srv.Status = store.ServerStatusStarting
+		}
+	}
+	app := s.toServerJSON(srv)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"server": app, "app": app, "applied": applied,
+		"note": "Env vars apply on recreate; if the VPS is offline they apply on next start.",
+	})
+}
+
+type publicPortRequest struct {
+	Enabled bool `json:"enabled"`
+}
+
+func (s *Server) handlePublicPort(w http.ResponseWriter, r *http.Request) {
+	user, srv, ok := s.ownedServer(w, r)
+	if !ok {
+		return
+	}
+	var req publicPortRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	port := 0
+	if req.Enabled {
+		preferred := 20000
+		if tpl, found := s.store.TemplateByID(srv.TemplateID); found && tpl.Category == store.CategoryDatabase {
+			preferred = tpl.DefaultPort
+		}
+		used := s.store.UsedPortsByNode(srv.NodeID)
+		delete(used, srv.Port)
+		allocated, ok := allocatePort(used, preferred)
+		if !ok {
+			writeError(w, http.StatusConflict, "no_allocation", "No free port available on this VPS.")
+			return
+		}
+		port = allocated
+	}
+	if err := s.store.UpdateServerPort(srv.ID, port, req.Enabled); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Could not update public port.")
+		return
+	}
+	srv.Port = port
+	srv.PublicPort = req.Enabled
+	s.audit(user.ID, "server.public_port", fmt.Sprintf("%s enabled=%v port=%d", srv.ID, req.Enabled, port))
+	applied := false
+	if s.hub.AgentOnline(srv.NodeID) {
+		applied = s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "create", Server: s.specFor(srv)})
+	}
+	app := s.toServerJSON(srv)
+	writeJSON(w, http.StatusOK, map[string]any{"server": app, "app": app, "applied": applied})
 }
