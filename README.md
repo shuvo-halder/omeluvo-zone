@@ -1,17 +1,21 @@
 # Omeluvo Zone
 
-**BYOS game-server / container panel** — customers connect their own VPS and
-manage game servers and containers from one panel. Omeluvo Zone does **not**
-sell hosting: the servers run on hardware the customer already owns or rents.
+**BYOS VPS management panel + one-click app store** — customers connect
+their own VPS and manage it from one panel: install apps (WordPress, n8n,
+Nextcloud, …) in one click, attach domains with automatic HTTPS, run
+databases, backups and monitoring — no SSH needed. Omeluvo Zone does
+**not** sell hosting: everything runs on the VPS the customer already
+owns or rents. Bangladesh-first: Bangla support and bKash/Nagad payment.
+Full plan: [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 - Panel: <https://zone.omeluvo.online> (marketing landing exists separately;
   it is not in this repo yet)
-- Model: freemium — limits are on nodes / servers / subusers, not on the
+- Model: freemium — limits are on VPS / apps / team members, not on the
   customer's own hardware
-- Payments (Phase 3): bKash / Nagad in BDT, Stripe in USD. The schema fields
+- Payments (Phase 4): bKash / Nagad in BDT, Stripe in USD. The schema fields
   for both gateways already exist; no payment code runs yet.
 
-| Plan | Price (draft) | Nodes | Servers | Subusers |
+| Plan | Price (draft) | VPS | Apps | Team members |
 |------|---------------|-------|---------|----------|
 | Free | $0 | 1 | 3 | 2 |
 | Pro  | $4.99/mo · 599 BDT/mo | 3 | 15 | 10 |
@@ -40,19 +44,19 @@ sell hosting: the servers run on hardware the customer already owns or rents.
         (Go daemon)      (Go daemon)      (Go daemon)
               │
               ▼
-        Docker containers  (game servers, apps)
-        ports / allocations, volumes, console, files, backups
+        Docker containers  (apps / services / databases)
+        reverse proxy + auto SSL, volumes, logs, files, backups
 ```
 
-- **apps/api** — Go panel API. Auth, plans/limits, nodes, servers, templates,
+- **apps/api** — Go panel API. Auth, plans/limits, VPS nodes, apps, catalog templates,
   billing records, admin. PostgreSQL store when `DATABASE_URL` is set
   (migrations + seeds run at boot); in-memory fallback for dev/tests.
 - **apps/agent** — Go daemon the customer installs on their own VPS. It joins
   with a one-time join token, holds an outbound WebSocket to the panel
   (heartbeat, commands, console/stats events) and controls Docker
   containers on that machine. The panel never logs into the VPS.
-- **apps/web** — Next.js customer + admin panel (create-server wizard,
-  live console, power controls).
+- **apps/web** — Next.js customer + admin panel (app wizard,
+  live logs/console, power controls).
 - **PostgreSQL 16** — system of record (schema in `db/migrations/`).
 - **Redis 7** — in compose; sessions/queues/rate limits land in later phases.
 
@@ -73,6 +77,7 @@ omeluvo-zone/
 │       ├── 0001_init.sql      # full PostgreSQL schema + plan seeds
 │       └── 0002_phase1.sql    # sessions.revoked_at, server env, Minecraft seed
 └── docs/
+    ├── ROADMAP.md             # product plan: VPS panel + one-click apps (pivot 2026-12-22)
     ├── PHASE0.md              # Phase 0 foundation notes
     └── PHASE1.md              # Phase 1 vertical slice: what works, evidence, gaps
 ```
@@ -134,9 +139,12 @@ before any deployment.
 
 ## Status — Phase 1 (vertical slice)
 
-Register → connect your own VPS with the agent → create a Minecraft server
-from the panel → live console, commands, power controls, stats, delete —
-with freemium plan limits enforced. See [`docs/PHASE1.md`](docs/PHASE1.md)
+Register → connect your own VPS with the agent → create an app/container
+from the panel → live logs/console, commands, power controls, stats,
+delete — with freemium plan limits enforced. (Phase 1 shipped with a
+Minecraft template as the proof container; the product pivoted to a VPS
+management panel on 2026-12-22 and Phase 2 replaces that template with
+the one-click app catalog — see [`docs/ROADMAP.md`](docs/ROADMAP.md).) See [`docs/PHASE1.md`](docs/PHASE1.md)
 for details, verification evidence and honest gaps (notably: real-Docker
 boot not yet verified on a VPS, mTLS cert issuance is Phase 4).
 
@@ -148,17 +156,18 @@ boot not yet verified on a VPS, mTLS cert issuance is Phase 4).
   heartbeat, commands, console/stats events, reconnect/backoff)
 - Docker lifecycle in the agent via the Engine API over the unix socket
   (create/start/stop/restart/kill/remove, logs, stdin, stats, isolation
-  limits) with the Minecraft (Java) template seeded
-- Server APIs + audit log; web create-server wizard, server list with live
-  status, server detail page with live console
+  limits) with a template seeded (Minecraft in Phase 1, replaced by the app catalog in Phase 2)
+- App/server APIs + audit log; web create wizard, list with live status,
+  detail page with live console
 - Docker Compose stack: Postgres + Redis + API + Web with healthchecks
 
 **Stubbed / intentionally not yet**
 
-- No file manager, backups, subusers, databases, schedules (Phase 2)
-- No payments (bKash/Nagad/Stripe are Phase 3; schema only for now)
-- No email verification or 2FA enforcement (Phase 4)
-- mTLS certificate issuance/rotation (Phase 4); optional mTLS config exists
+- No domains/reverse proxy/auto SSL or app catalog yet (Phase 2 — VPS core)
+- No file manager, terminal, backups, monitoring/alerts (Phase 3)
+- No payments (bKash/Nagad/Stripe are Phase 4; schema only for now)
+- No email verification or 2FA enforcement (Phase 5)
+- mTLS certificate issuance/rotation (Phase 5); optional mTLS config exists
 - `install-agent.sh` is not served yet — agent install is manual for now
 
 ## Roadmap
@@ -166,10 +175,11 @@ boot not yet verified on a VPS, mTLS cert issuance is Phase 4).
 | Phase | Focus |
 |-------|-------|
 | 0 — Foundation | Repo, schema, API/agent/web skeletons, compose stack |
-| **1 — Core panel** (this) | Postgres store, agent WS channel, Docker lifecycle, Minecraft template, console streaming, server-create wizard |
-| 2 — Panel depth | File manager, backups, subusers/permissions, databases, schedules, API keys, tickets, announcements |
-| 3 — Billing | bKash/Nagad (BDT) + Stripe (USD), subscriptions, invoices, plan-limit enforcement, dunning |
-| 4 — Hardening & launch | Email verification, 2FA, rate limits, audit review, backups/DR, deploy to `zone.omeluvo.online` |
+| **1 — Core panel** (done) | Postgres store, agent WS channel, Docker lifecycle, template, console streaming, create wizard |
+| 2 — VPS core | One-click app catalog (replaces Minecraft seed), reverse proxy + domains + auto SSL, databases, install script |
+| 3 — Panel depth | File manager, web terminal, S3 backups/restore, monitoring + Telegram/email alerts, firewall/SSH keys, cron, team members |
+| 4 — Billing + admin | bKash/Nagad (BDT) + Stripe (USD), subscriptions, invoices, grace/downgrade, admin completion |
+| 5 — Hardening & launch | mTLS issuance, signed agent updates, 2FA/email verification, security review, Bangla+English docs, deploy to `zone.omeluvo.online` |
 
 ## Security notes
 
@@ -189,7 +199,6 @@ boot not yet verified on a VPS, mTLS cert issuance is Phase 4).
 
 ## Next steps
 
-1. Verify on a real VPS with Docker: agent join → Minecraft boot → console.
-2. Host `install-agent.sh` so node join is one copy-pasted command.
-3. Phase 2: file manager, backups, subusers, databases, schedules.
-4. Verify the compose stack and web shell on a real browser at 390px width.
+1. Verify on a real VPS with Docker: agent join → container boot → console.
+2. Phase 2 (VPS core): app catalog, reverse proxy/domains/auto SSL, databases, hosted `install-agent.sh`.
+3. Verify the compose stack and web shell on a real browser at 390px width.

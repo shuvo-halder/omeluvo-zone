@@ -1,5 +1,10 @@
 # Omeluvo Zone — Phase 0
 
+> **Pivot note (2026-12-22):** product direction is now a BYOS **VPS
+> management panel + one-click app store**, not a game-server panel — see
+> [`ROADMAP.md`](ROADMAP.md). This file is the Phase 0 historical record;
+> "game server" wording below reflects the original assumption.
+
 Phase 0 is the **foundation** for the BYOS freemium panel at
 `zone.omeluvo.online`: customers will connect their own VPS via a Go agent and
 manage game servers/containers. Phase 0 proves the repo shape, the schema, and
