@@ -1,5 +1,14 @@
 # Omeluvo Zone — Phase 1
 
+> **Pivot note (2026-12-22):** the product is a BYOS **VPS management
+> panel + one-click app store**, not a game-server panel — see
+> [`ROADMAP.md`](ROADMAP.md). The Minecraft template below was the Phase 1
+> proof container and is superseded/replaced by the app catalog in
+> Phase 2. Everything else in this document — PostgreSQL store, agent
+> WebSocket channel, Docker lifecycle, limits, console — is reused
+> unchanged as the VPS panel engine. This file stays as the Phase 1
+> historical record.
+
 Phase 1 is the **vertical slice**: a customer can register, connect their
 own VPS with the agent, create a Minecraft server on it from the panel,
 watch the live console, send commands, start/stop/restart/kill, see basic
