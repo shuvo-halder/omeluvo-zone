@@ -12,8 +12,8 @@ Full plan: [`docs/ROADMAP.md`](docs/ROADMAP.md).
   it is not in this repo yet)
 - Model: freemium — limits are on VPS / apps / team members, not on the
   customer's own hardware
-- Payments (Phase 4): bKash / Nagad in BDT, Stripe in USD. The schema fields
-  for both gateways already exist; no payment code runs yet.
+- Payments (Phase 4): bKash / Nagad in BDT, Stripe in USD, manual fallback.
+  Gateway code is config-gated by env; no real merchant credentials yet.
 
 | Plan | Price (draft) | VPS | Apps | Team members |
 |------|---------------|-------|---------|----------|
@@ -83,7 +83,8 @@ omeluvo-zone/
     ├── PHASE0.md              # Phase 0 foundation notes
     ├── PHASE1.md              # Phase 1 vertical slice: what works, evidence, gaps
     ├── PHASE2.md              # Phase 2 VPS core: catalog, domains/Caddy, databases, gaps
-    └── PHASE3.md              # Phase 3 files/terminal/backups/monitoring/cron, gaps
+    ├── PHASE3.md              # Phase 3 files/terminal/backups/monitoring/cron, gaps
+    └── PHASE4.md              # Phase 4 billing + admin, gateway setup, gaps
 ```
 
 ## Quickstart
@@ -141,7 +142,7 @@ before any deployment.
 | `NEXT_PUBLIC_API_URL` | `http://localhost:8080` | API URL the browser calls (baked into web build) |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `omeluvo` / `omeluvo` / `omeluvo` | Compose Postgres credentials |
 
-## Status — Phase 3 (files, terminal, backups, monitoring)
+## Status — Phase 4 (billing + admin completion)
 
 Register → connect your own VPS with the agent → install one-click apps
 (WordPress, n8n, Nextcloud, Ghost, Uptime Kuma, static site, Node.js,
@@ -151,14 +152,19 @@ controls, env editing, stats — with freemium plan limits enforced.
 Databases are private by default with generated credentials shown once.
 Phase 3 adds a confined file manager, container web terminal (xterm.js),
 scheduled/manual backups (local or customer S3) with restore, monitoring
-history with Telegram/email alerts, and per-app cron jobs. See
-[`docs/PHASE3.md`](docs/PHASE3.md) for details, verification evidence and
-honest gaps (notably: real Docker/Caddy/SSL/S3 still unverified without a
-VPS; fake-daemon + live API/agent E2E pass).
+history with Telegram/email alerts, and per-app cron jobs. Phase 4 adds
+subscriptions with 7-day grace + downgrade, numbered BDT/USD invoices,
+Stripe/bKash/Nagad/manual/mock gateway adapters (config-gated; no real
+merchant credentials yet), support tickets, announcements, suspension
+enforcement, and a complete admin panel (KPIs/MRR, users, plans CRUD,
+catalog toggle, payments, audit, settings). See
+[`docs/PHASE4.md`](docs/PHASE4.md) for gateway setup steps, verification
+evidence and honest gaps (notably: no real gateway has moved money yet,
+and real Docker/Caddy/SSL/S3 remain unverified without a VPS).
 
 **Built**
 
-- PostgreSQL store (embedded migrations 0001–0004 + idempotent
+- PostgreSQL store (embedded migrations 0001–0005 + idempotent
   plan/catalog seeds), in-memory fallback when `DATABASE_URL` is unset
 - Agent WebSocket channel (outbound from the VPS, hashed credential,
   heartbeat, commands, console/stats events, reconnect/backoff)
@@ -170,12 +176,17 @@ VPS; fake-daemon + live API/agent E2E pass).
   store catalog + create wizard, app detail with live logs
 - File manager (volume-confined), web terminal, backups + restore
   (retention by plan), metrics history + alerts, cron jobs + scheduler
+- Billing: subscriptions/invoices/payments, idempotency, webhook replay
+  protection, Stripe/bKash/Nagad/manual/mock adapters, grace downgrade
+- Admin: KPIs/MRR, user plan override + suspension, plans CRUD, catalog
+  toggle, mark-paid/refund-record, announcements, tickets, audit, settings
 - Docker Compose stack: Postgres + Redis + API + Web with healthchecks
 
 **Stubbed / intentionally not yet**
 
 - No host terminal, firewall/SSH-key management, or team members yet
-- No payments (bKash/Nagad/Stripe are Phase 4; schema only for now)
+- No real merchant credentials yet — gateways refuse checkout until
+  configured; refunds are records only, no proration/coupons/VAT
 - No email verification or 2FA enforcement (Phase 5)
 - mTLS certificate issuance/rotation (Phase 5); optional mTLS config exists
 - `install-agent.sh` is not served yet — agent install is manual for now
@@ -189,7 +200,7 @@ VPS; fake-daemon + live API/agent E2E pass).
 | **1 — Core panel** (done) | Postgres store, agent WS channel, Docker lifecycle, template, console streaming, create wizard |
 | **2 — VPS core** (done) | One-click app catalog (Minecraft seed replaced), reverse proxy + domains + auto SSL, databases, custom images, env editing |
 | **3 — Panel depth** (done) | File manager, web terminal, S3 backups/restore, monitoring + Telegram/email alerts, cron (firewall/SSH keys + team members deferred) |
-| 4 — Billing + admin | bKash/Nagad (BDT) + Stripe (USD), subscriptions, invoices, grace/downgrade, admin completion |
+| **4 — Billing + admin** (done) | bKash/Nagad (BDT) + Stripe (USD), subscriptions, invoices, grace/downgrade, admin completion |
 | 5 — Hardening & launch | mTLS issuance, signed agent updates, 2FA/email verification, security review, Bangla+English docs, deploy to `zone.omeluvo.online` |
 
 ## Security notes
@@ -212,5 +223,7 @@ VPS; fake-daemon + live API/agent E2E pass).
 
 1. Verify on a real VPS with Docker: agent join → WordPress + n8n boot →
    domain HTTPS via Caddy → PostgreSQL app. This is the Phase 2 gate.
-2. Phase 4: billing (bKash/Nagad + Stripe) + admin completion.
-3. Hosted `install-agent.sh` + supported-OS list.
+2. Owner: bKash/Nagad merchant accounts; verify Stripe BD eligibility
+   (Paddle/Lemon Squeezy fallback) — steps in `docs/PHASE4.md`.
+3. Phase 5: hardening + launch (mTLS issuance, 2FA, deploy).
+4. Hosted `install-agent.sh` + supported-OS list.

@@ -10,10 +10,14 @@ const SECTIONS: NavSection[] = [
     items: [
       { href: "/admin", label: "Overview", exact: true },
       { href: "/admin/users", label: "Users" },
-      { href: "/admin/nodes", label: "Nodes" },
-      { href: "/admin/templates", label: "Templates" },
+      { href: "/admin/nodes", label: "VPS" },
+      { href: "/admin/templates", label: "Catalog" },
       { href: "/admin/plans", label: "Plans" },
+      { href: "/admin/payments", label: "Payments" },
+      { href: "/admin/tickets", label: "Tickets" },
+      { href: "/admin/announcements", label: "Announcements" },
       { href: "/admin/audit", label: "Audit" },
+      { href: "/admin/settings", label: "Settings" },
     ],
   },
   {

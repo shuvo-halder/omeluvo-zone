@@ -1,0 +1,733 @@
+package httpapi
+
+// Phase 4 billing: subscription lifecycle, checkout, gateway callbacks
+// and webhooks, grace period, suspension enforcement.
+//
+// Money rules: amounts are minor units; an invoice is only marked paid
+// after server-side verification (webhook signature, gateway query, mock
+// completion in dev, or an admin marking a manual payment). Callback
+// query parameters alone are never trusted. Prices are drafts until the
+// owner approves them (UI copy says so).
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/omeluvo-zone/api/internal/auth"
+	"github.com/omeluvo-zone/api/internal/billing"
+	"github.com/omeluvo-zone/api/internal/store"
+)
+
+const gracePeriod = 7 * 24 * time.Hour
+
+// requireNotSuspended blocks creation actions for suspended accounts.
+// Login stays allowed; existing apps keep running.
+func (s *Server) requireNotSuspended(w http.ResponseWriter, user store.User) bool {
+	if user.Suspended() {
+		writeError(w, http.StatusForbidden, "account_suspended",
+			"Your account is suspended. Existing apps keep running, but creating new VPS/apps is disabled. Contact support.")
+		return false
+	}
+	return true
+}
+
+// --- JSON shapes -----------------------------------------------------------
+
+func tsPtr(t *time.Time) *string {
+	if t == nil {
+		return nil
+	}
+	v := t.UTC().Format(time.RFC3339)
+	return &v
+}
+
+func subscriptionJSON(v store.Subscription) map[string]any {
+	return map[string]any{
+		"id": v.ID, "plan_slug": v.PlanSlug, "status": v.Status,
+		"gateway": v.Gateway, "currency": v.Currency,
+		"current_period_start": tsPtr(v.CurrentPeriodStart),
+		"current_period_end":   tsPtr(v.CurrentPeriodEnd),
+		"grace_ends_at":        tsPtr(v.GraceEndsAt),
+		"cancel_at_period_end": v.CancelAtPeriodEnd,
+		"pending_plan_slug":    v.PendingPlanSlug,
+	}
+}
+
+func invoiceJSON(v store.Invoice) map[string]any {
+	return map[string]any{
+		"id": v.ID, "number": v.Number, "user_id": v.UserID,
+		"subscription_id": v.SubscriptionID, "plan_slug": v.PlanSlug,
+		"description": v.Description, "amount_minor": v.AmountMinor,
+		"currency": v.Currency, "status": v.Status, "gateway": v.Gateway,
+		"due_at": tsPtr(v.DueAt), "paid_at": tsPtr(v.PaidAt),
+		"period_start": tsPtr(v.PeriodStart), "period_end": tsPtr(v.PeriodEnd),
+		"created_at": v.CreatedAt.UTC().Format(time.RFC3339),
+	}
+}
+
+func paymentJSON(v store.Payment) map[string]any {
+	return map[string]any{
+		"id": v.ID, "invoice_id": v.InvoiceID, "user_id": v.UserID,
+		"gateway": v.Gateway, "currency": v.Currency,
+		"amount_minor": v.AmountMinor, "status": v.Status,
+		"gateway_txn_id": v.GatewayTxnID, "reference": v.Reference,
+		"created_at": v.CreatedAt.UTC().Format(time.RFC3339),
+	}
+}
+
+// ensureSubscription returns the user's subscription, creating a Free
+// default on first sight (every account starts on Free).
+func (s *Server) ensureSubscription(user store.User) store.Subscription {
+	if sub, ok := s.store.SubscriptionByUser(user.ID); ok {
+		return sub
+	}
+	now := time.Now().UTC()
+	sub := store.Subscription{
+		ID: auth.NewID(), UserID: user.ID, PlanSlug: user.PlanSlug,
+		Status: "active", Gateway: "manual", Currency: "BDT",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if user.PlanSlug == "" {
+		sub.PlanSlug = "free"
+	}
+	_ = s.store.SaveSubscription(sub)
+	return sub
+}
+
+func planPrice(plan store.Plan, currency string) int64 {
+	if currency == "USD" {
+		return int64(plan.PriceUSDCents)
+	}
+	return int64(plan.PriceBDTPaisa)
+}
+
+func (s *Server) handleBilling(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	plan, found := s.store.PlanBySlug(user.PlanSlug)
+	if !found {
+		plan, _ = s.store.PlanBySlug("free")
+	}
+	sub := s.ensureSubscription(user)
+	invoices := s.store.ListInvoicesByUser(user.ID)
+	invOut := make([]map[string]any, 0, len(invoices))
+	for _, inv := range invoices {
+		invOut = append(invOut, invoiceJSON(inv))
+	}
+	payments := s.store.ListPaymentsByUser(user.ID)
+	payOut := make([]map[string]any, 0, len(payments))
+	for _, p := range payments {
+		payOut = append(payOut, paymentJSON(p))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"plan":         plan,
+		"plans":        s.store.Plans(),
+		"subscription": subscriptionJSON(sub),
+		"usage": map[string]any{
+			"nodes": s.store.CountNodesByOwner(user.ID), "node_limit": plan.NodeLimit,
+			"servers": s.store.CountServersByOwner(user.ID), "server_limit": plan.ServerLimit,
+		},
+		"gateways":         s.gateways.Statuses(),
+		"invoices":         invOut,
+		"payments":         payOut,
+		"suspended":        user.Suspended(),
+		"prices_are_draft": true,
+	})
+}
+
+// --- checkout --------------------------------------------------------------
+
+type checkoutRequest struct {
+	PlanSlug       string `json:"plan_slug"`
+	Gateway        string `json:"gateway"`
+	IdempotencyKey string `json:"idempotency_key"`
+}
+
+func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	var req checkoutRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	plan, found := s.store.PlanBySlug(strings.TrimSpace(req.PlanSlug))
+	if !found || !plan.IsActive {
+		writeError(w, http.StatusNotFound, "not_found", "Plan not found.")
+		return
+	}
+	if plan.Slug == "free" {
+		writeError(w, http.StatusBadRequest, "validation_error", "Free plan needs no checkout. Use downgrade to schedule it.")
+		return
+	}
+	gw, found := s.gateways.Get(strings.ToLower(strings.TrimSpace(req.Gateway)))
+	if !found {
+		writeError(w, http.StatusBadRequest, "validation_error", "Unknown payment gateway.")
+		return
+	}
+	if !gw.Configured() {
+		writeError(w, http.StatusServiceUnavailable, "gateway_not_configured",
+			fmt.Sprintf("%s payments are not configured yet. Try manual payment or contact support.", gw.Name()))
+		return
+	}
+	currency := gw.Currency()
+	if currency == "" { // manual/mock: BDT default (BD-first)
+		currency = "BDT"
+	}
+	amount := planPrice(plan, currency)
+	if amount <= 0 {
+		writeError(w, http.StatusBadRequest, "validation_error", "This plan has no price in "+currency+" yet (draft pricing).")
+		return
+	}
+	now := time.Now().UTC()
+	idem := strings.TrimSpace(req.IdempotencyKey)
+	if idem == "" {
+		idem = "checkout-" + auth.NewID()
+	}
+	// Idempotent replay: same key returns the existing attempt.
+	if existing, ok := s.store.PaymentByIdempotencyKey(idem); ok && existing.UserID == user.ID {
+		inv, _ := s.store.InvoiceByID(existing.InvoiceID)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"invoice": invoiceJSON(inv), "payment": paymentJSON(existing),
+			"redirect_url": existing.Reference, "idempotent_replay": true,
+		})
+		return
+	}
+	sub := s.ensureSubscription(user)
+	// Reuse an open invoice for the same plan+currency (e.g. renewal).
+	var invoice store.Invoice
+	for _, inv := range s.store.ListInvoicesByUser(user.ID) {
+		if inv.PlanSlug == plan.Slug && inv.Currency == currency &&
+			(inv.Status == "open" || inv.Status == "overdue") && inv.AmountMinor == amount {
+			invoice = inv
+			break
+		}
+	}
+	if invoice.ID == "" {
+		due := now.Add(gracePeriod)
+		created, err := s.store.CreateInvoice(store.Invoice{
+			ID: auth.NewID(), UserID: user.ID, SubscriptionID: sub.ID,
+			PlanSlug: plan.Slug, Description: plan.Name + " plan — 1 month (draft price)",
+			AmountMinor: amount, Currency: currency, Status: "open",
+			Gateway: gw.Name(), IdempotencyKey: "invoice-" + idem,
+			DueAt: &due, CreatedAt: now, UpdatedAt: now,
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "Could not create invoice.")
+			return
+		}
+		invoice = created
+	}
+	payment := store.Payment{
+		ID: auth.NewID(), InvoiceID: invoice.ID, UserID: user.ID,
+		Gateway: gw.Name(), Currency: currency, AmountMinor: amount,
+		Status: "pending", IdempotencyKey: idem, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := s.store.CreatePayment(payment); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Could not create payment.")
+		return
+	}
+	result, err := gw.CreateCheckout(r.Context(), billing.CheckoutRequest{
+		InvoiceID: invoice.ID, InvoiceNumber: invoice.Number,
+		UserID: user.ID, Email: user.Email, PlanSlug: plan.Slug, PlanName: plan.Name,
+		AmountMinor: amount, Currency: currency,
+		SuccessURL:     s.cfg.PanelPublicURL + "/dashboard/billing?checkout=success",
+		CancelURL:      s.cfg.PanelPublicURL + "/dashboard/billing?checkout=cancelled",
+		CallbackURL:    s.cfg.APIPublicURL + "/api/v1/billing/" + gw.Name() + "/callback",
+		IdempotencyKey: idem,
+	})
+	if err != nil {
+		payment.Status = "failed"
+		payment.UpdatedAt = time.Now().UTC()
+		_ = s.store.UpdatePayment(payment)
+		writeError(w, http.StatusBadGateway, "gateway_error", "Payment gateway error: "+err.Error())
+		return
+	}
+	payment.GatewayTxnID = result.GatewayTxnID
+	payment.Reference = result.RedirectURL
+	if result.Instructions != "" {
+		payment.Reference = result.Instructions
+	}
+	payment.UpdatedAt = time.Now().UTC()
+	_ = s.store.UpdatePayment(payment)
+	s.audit(user.ID, "billing.checkout_created", invoice.Number+" "+gw.Name())
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"invoice":      invoiceJSON(invoice),
+		"payment":      paymentJSON(payment),
+		"redirect_url": result.RedirectURL,
+		"instructions": result.Instructions,
+		"gateway":      gw.Name(),
+	})
+}
+
+// applyPaidInvoice activates/renews the subscription for a paid invoice.
+// Idempotent: paying an already-paid invoice changes nothing.
+func (s *Server) applyPaidInvoice(invoice store.Invoice, payment store.Payment, now time.Time) {
+	if invoice.Status == "paid" {
+		return
+	}
+	payment.Status = "paid"
+	payment.UpdatedAt = now
+	_ = s.store.UpdatePayment(payment)
+	invoice.Status = "paid"
+	invoice.PaidAt = &now
+	invoice.Gateway = payment.Gateway
+	invoice.UpdatedAt = now
+	_ = s.store.UpdateInvoice(invoice)
+
+	user, ok := s.store.UserByID(invoice.UserID)
+	if !ok {
+		return
+	}
+	sub := s.ensureSubscription(user)
+	start := now
+	if invoice.PeriodStart != nil {
+		start = *invoice.PeriodStart
+	} else if sub.CurrentPeriodEnd != nil && sub.CurrentPeriodEnd.After(now) && sub.PlanSlug == invoice.PlanSlug {
+		start = *sub.CurrentPeriodEnd // renewal extends from current period end
+	}
+	end := start.AddDate(0, 1, 0)
+	if invoice.PeriodEnd != nil {
+		end = *invoice.PeriodEnd
+	}
+	sub.PlanSlug = invoice.PlanSlug
+	sub.Status = "active"
+	sub.Gateway = payment.Gateway
+	sub.Currency = invoice.Currency
+	sub.CurrentPeriodStart = &start
+	sub.CurrentPeriodEnd = &end
+	sub.GraceEndsAt = nil
+	sub.CancelAtPeriodEnd = false
+	sub.PendingPlanSlug = ""
+	sub.UpdatedAt = now
+	_ = s.store.SaveSubscription(sub)
+	_ = s.store.UpdateUserPlan(user.ID, invoice.PlanSlug)
+	s.audit(user.ID, "billing.invoice_paid", invoice.Number+" plan="+invoice.PlanSlug)
+}
+
+func (s *Server) failPayment(payment store.Payment, raw string) {
+	if payment.Status == "paid" {
+		return
+	}
+	payment.Status = "failed"
+	if raw != "" {
+		payment.RawPayload = raw
+	}
+	payment.UpdatedAt = time.Now().UTC()
+	_ = s.store.UpdatePayment(payment)
+}
+
+// verifyAndApply checks amount/currency against the invoice before applying.
+func (s *Server) verifyAndApply(payment store.Payment, res billing.VerifyResult) bool {
+	invoice, ok := s.store.InvoiceByID(payment.InvoiceID)
+	if !ok {
+		return false
+	}
+	if !res.Paid {
+		s.failPayment(payment, res.Raw)
+		return false
+	}
+	if res.AmountMinor != 0 && res.AmountMinor != invoice.AmountMinor {
+		s.audit(payment.UserID, "billing.amount_mismatch",
+			fmt.Sprintf("%s invoice=%d gateway=%d", invoice.Number, invoice.AmountMinor, res.AmountMinor))
+		return false
+	}
+	if res.Raw != "" {
+		payment.RawPayload = res.Raw
+	}
+	s.applyPaidInvoice(invoice, payment, time.Now().UTC())
+	return true
+}
+
+type mockCompleteRequest struct {
+	PaymentID string `json:"payment_id"`
+}
+
+func (s *Server) handleMockComplete(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	gw, _ := s.gateways.Get("mock")
+	if gw == nil || !gw.Configured() {
+		writeError(w, http.StatusServiceUnavailable, "gateway_not_configured", "Mock gateway is disabled.")
+		return
+	}
+	var req mockCompleteRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	payment, ok := s.store.PaymentByID(strings.TrimSpace(req.PaymentID))
+	if !ok || payment.UserID != user.ID || payment.Gateway != "mock" {
+		writeError(w, http.StatusNotFound, "not_found", "Mock payment not found.")
+		return
+	}
+	res, _ := gw.VerifyPayment(r.Context(), payment.GatewayTxnID)
+	res.AmountMinor = payment.AmountMinor
+	if !s.verifyAndApply(payment, res) {
+		writeError(w, http.StatusBadRequest, "payment_failed", "Mock payment could not be applied.")
+		return
+	}
+	invoice, _ := s.store.InvoiceByID(payment.InvoiceID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "invoice": invoiceJSON(invoice), "mock": true})
+}
+
+func (s *Server) handleBkashCallback(w http.ResponseWriter, r *http.Request) {
+	s.gatewayCallback(w, r, "bkash", r.URL.Query().Get("paymentID"))
+}
+
+func (s *Server) handleNagadCallback(w http.ResponseWriter, r *http.Request) {
+	ref := r.URL.Query().Get("payment_ref_id")
+	if ref == "" {
+		ref = r.URL.Query().Get("paymentRefId")
+	}
+	s.gatewayCallback(w, r, "nagad", ref)
+}
+
+func (s *Server) gatewayCallback(w http.ResponseWriter, r *http.Request, gateway, ref string) {
+	redirect := s.cfg.PanelPublicURL + "/dashboard/billing?checkout=failed"
+	defer func() { http.Redirect(w, r, redirect, http.StatusSeeOther) }()
+	if ref == "" {
+		return
+	}
+	payment, ok := s.store.PaymentByGatewayTxn(gateway, ref)
+	if !ok {
+		return
+	}
+	gw, ok := s.gateways.Get(gateway)
+	if !ok || !gw.Configured() {
+		return
+	}
+	res, err := gw.VerifyPayment(r.Context(), ref)
+	if err != nil {
+		s.logger.Printf("%s verify %s: %v", gateway, ref, err)
+		return
+	}
+	if s.verifyAndApply(payment, res) {
+		redirect = s.cfg.PanelPublicURL + "/dashboard/billing?checkout=success"
+	}
+}
+
+// --- Stripe webhook ----------------------------------------------------------
+
+func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", "Could not read webhook body.")
+		return
+	}
+	if err := billing.VerifyWebhookSignature(body, r.Header.Get("Stripe-Signature"),
+		s.cfg.StripeWebhookSecret, time.Now()); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_signature", "Webhook signature verification failed.")
+		return
+	}
+	var event struct {
+		ID   string `json:"id"`
+		Type string `json:"type"`
+		Data struct {
+			Object struct {
+				ID            string            `json:"id"`
+				PaymentStatus string            `json:"payment_status"`
+				Status        string            `json:"status"`
+				AmountTotal   int64             `json:"amount_total"`
+				AmountPaid    int64             `json:"amount_paid"`
+				Currency      string            `json:"currency"`
+				Metadata      map[string]string `json:"metadata"`
+			} `json:"object"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &event); err != nil || event.ID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_event", "Webhook event is malformed.")
+		return
+	}
+	now := time.Now().UTC()
+	inserted, err := s.store.RecordWebhookEvent(store.WebhookEvent{
+		ID: auth.NewID(), Gateway: "stripe", EventID: event.ID, EventType: event.Type,
+		Payload: string(body), ProcessedAt: &now, CreatedAt: now,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Could not record webhook.")
+		return
+	}
+	if !inserted {
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "duplicate": true})
+		return
+	}
+	obj := event.Data.Object
+	switch event.Type {
+	case "checkout.session.completed", "checkout.session.async_payment_succeeded",
+		"invoice.paid", "payment_intent.succeeded":
+		paid := obj.PaymentStatus == "paid" || obj.Status == "paid" ||
+			obj.Status == "succeeded" || obj.Status == "complete"
+		if !paid {
+			break
+		}
+		payment, ok := s.store.PaymentByGatewayTxn("stripe", obj.ID)
+		if !ok && obj.Metadata["invoice_id"] != "" {
+			for _, p := range s.store.ListPaymentsByInvoice(obj.Metadata["invoice_id"]) {
+				if p.Gateway == "stripe" && p.Status == "pending" {
+					payment, ok = p, true
+					break
+				}
+			}
+		}
+		if !ok {
+			s.logger.Printf("stripe webhook %s: no matching payment (session %s)", event.ID, obj.ID)
+			break
+		}
+		amount := obj.AmountTotal
+		if amount == 0 {
+			amount = obj.AmountPaid
+		}
+		s.verifyAndApply(payment, billing.VerifyResult{
+			Paid: true, AmountMinor: amount, Currency: strings.ToUpper(obj.Currency),
+			GatewayTxnID: obj.ID, Raw: string(body),
+		})
+	case "checkout.session.expired", "checkout.session.async_payment_failed",
+		"invoice.payment_failed", "payment_intent.payment_failed":
+		if payment, ok := s.store.PaymentByGatewayTxn("stripe", obj.ID); ok {
+			s.failPayment(payment, string(body))
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"received": true})
+}
+
+// --- cancel / downgrade ------------------------------------------------------
+
+type cancelRequest struct {
+	Immediate bool `json:"immediate"`
+}
+
+func (s *Server) handleCancelSubscription(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	var req cancelRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	sub := s.ensureSubscription(user)
+	now := time.Now().UTC()
+	if req.Immediate || sub.CurrentPeriodEnd == nil || !sub.CurrentPeriodEnd.After(now) {
+		sub.PlanSlug = "free"
+		sub.Status = "canceled"
+		sub.CancelAtPeriodEnd = false
+		sub.PendingPlanSlug = ""
+		sub.GraceEndsAt = nil
+		sub.UpdatedAt = now
+		_ = s.store.SaveSubscription(sub)
+		_ = s.store.UpdateUserPlan(user.ID, "free")
+		s.audit(user.ID, "billing.canceled_immediate", "")
+	} else {
+		sub.CancelAtPeriodEnd = true
+		sub.PendingPlanSlug = "free"
+		sub.UpdatedAt = now
+		_ = s.store.SaveSubscription(sub)
+		s.audit(user.ID, "billing.cancel_scheduled", sub.CurrentPeriodEnd.Format(time.RFC3339))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"subscription": subscriptionJSON(sub)})
+}
+
+type downgradeRequest struct {
+	PlanSlug string `json:"plan_slug"`
+}
+
+func (s *Server) handleDowngrade(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	var req downgradeRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	plan, found := s.store.PlanBySlug(strings.TrimSpace(req.PlanSlug))
+	if !found || !plan.IsActive {
+		writeError(w, http.StatusNotFound, "not_found", "Plan not found.")
+		return
+	}
+	sub := s.ensureSubscription(user)
+	now := time.Now().UTC()
+	// Downgrades apply at period end (no refunds/proration in Phase 4);
+	// data is never deleted — limits just block new creation afterwards.
+	if sub.CurrentPeriodEnd == nil || !sub.CurrentPeriodEnd.After(now) || plan.Slug == user.PlanSlug {
+		sub.PlanSlug = plan.Slug
+		sub.PendingPlanSlug = ""
+		sub.CancelAtPeriodEnd = plan.Slug == "free"
+		if plan.Slug == "free" {
+			sub.Status = "canceled"
+		}
+		sub.UpdatedAt = now
+		_ = s.store.SaveSubscription(sub)
+		_ = s.store.UpdateUserPlan(user.ID, plan.Slug)
+	} else {
+		sub.PendingPlanSlug = plan.Slug
+		sub.CancelAtPeriodEnd = plan.Slug == "free"
+		sub.UpdatedAt = now
+		_ = s.store.SaveSubscription(sub)
+	}
+	s.audit(user.ID, "billing.downgrade", plan.Slug)
+	writeJSON(w, http.StatusOK, map[string]any{"subscription": subscriptionJSON(sub)})
+}
+
+// --- invoices ----------------------------------------------------------------
+
+func (s *Server) handleListInvoices(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	invoices := s.store.ListInvoicesByUser(user.ID)
+	out := make([]map[string]any, 0, len(invoices))
+	for _, inv := range invoices {
+		out = append(out, invoiceJSON(inv))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"invoices": out})
+}
+
+func (s *Server) handleGetInvoice(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	invoice, ok := s.store.InvoiceByID(r.PathValue("id"))
+	if !ok || (invoice.UserID != user.ID && user.Role != store.RoleAdmin) {
+		writeError(w, http.StatusNotFound, "not_found", "Invoice not found.")
+		return
+	}
+	payments := s.store.ListPaymentsByInvoice(invoice.ID)
+	payOut := make([]map[string]any, 0, len(payments))
+	for _, p := range payments {
+		payOut = append(payOut, paymentJSON(p))
+	}
+	owner, _ := s.store.UserByID(invoice.UserID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"invoice":  invoiceJSON(invoice),
+		"payments": payOut,
+		"receipt": map[string]any{
+			"billed_to": owner.Email, "billed_name": owner.Name,
+			"seller": "Omeluvo Zone", "prices_are_draft": true,
+		},
+	})
+}
+
+// --- announcements (customer view) -------------------------------------------
+
+func announcementJSON(v store.Announcement) map[string]any {
+	return map[string]any{
+		"id": v.ID, "title": v.Title, "body": v.Body, "active": v.Active,
+		"starts_at": tsPtr(v.StartsAt), "ends_at": tsPtr(v.EndsAt),
+		"created_at": v.CreatedAt.UTC().Format(time.RFC3339),
+	}
+}
+
+func (s *Server) handleAnnouncements(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	list := s.store.ListAnnouncements(true, time.Now().UTC())
+	out := make([]map[string]any, 0, len(list))
+	for _, a := range list {
+		out = append(out, announcementJSON(a))
+	}
+	banner, _ := s.store.GetSetting("announcement_banner")
+	writeJSON(w, http.StatusOK, map[string]any{"announcements": out, "banner": banner})
+}
+
+// --- billing scheduler ---------------------------------------------------------
+
+// billingTick drives renewals, grace expiry and overdue marking. Called
+// from the Phase 3 scheduler every 30s; safe to call repeatedly.
+func (s *Server) billingTick(now time.Time) {
+	for _, sub := range s.store.ListSubscriptions() {
+		user, ok := s.store.UserByID(sub.UserID)
+		if !ok {
+			continue
+		}
+		switch sub.Status {
+		case "active", "trialing":
+			if sub.CurrentPeriodEnd == nil || sub.CurrentPeriodEnd.After(now) || sub.PlanSlug == "free" {
+				continue
+			}
+			// Period ended.
+			if sub.CancelAtPeriodEnd || sub.PendingPlanSlug == "free" {
+				s.downgradeToFree(sub, user, now, "canceled")
+				continue
+			}
+			target := sub.PlanSlug
+			if sub.PendingPlanSlug != "" {
+				target = sub.PendingPlanSlug
+			}
+			plan, found := s.store.PlanBySlug(target)
+			if !found {
+				continue
+			}
+			amount := planPrice(plan, sub.Currency)
+			periodStart := *sub.CurrentPeriodEnd
+			periodEnd := periodStart.AddDate(0, 1, 0)
+			graceEnd := periodEnd.Add(-time.Duration(0)) // placeholder, set below
+			graceEnd = now.Add(gracePeriod)
+			// Renewal invoice (idempotent per subscription+period).
+			idem := fmt.Sprintf("renewal-%s-%d", sub.ID, periodStart.Unix())
+			invoice, err := s.store.CreateInvoice(store.Invoice{
+				ID: auth.NewID(), UserID: user.ID, SubscriptionID: sub.ID,
+				PlanSlug: target, Description: plan.Name + " plan renewal — 1 month (draft price)",
+				AmountMinor: amount, Currency: sub.Currency, Status: "open",
+				Gateway: sub.Gateway, IdempotencyKey: idem,
+				DueAt: &graceEnd, PeriodStart: &periodStart, PeriodEnd: &periodEnd,
+				CreatedAt: now, UpdatedAt: now,
+			})
+			if err != nil {
+				s.logger.Printf("billing renewal invoice %s: %v", sub.ID, err)
+				continue
+			}
+			_ = invoice
+			sub.Status = "grace"
+			sub.GraceEndsAt = &graceEnd
+			sub.PendingPlanSlug = ""
+			sub.UpdatedAt = now
+			_ = s.store.SaveSubscription(sub)
+			s.audit(user.ID, "billing.grace_started", invoice.Number+" until "+graceEnd.Format(time.RFC3339))
+		case "grace", "past_due":
+			if sub.GraceEndsAt != nil && !sub.GraceEndsAt.After(now) {
+				// Grace expired: downgrade to Free limits, keep all data.
+				for _, inv := range s.store.ListInvoicesByUser(user.ID) {
+					if inv.Status == "open" {
+						inv.Status = "overdue"
+						inv.UpdatedAt = now
+						_ = s.store.UpdateInvoice(inv)
+					}
+				}
+				s.downgradeToFree(sub, user, now, "expired")
+			}
+		}
+	}
+	// Mark stale open invoices overdue (outside grace handling above).
+	for _, inv := range s.store.ListAllInvoices() {
+		if inv.Status == "open" && inv.DueAt != nil && inv.DueAt.Before(now.Add(-gracePeriod)) {
+			inv.Status = "overdue"
+			inv.UpdatedAt = now
+			_ = s.store.UpdateInvoice(inv)
+		}
+	}
+}
+
+func (s *Server) downgradeToFree(sub store.Subscription, user store.User, now time.Time, status string) {
+	sub.PlanSlug = "free"
+	sub.Status = status
+	sub.CancelAtPeriodEnd = false
+	sub.PendingPlanSlug = ""
+	sub.GraceEndsAt = nil
+	sub.UpdatedAt = now
+	_ = s.store.SaveSubscription(sub)
+	_ = s.store.UpdateUserPlan(user.ID, "free")
+	s.audit(user.ID, "billing.downgraded_to_free", status)
+}

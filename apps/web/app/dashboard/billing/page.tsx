@@ -1,141 +1,225 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { useAuth } from "@/lib/auth-context";
+import { useCallback, useEffect, useState } from "react";
 import {
-  ApiError,
-  formatBdt,
-  formatUsd,
-  plans as fetchPlans,
-  type Plan,
+  ApiError, billing, cancelSubscription, checkout, downgradePlan,
+  formatBdt, formatDateTime, formatMoney, formatUsd, invoiceDetail,
+  mockComplete, type BillingResponse, type Invoice,
 } from "@/lib/api";
 
+const GATEWAY_LABELS: Record<string, string> = {
+  bkash: "bKash (BDT)", nagad: "Nagad (BDT)", stripe: "Card via Stripe (USD)",
+  manual: "Manual / bank transfer", mock: "Mock checkout (dev/test only)",
+};
+
 export default function BillingPage() {
-  const { plan: currentPlan, usage } = useAuth();
-  const [planList, setPlanList] = useState<Plan[] | null>(null);
+  const [data, setData] = useState<BillingResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [gateway, setGateway] = useState("manual");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [receipt, setReceipt] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const result = await billing();
+      setData(result);
+      const configured = result.gateways.filter((g) => g.configured);
+      if (configured.length > 0) {
+        setGateway((prev) => configured.some((g) => g.name === prev) ? prev : configured[0].name);
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not load billing.");
+    }
+  }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    fetchPlans()
-      .then((result) => {
-        if (!cancelled) setPlanList(result.plans);
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) {
-          setError(
-            err instanceof ApiError
-              ? err.message
-              : "Could not load plans. Please try again.",
-          );
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+    void load();
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("checkout") === "success") setNotice("Payment received — your plan updates automatically once verified.");
+    else if (params.get("checkout") === "failed") setError("Payment was not completed. You can try again below.");
+  }, [load]);
+
+  async function upgrade(planSlug: string) {
+    setBusy(planSlug); setError(null); setNotice(null);
+    try {
+      const result = await checkout(planSlug, gateway);
+      if (gateway === "mock") {
+        await mockComplete(result.payment.id);
+        setNotice("Mock payment completed (dev/test only — no real money moved). Plan upgraded.");
+        await load();
+      } else if (result.redirect_url) {
+        window.location.href = result.redirect_url;
+        return;
+      } else if (result.instructions) {
+        setNotice(result.instructions);
+        await load();
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Checkout failed.");
+    } finally { setBusy(null); }
+  }
+
+  async function act(action: () => Promise<unknown>, message: string) {
+    setBusy("act"); setError(null);
+    try { await action(); setNotice(message); await load(); }
+    catch (err) { setError(err instanceof ApiError ? err.message : "Action failed."); }
+    finally { setBusy(null); }
+  }
+
+  async function showReceipt(inv: Invoice) {
+    try {
+      const d = await invoiceDetail(inv.id);
+      setReceipt([
+        `Receipt — ${d.invoice.number}`,
+        `Billed to: ${d.receipt.billed_name} <${d.receipt.billed_to}>`,
+        `Seller: ${d.receipt.seller}`,
+        `Plan: ${d.invoice.plan_slug}`,
+        `Amount: ${formatMoney(d.invoice.amount_minor, d.invoice.currency)}`,
+        `Status: ${d.invoice.status}`,
+        d.invoice.paid_at ? `Paid: ${formatDateTime(d.invoice.paid_at)}` : "",
+        "Prices are draft/unapproved until launch pricing is confirmed.",
+      ].filter(Boolean).join("\n"));
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not load receipt.");
+    }
+  }
+
+  if (!data && !error) return <p className="muted" role="status">Loading billing…</p>;
+  const sub = data?.subscription;
+  const inGrace = sub?.status === "grace" || sub?.status === "past_due";
 
   return (
     <>
       <div className="page-head">
         <h1>Billing</h1>
-        <p>Your current plan and what each tier unlocks.</p>
+        <p>Plan, subscription, invoices and payments. Prices shown are draft/unapproved.</p>
       </div>
-
-      {currentPlan ? (
-        <section className="card">
-          <p className="kpi-label">Current plan</p>
-          <p className="kpi-value">{currentPlan.name}</p>
-          <p className="kpi-sub">
-            {currentPlan.vps_limit ?? currentPlan.node_limit} VPS ·{" "}
-            {currentPlan.app_limit ?? currentPlan.server_limit} app
-            {(currentPlan.app_limit ?? currentPlan.server_limit) === 1 ? "" : "s"} ·{" "}
-            {currentPlan.subuser_limit} subuser
-            {currentPlan.subuser_limit === 1 ? "" : "s"}
-            {usage
-              ? ` — currently using ${usage.vps ?? usage.nodes}/${usage.vps_limit ?? usage.node_limit} VPS and ${usage.apps ?? usage.servers}/${usage.app_limit ?? usage.server_limit} apps.`
-              : "."}
-          </p>
-        </section>
-      ) : null}
-
-      <div className="alert alert-info" style={{ marginTop: "1.25rem" }}>
-        Payments arrive in Phase 3 — bKash / Nagad for Bangladesh (BDT) and
-        Stripe for international cards (USD). Until then every account stays
-        on its current plan and upgrades are disabled.
-      </div>
-
-      {error ? (
+      {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
+      {notice ? <div className="alert alert-success" role="status" style={{ whiteSpace: "pre-wrap" }}>{notice}</div> : null}
+      {data?.suspended ? (
         <div className="alert alert-error" role="alert">
-          {error}
+          Your account is suspended. Existing apps keep running, but creating new VPS/apps is
+          disabled. Contact support via the Support page.
         </div>
-      ) : planList === null ? (
-        <p className="muted" role="status">
-          Loading plans…
-        </p>
-      ) : (
-        <section className="card">
-          <h2>Plans</h2>
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th scope="col">Plan</th>
-                  <th scope="col">Price (USD)</th>
-                  <th scope="col">Price (BDT)</th>
-                  <th scope="col">VPS</th>
-                  <th scope="col">Apps</th>
-                  <th scope="col">Subusers</th>
-                  <th scope="col">
-                    <span className="mono">Action</span>
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {planList.map((plan) => {
-                  const isCurrent = currentPlan?.slug === plan.slug;
-                  return (
-                    <tr key={plan.slug} className={isCurrent ? "row-current" : undefined}>
+      ) : null}
+      {inGrace ? (
+        <div className="alert alert-error" role="alert">
+          Renewal payment is overdue. You are in the 7-day grace period
+          {sub?.grace_ends_at ? ` until ${formatDateTime(sub.grace_ends_at)}` : ""} — pay the open
+          invoice below to keep your plan. After grace you move to Free limits; your data and apps
+          are not deleted.
+        </div>
+      ) : null}
+      {data ? (
+        <>
+          <section className="card">
+            <p className="kpi-label">Current plan</p>
+            <p className="kpi-value">{data.plan.name}</p>
+            <p className="kpi-sub">
+              {data.usage.nodes}/{data.plan.node_limit} VPS · {data.usage.servers}/{data.plan.server_limit} apps
+              {sub?.current_period_end ? ` · period ends ${formatDateTime(sub.current_period_end)}` : ""}
+              {sub?.cancel_at_period_end ? " · cancels at period end" : ""}
+              {sub?.pending_plan_slug ? ` · switches to ${sub.pending_plan_slug} at period end` : ""}
+              {` · subscription ${sub?.status ?? "active"}`}
+            </p>
+            {data.plan.slug !== "free" ? (
+              <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+                <button type="button" className="btn btn-ghost btn-sm" disabled={busy !== null}
+                  onClick={() => void act(() => cancelSubscription(false), "Cancellation scheduled at period end.")}>
+                  Cancel at period end
+                </button>
+                <button type="button" className="btn btn-ghost btn-sm" disabled={busy !== null}
+                  onClick={() => void act(() => downgradePlan("free"), "Downgrade to Free scheduled.")}>
+                  Downgrade to Free
+                </button>
+              </div>
+            ) : null}
+          </section>
+
+          <section className="card" style={{ marginTop: "1.25rem" }}>
+            <h2>Upgrade</h2>
+            <label>
+              Payment method{" "}
+              <select value={gateway} onChange={(e) => setGateway(e.target.value)}>
+                {data.gateways.map((g) => (
+                  <option key={g.name} value={g.name} disabled={!g.configured}>
+                    {GATEWAY_LABELS[g.name] ?? g.name}{g.configured ? "" : " — not configured yet"}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="table-wrap" style={{ marginTop: "1rem" }}>
+              <table>
+                <thead><tr><th>Plan</th><th>USD</th><th>BDT</th><th>VPS</th><th>Apps</th><th>Backups</th><th>Action</th></tr></thead>
+                <tbody>
+                  {data.plans.map((plan) => (
+                    <tr key={plan.slug}>
+                      <td><strong>{plan.name}</strong>{plan.slug === data.plan.slug ? <> <span className="badge">current</span></> : null}</td>
+                      <td>{formatUsd(plan.price_usd_cents)}{plan.price_usd_cents ? "/mo" : ""}</td>
+                      <td>{formatBdt(plan.price_bdt_paisa)}{plan.price_bdt_paisa ? "/mo" : ""}</td>
+                      <td>{plan.node_limit}</td><td>{plan.server_limit}</td><td>{plan.backup_limit ?? "—"}</td>
                       <td>
-                        <strong>{plan.name}</strong>{" "}
-                        {isCurrent ? (
-                          <span className="badge">current</span>
-                        ) : null}
-                        <div className="small muted mono">{plan.slug}</div>
-                      </td>
-                      <td>
-                        {formatUsd(plan.price_usd_cents)}
-                        {plan.price_usd_cents ? (
-                          <span className="muted"> /mo</span>
-                        ) : null}
-                      </td>
-                      <td>
-                        {formatBdt(plan.price_bdt_paisa)}
-                        {plan.price_bdt_paisa ? (
-                          <span className="muted"> /mo</span>
-                        ) : null}
-                      </td>
-                      <td>{plan.vps_limit ?? plan.node_limit}</td>
-                      <td>{plan.app_limit ?? plan.server_limit}</td>
-                      <td>{plan.subuser_limit}</td>
-                      <td>
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          disabled
-                          title="Payments arrive in Phase 3"
-                        >
-                          {isCurrent ? "Current plan" : "Upgrade — Phase 3"}
-                        </button>
+                        {plan.slug === "free" || plan.slug === data.plan.slug ? <span className="muted">—</span> : (
+                          <button type="button" className="btn btn-primary btn-sm" disabled={busy !== null}
+                            onClick={() => void upgrade(plan.slug)}>
+                            {busy === plan.slug ? "Working…" : `Upgrade to ${plan.name}`}
+                          </button>
+                        )}
                       </td>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </section>
-      )}
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p className="small muted">
+              bKash/Nagad charge in BDT, Stripe in USD. Gateways marked “not configured” need merchant
+              credentials from the platform owner; manual payment always works.
+            </p>
+          </section>
+
+          <section className="card" style={{ marginTop: "1.25rem" }}>
+            <h2>Invoices</h2>
+            {data.invoices.length === 0 ? <p className="muted">No invoices yet.</p> : (
+              <div className="table-wrap"><table>
+                <thead><tr><th>Number</th><th>Plan</th><th>Amount</th><th>Status</th><th>Due</th><th>Paid</th><th></th></tr></thead>
+                <tbody>
+                  {data.invoices.map((inv) => (
+                    <tr key={inv.id}>
+                      <td className="mono">{inv.number}</td><td>{inv.plan_slug}</td>
+                      <td>{formatMoney(inv.amount_minor, inv.currency)}</td>
+                      <td><span className="badge">{inv.status}</span></td>
+                      <td>{formatDateTime(inv.due_at)}</td><td>{formatDateTime(inv.paid_at)}</td>
+                      <td><button type="button" className="btn btn-ghost btn-sm" onClick={() => void showReceipt(inv)}>Receipt</button></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table></div>
+            )}
+            {receipt ? <pre className="card" style={{ whiteSpace: "pre-wrap" }}>{receipt}</pre> : null}
+          </section>
+
+          <section className="card" style={{ marginTop: "1.25rem" }}>
+            <h2>Payment history</h2>
+            {data.payments.length === 0 ? <p className="muted">No payments yet.</p> : (
+              <div className="table-wrap"><table>
+                <thead><tr><th>Gateway</th><th>Amount</th><th>Status</th><th>Reference</th><th>Date</th></tr></thead>
+                <tbody>
+                  {data.payments.map((p) => (
+                    <tr key={p.id}>
+                      <td>{p.gateway}</td>
+                      <td>{formatMoney(p.amount_minor, p.currency)}</td>
+                      <td><span className="badge">{p.status}</span></td>
+                      <td className="mono small">{p.gateway_txn_id}</td>
+                      <td>{formatDateTime(p.created_at)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table></div>
+            )}
+          </section>
+        </>
+      ) : null}
     </>
   );
 }

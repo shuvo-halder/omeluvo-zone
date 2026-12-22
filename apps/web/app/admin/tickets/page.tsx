@@ -1,0 +1,62 @@
+"use client";
+import { useCallback, useEffect, useState } from "react";
+import {
+  ApiError, adminCloseTicket, adminReplyTicket, adminTickets,
+  formatDateTime, ticketDetail, type Ticket,
+} from "@/lib/api";
+
+export default function AdminTicketsPage() {
+  const [list, setList] = useState<Ticket[]>([]);
+  const [selected, setSelected] = useState<Ticket | null>(null);
+  const [reply, setReply] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const load = useCallback(async () => {
+    try { setList((await adminTickets()).tickets); }
+    catch (e) { setError(e instanceof ApiError ? e.message : "Could not load tickets."); }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+  return (
+    <>
+      <div className="page-head"><h1>Support Tickets</h1><p>Reply and close customer tickets.</p></div>
+      {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
+      <section className="card">
+        {list.length === 0 ? <p className="muted">No tickets.</p> : (
+          <div className="table-wrap"><table>
+            <thead><tr><th>Subject</th><th>Customer</th><th>Status</th><th>Updated</th><th></th></tr></thead>
+            <tbody>{list.map((t) => (
+              <tr key={t.id}><td>{t.subject}</td><td className="mono">{t.owner_email}</td>
+                <td><span className="badge">{t.status}</span></td><td>{formatDateTime(t.updated_at)}</td>
+                <td><button type="button" className="btn btn-ghost btn-sm" onClick={async () => {
+                  setSelected((await ticketDetail(t.id)).ticket);
+                }}>Open</button></td></tr>))}
+            </tbody></table></div>)}
+      </section>
+      {selected ? (
+        <section className="card" style={{ marginTop: "1.25rem" }}>
+          <h2>{selected.subject} <span className="badge">{selected.status}</span></h2>
+          {(selected.replies ?? []).map((rep) => (
+            <div key={rep.id} className="card" style={{ marginBottom: "0.5rem" }}>
+              <p className="small muted">{rep.is_admin ? "Support (you)" : rep.author} · {formatDateTime(rep.created_at)}</p>
+              <p style={{ whiteSpace: "pre-wrap" }}>{rep.body}</p>
+            </div>
+          ))}
+          {selected.status !== "closed" ? (
+            <form onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                setSelected((await adminReplyTicket(selected.id, reply)).ticket);
+                setReply(""); await load();
+              } catch (err) { setError(err instanceof ApiError ? err.message : "Reply failed."); }
+            }}>
+              <p><textarea value={reply} onChange={(e) => setReply(e.target.value)} required rows={3} style={{ width: "100%" }} /></p>
+              <button type="submit" className="btn btn-primary btn-sm">Send reply</button>{" "}
+              <button type="button" className="btn btn-ghost btn-sm" onClick={async () => {
+                setSelected((await adminCloseTicket(selected.id)).ticket); await load();
+              }}>Close ticket</button>
+            </form>
+          ) : null}
+        </section>
+      ) : null}
+    </>
+  );
+}

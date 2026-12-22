@@ -44,18 +44,24 @@ type Plan struct {
 	BackupLimit   int    `json:"backup_limit"`
 	PriceUSDCents int    `json:"price_usd_cents"`
 	PriceBDTPaisa int    `json:"price_bdt_paisa"`
+	IsActive      bool   `json:"is_active"`
 }
 
 // User is a panel account. PasswordHash is an encoded PBKDF2 hash.
 type User struct {
-	ID           string
-	Email        string
-	Name         string
-	PasswordHash string
-	Role         string
-	PlanSlug     string
-	CreatedAt    time.Time
+	ID               string
+	Email            string
+	Name             string
+	PasswordHash     string
+	Role             string
+	PlanSlug         string
+	SuspendedAt      *time.Time
+	SuspensionReason string
+	CreatedAt        time.Time
 }
+
+// Suspended reports whether an admin has suspended the account.
+func (u User) Suspended() bool { return u.SuspendedAt != nil }
 
 // Session is a login session. TokenHash is the SHA-256 hash of the bearer
 // token handed to the client.
@@ -204,6 +210,48 @@ type Store interface {
 	UpdateCronRun(r CronRun)
 	ListCronRuns(jobID string, limit int) []CronRun
 
+	// Phase 4: billing, admin, tickets, announcements, settings
+	ListAllPlans() []Plan
+	UpdatePlan(p Plan) error
+	CreatePlan(p Plan) error
+	UpdateUserPlan(userID, planSlug string) error
+	SetUserSuspended(userID string, suspended bool, reason string, now time.Time) error
+	ListAllTemplates() []Template
+	SetTemplateActive(slug string, active bool) error
+	ListAllServers() []Server
+	SubscriptionByUser(userID string) (Subscription, bool)
+	ListSubscriptions() []Subscription
+	SaveSubscription(v Subscription) error
+	CreateInvoice(v Invoice) (Invoice, error)
+	InvoiceByID(id string) (Invoice, bool)
+	InvoiceByIdempotencyKey(key string) (Invoice, bool)
+	ListInvoicesByUser(userID string) []Invoice
+	ListAllInvoices() []Invoice
+	UpdateInvoice(v Invoice) error
+	CreatePayment(v Payment) error
+	PaymentByID(id string) (Payment, bool)
+	PaymentByIdempotencyKey(key string) (Payment, bool)
+	PaymentByGatewayTxn(gateway, txnID string) (Payment, bool)
+	ListPaymentsByUser(userID string) []Payment
+	ListPaymentsByInvoice(invoiceID string) []Payment
+	ListAllPayments() []Payment
+	UpdatePayment(v Payment) error
+	RecordWebhookEvent(v WebhookEvent) (bool, error) // false = duplicate replay
+	ListWebhookEvents(limit int) []WebhookEvent
+	CreateAnnouncement(v Announcement) error
+	UpdateAnnouncement(v Announcement) error
+	DeleteAnnouncement(id string) error
+	ListAnnouncements(activeOnly bool, now time.Time) []Announcement
+	CreateTicket(v Ticket) error
+	TicketByID(id string) (Ticket, bool)
+	ListTicketsByUser(userID string) []Ticket
+	ListAllTickets() []Ticket
+	UpdateTicket(v Ticket) error
+	AddTicketReply(v TicketReply) error
+	ListTicketReplies(ticketID string) []TicketReply
+	GetSetting(key string) (string, bool)
+	SetSetting(key, value string) error
+
 	// Aggregates for the admin overview.
 	Counts() (users, nodesTotal, nodesOnline, servers int)
 
@@ -215,9 +263,9 @@ type Store interface {
 // SeedPlans returns the Phase 0 freemium tiers. BDT prices are drafts.
 func SeedPlans() []Plan {
 	return []Plan{
-		{Slug: "free", Name: "Free", NodeLimit: 1, ServerLimit: 3, SubuserLimit: 2, BackupLimit: 3, PriceUSDCents: 0, PriceBDTPaisa: 0},
-		{Slug: "pro", Name: "Pro", NodeLimit: 3, ServerLimit: 15, SubuserLimit: 10, BackupLimit: 10, PriceUSDCents: 499, PriceBDTPaisa: 59900},
-		{Slug: "team", Name: "Team", NodeLimit: 10, ServerLimit: 50, SubuserLimit: 50, BackupLimit: 30, PriceUSDCents: 1299, PriceBDTPaisa: 149900},
+		{Slug: "free", Name: "Free", NodeLimit: 1, ServerLimit: 3, SubuserLimit: 2, BackupLimit: 3, PriceUSDCents: 0, PriceBDTPaisa: 0, IsActive: true},
+		{Slug: "pro", Name: "Pro", NodeLimit: 3, ServerLimit: 15, SubuserLimit: 10, BackupLimit: 10, PriceUSDCents: 499, PriceBDTPaisa: 59900, IsActive: true},
+		{Slug: "team", Name: "Team", NodeLimit: 10, ServerLimit: 50, SubuserLimit: 50, BackupLimit: 30, PriceUSDCents: 1299, PriceBDTPaisa: 149900, IsActive: true},
 	}
 }
 
@@ -244,6 +292,15 @@ type MemoryStore struct {
 	alerts          []Alert
 	cronByID        map[string]CronJob
 	cronRuns        []CronRun
+	subsByID        map[string]Subscription
+	invoicesByID    map[string]Invoice
+	paymentsByID    map[string]Payment
+	webhooks        []WebhookEvent
+	announceByID    map[string]Announcement
+	ticketsByID     map[string]Ticket
+	ticketReplies   []TicketReply
+	settings        map[string]string
+	invoiceSeq      int64
 }
 
 // NewMemoryStore returns an empty store with the freemium plans seeded.
@@ -265,8 +322,12 @@ func NewMemoryStore() *MemoryStore {
 func (s *MemoryStore) Plans() []Plan {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]Plan, len(s.plans))
-	copy(out, s.plans)
+	out := make([]Plan, 0, len(s.plans))
+	for _, p := range s.plans {
+		if p.IsActive {
+			out = append(out, p)
+		}
+	}
 	return out
 }
 
