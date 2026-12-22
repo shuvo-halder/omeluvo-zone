@@ -3,14 +3,13 @@
 // persists them to a state file, then heartbeats to the panel so restarts
 // never need a new join token.
 //
-// Phase 1 TODO: manage game servers via Docker (create/start/stop/console)
-// on instructions received from the panel.
+// Phase 1: after registration the agent holds an outbound WebSocket to the
+// panel (heartbeat + commands) and manages Docker containers on this VPS.
 package main
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -21,12 +20,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/omeluvo-zone/agent/internal/channel"
 	"github.com/omeluvo-zone/agent/internal/client"
 	"github.com/omeluvo-zone/agent/internal/sysinfo"
 )
 
 // Version is the agent release reported to the panel.
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 const defaultHeartbeatInterval = 15 * time.Second
 
@@ -51,6 +51,10 @@ func run(logger *slog.Logger) error {
 	panelFlag := flag.String("panel", "", "Panel base URL (or PANEL_URL env)")
 	tokenFlag := flag.String("token", "", "Single-use join token (or JOIN_TOKEN env); only needed on first run")
 	stateFlag := flag.String("state", "~/.omeluvo-zone/agent.json", "Path to the persisted agent state file")
+	dockerFlag := flag.String("docker-socket", "", "Docker Engine unix socket (or DOCKER_SOCKET env; default /var/run/docker.sock)")
+	tlsCAFlag := flag.String("tls-ca", "", "CA file to verify the panel TLS cert (or PANEL_TLS_CA env)")
+	tlsCertFlag := flag.String("tls-cert", "", "Client certificate for mTLS (or PANEL_TLS_CERT env)")
+	tlsKeyFlag := flag.String("tls-key", "", "Client key for mTLS (or PANEL_TLS_KEY env)")
 	flag.Parse()
 
 	statePath, err := expandHome(*stateFlag)
@@ -105,50 +109,18 @@ func run(logger *slog.Logger) error {
 		logger.Info("registered with panel", "node_id", saved.NodeID, "heartbeat_interval", heartbeatInterval.String())
 	}
 
-	return heartbeatLoop(ctx, logger, api, saved.AgentToken, heartbeatInterval)
-}
-
-// heartbeatLoop sends an immediate heartbeat, then one per interval until
-// the context is cancelled. Transient failures are logged and retried on
-// the next tick; a 401 means the credential is dead and needs a re-join.
-func heartbeatLoop(ctx context.Context, logger *slog.Logger, api *client.Client, agentToken string, interval time.Duration) error {
-	send := func() error {
-		info := sysinfo.Collect()
-		resp, err := api.Heartbeat(ctx, agentToken, client.HeartbeatRequest{
-			AgentVersion: Version,
-			Capacity:     info.Capacity,
-		})
-		if err != nil {
-			var httpErr *client.HTTPError
-			if errors.As(err, &httpErr) && httpErr.StatusCode == 401 {
-				return fmt.Errorf("agent credential rejected by panel (401); delete the state file and re-join with a new token: %w", err)
-			}
-			logger.Warn("heartbeat failed, will retry", "error", err)
-			return nil
-		}
-		logger.Info("heartbeat ok", "server_time", resp.ServerTime)
-		return nil
-	}
-
-	if err := send(); err != nil {
-		return err
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			logger.Info("shutdown signal received")
-			return nil
-		case <-ticker.C:
-			if err := send(); err != nil {
-				if ctx.Err() != nil {
-					return nil
-				}
-				return err
-			}
-		}
-	}
+	_ = heartbeatInterval // heartbeat now rides the WebSocket channel
+	dockerSocket := firstNonEmpty(*dockerFlag, os.Getenv("DOCKER_SOCKET"), "/var/run/docker.sock")
+	logger.Info("starting panel channel", "docker_socket", dockerSocket)
+	return channel.Run(ctx, channel.Config{
+		PanelURL:     panelURL,
+		AgentToken:   saved.AgentToken,
+		AgentVersion: Version,
+		DockerSocket: dockerSocket,
+		TLSCAFile:    firstNonEmpty(*tlsCAFlag, os.Getenv("PANEL_TLS_CA")),
+		TLSCertFile:  firstNonEmpty(*tlsCertFlag, os.Getenv("PANEL_TLS_CERT")),
+		TLSKeyFile:   firstNonEmpty(*tlsKeyFlag, os.Getenv("PANEL_TLS_KEY")),
+	}, logger)
 }
 
 func loadState(path string) (state, error) {

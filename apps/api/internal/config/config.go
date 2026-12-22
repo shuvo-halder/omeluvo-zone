@@ -17,6 +17,10 @@ type Config struct {
 	SessionTTL     time.Duration
 	JoinTokenTTL   time.Duration
 	PanelPublicURL string
+	DatabaseURL    string // empty = in-memory store (dev/tests)
+	TLSCertFile    string // optional: serve HTTPS/WSS directly
+	TLSKeyFile     string
+	ClientCAFile   string // optional mTLS: verify agent client certs if presented
 }
 
 // Load reads configuration from the environment, applying defaults:
@@ -28,6 +32,7 @@ type Config struct {
 //	SESSION_TTL_HOURS      (default 168)
 //	JOIN_TOKEN_TTL_MINUTES (default 30)
 //	PANEL_PUBLIC_URL       (default "http://localhost:8080")
+//	DATABASE_URL           (Postgres DSN; empty = in-memory store)
 func Load() Config {
 	return Config{
 		Port:           envOr("PORT", "8080"),
@@ -37,6 +42,10 @@ func Load() Config {
 		SessionTTL:     time.Duration(envIntOr("SESSION_TTL_HOURS", 168)) * time.Hour,
 		JoinTokenTTL:   time.Duration(envIntOr("JOIN_TOKEN_TTL_MINUTES", 30)) * time.Minute,
 		PanelPublicURL: strings.TrimRight(envOr("PANEL_PUBLIC_URL", "http://localhost:8080"), "/"),
+		DatabaseURL:    strings.TrimSpace(os.Getenv("DATABASE_URL")),
+		TLSCertFile:    strings.TrimSpace(os.Getenv("API_TLS_CERT")),
+		TLSKeyFile:     strings.TrimSpace(os.Getenv("API_TLS_KEY")),
+		ClientCAFile:   strings.TrimSpace(os.Getenv("API_CLIENT_CA")),
 	}
 }
 

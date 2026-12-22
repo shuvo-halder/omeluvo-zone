@@ -1,6 +1,6 @@
 // Package store defines the persistence interface for the Omeluvo Zone API
-// plus an in-memory implementation used in Phase 0. A PostgreSQL-backed
-// implementation lands in Phase 1 behind the same interface.
+// plus an in-memory implementation (dev/tests) and a PostgreSQL
+// implementation (postgres.go, selected via DATABASE_URL).
 //
 // Secrets are never stored in plaintext: password hashes come from
 // internal/auth, and session / join / agent tokens are stored only as
@@ -143,6 +143,22 @@ type Store interface {
 	// now) and marks the token used. ErrInvalidJoinToken otherwise.
 	ConsumeJoinToken(tokenHash string, now time.Time) (JoinToken, error)
 
+	NodeByID(id string) (Node, bool)
+	SetNodeStatus(nodeID, status string) error
+
+	// Templates & servers (Phase 1)
+	ListTemplates() []Template
+	TemplateBySlug(slug string) (Template, bool)
+	TemplateByID(id string) (Template, bool)
+	CreateServer(srv Server) error
+	ServerByID(id string) (Server, bool)
+	ListServersByOwner(ownerID string) []Server
+	ListServersByNode(nodeID string) []Server
+	CountServersByOwner(ownerID string) int
+	UsedPortsByNode(nodeID string) map[int]bool
+	UpdateServerState(serverID, status, containerID string) error
+	DeleteServer(serverID string) error
+
 	// Aggregates for the admin overview.
 	Counts() (users, nodesTotal, nodesOnline, servers int)
 
@@ -171,6 +187,8 @@ type MemoryStore struct {
 	nodesByID    map[string]Node
 	nodeIDByHash map[string]string    // agent token hash -> node ID
 	joinTokens   map[string]JoinToken // by token hash
+	templates    []Template
+	serversByID  map[string]Server
 	audit        []AuditEntry
 }
 
@@ -184,6 +202,8 @@ func NewMemoryStore() *MemoryStore {
 		nodesByID:    make(map[string]Node),
 		nodeIDByHash: make(map[string]string),
 		joinTokens:   make(map[string]JoinToken),
+		templates:    SeedTemplates(),
+		serversByID:  make(map[string]Server),
 	}
 }
 
@@ -376,7 +396,7 @@ func (s *MemoryStore) Counts() (users, nodesTotal, nodesOnline, servers int) {
 			nodesOnline++
 		}
 	}
-	servers = 0 // Phase 0: no game servers yet.
+	servers = len(s.serversByID)
 	return users, nodesTotal, nodesOnline, servers
 }
 
