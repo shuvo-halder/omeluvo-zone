@@ -60,6 +60,8 @@ export interface Usage {
   apps?: number;
   vps_limit?: number;
   app_limit?: number;
+  subusers?: number;
+  subuser_limit?: number;
 }
 
 export interface MeResponse {
@@ -562,6 +564,21 @@ export function logout(): void {
 
 export function me(): Promise<MeResponse> {
   return apiFetch<MeResponse>("/api/v1/me");
+}
+
+export function updateProfile(name: string): Promise<{ user: User }> {
+  return apiFetch("/api/v1/me", { method: "PUT", body: { name } });
+}
+
+export interface ActivityEntry {
+  id: string;
+  action: string;
+  detail: string;
+  created_at: string;
+}
+
+export function activity(): Promise<{ activity: ActivityEntry[] }> {
+  return apiFetch("/api/v1/activity");
 }
 
 export function plans(): Promise<PlansResponse> {

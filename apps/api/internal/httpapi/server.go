@@ -124,6 +124,8 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 
 	s.mux.HandleFunc("POST /api/v1/ws-ticket", s.handleWSTicket)
 	s.mux.HandleFunc("GET /api/v1/me", s.handleMe)
+	s.mux.HandleFunc("PUT /api/v1/me", s.handleUpdateMe)
+	s.mux.HandleFunc("GET /api/v1/activity", s.handleActivity)
 	s.mux.HandleFunc("GET /api/v1/plans", s.handlePlans)
 	s.mux.HandleFunc("GET /api/v1/nodes", s.handleListNodes)
 	s.mux.HandleFunc("GET /api/v1/vps", s.handleListNodes)

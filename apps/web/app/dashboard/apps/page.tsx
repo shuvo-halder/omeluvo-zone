@@ -19,6 +19,7 @@ import { useAuth } from "@/lib/auth-context";
 import { useT } from "@/lib/i18n";
 import {
   ApiError,
+  appPower,
   apps as fetchApps,
   createApp,
   formatDateTime,
@@ -38,6 +39,7 @@ import {
   statusBadgeClass,
   type EnvRow,
 } from "@/components/AppPanels";
+import { SkeletonRows, StatusBadge, useConfirm, useToast } from "@/components/ui";
 
 const CATEGORIES: { slug: string; label: string; plural: string }[] = [
   { slug: "website", label: "Website", plural: "Websites" },
@@ -69,6 +71,31 @@ export default function AppsPage() {
   const [templateList, setTemplateList] = useState<PanelTemplate[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [filter, setFilter] = useState<string>("all");
+  const [appSearch, setAppSearch] = useState("");
+  const [powerBusy, setPowerBusy] = useState<string | null>(null);
+  const toast = useToast();
+  const confirm = useConfirm();
+
+  async function quickPower(appItem: PanelApp, action: "start" | "stop" | "restart") {
+    if (action === "stop") {
+      const ok = await confirm({
+        message: `Stop ${appItem.name}? Visitors will not be able to reach it until you start it again.`,
+        confirmLabel: "Stop app",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    setPowerBusy(appItem.id);
+    try {
+      await appPower(appItem.id, action);
+      toast(`${appItem.name}: ${action} requested.`);
+      await load();
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : "Power action failed.", "error");
+    } finally {
+      setPowerBusy(null);
+    }
+  }
 
   const [wizard, setWizard] = useState<WizardTarget | null>(null);
   const [name, setName] = useState("");
@@ -681,8 +708,21 @@ export default function AppsPage() {
 
       <section aria-label="Your apps" style={{ marginTop: "2rem" }}>
         <h2>{t("apps.yours")}</h2>
+        {appList !== null && appList.length > 0 ? (
+          <p>
+            <input
+              className="input"
+              type="search"
+              value={appSearch}
+              onChange={(e) => setAppSearch(e.target.value)}
+              placeholder={t("apps.searchApps")}
+              aria-label={t("apps.searchApps")}
+              style={{ maxWidth: 360 }}
+            />
+          </p>
+        ) : null}
         {appList === null ? (
-          <p className="muted" role="status">Loading your apps…</p>
+          <SkeletonRows count={4} />
         ) : appList.length === 0 ? (
           <section className="card empty-state">
             <h3>No apps yet</h3>
@@ -704,10 +744,17 @@ export default function AppsPage() {
                     <th scope="col">Port</th>
                     <th scope="col">Memory</th>
                     <th scope="col">Created</th>
+                    <th scope="col">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {appList.map((appItem) => {
+                  {appList
+                    .filter((a) =>
+                      `${a.name} ${a.template_slug ?? ""} ${a.status} ${a.node_name ?? ""}`
+                        .toLowerCase()
+                        .includes(appSearch.trim().toLowerCase()),
+                    )
+                    .map((appItem) => {
                     const firstDomain = appItem.domains?.[0];
                     return (
                       <tr key={appItem.id}>
@@ -745,12 +792,34 @@ export default function AppsPage() {
                         </td>
                         <td>{formatRam(appItem.memory_mb)}</td>
                         <td>{formatDateTime(appItem.created_at)}</td>
+                        <td>
+                          <div className="actions-row" style={{ flexWrap: "nowrap" }}>
+                            {appItem.status === "online" || appItem.status === "running" ? (
+                              <>
+                                <button type="button" className="btn btn-ghost btn-sm" disabled={powerBusy === appItem.id}
+                                  onClick={() => void quickPower(appItem, "restart")}>Restart</button>
+                                <button type="button" className="btn btn-ghost btn-sm" disabled={powerBusy === appItem.id}
+                                  onClick={() => void quickPower(appItem, "stop")}>Stop</button>
+                              </>
+                            ) : (
+                              <button type="button" className="btn btn-ghost btn-sm" disabled={powerBusy === appItem.id}
+                                onClick={() => void quickPower(appItem, "start")}>Start</button>
+                            )}
+                            {firstDomain ? (
+                              <a className="btn btn-ghost btn-sm" href={`https://${firstDomain.hostname}`} target="_blank" rel="noreferrer">Open ↗</a>
+                            ) : null}
+                          </div>
+                        </td>
                       </tr>
                     );
                   })}
                 </tbody>
               </table>
             </div>
+            {appSearch.trim() &&
+            !appList.some((a) => a.name.toLowerCase().includes(appSearch.trim().toLowerCase())) ? (
+              <p className="muted" style={{ marginTop: "0.8rem" }}>{t("apps.noMatch")}</p>
+            ) : null}
           </section>
         )}
       </section>

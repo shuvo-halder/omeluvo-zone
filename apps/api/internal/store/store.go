@@ -323,6 +323,8 @@ type Store interface {
 	InvalidateAuthTokens(userID, kind string, now time.Time) error
 	// UpdateUserPassword replaces only the password hash.
 	UpdateUserPassword(userID, passwordHash string) error
+	// UpdateUserName sets the display name only.
+	UpdateUserName(userID, name string) error
 	// RevokeAllSessions revokes every session of the user except the
 	// one with exceptTokenHash ("" revokes all).
 	RevokeAllSessions(userID, exceptTokenHash string) error
