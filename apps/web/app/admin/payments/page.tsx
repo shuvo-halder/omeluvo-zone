@@ -23,7 +23,7 @@ export default function AdminPaymentsPage() {
   return (
     <>
       <div className="page-head"><h1>Payments</h1>
-        <p>Invoices and payments. Mark-paid confirms a manual payment. Refund calls the gateway refund API where supported (Stripe/bKash); other gateways are recorded as manual-only and you must move the money outside the panel.</p></div>
+        <p>Invoices and payments. Mark-paid confirms a manual payment. Refund calls the gateway refund API where supported (Stripe/bKash/Lemon Squeezy/Paddle); other gateways are recorded as manual-only and you must move the money outside the panel.</p></div>
       {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
       <section className="card"><h2>Invoices</h2>
         {invoices.length === 0 ? <p className="muted">No invoices yet.</p> : (

@@ -102,6 +102,9 @@ openssl req -x509 -new -key agent-ca.key -days 3650 \
       (audited; returns the relay error verbatim on failure).
 - [ ] Payment gateway keys — only for merchant accounts you actually
       have (see `docs/LAUNCH-CHECKLIST.md`). Empty = gateway disabled.
+      Merchant-of-record fallback if Stripe is unavailable from BD:
+      `LEMONSQUEEZY_*` / `PADDLE_*` (setup + webhook URLs in
+      `docs/PHASE4.md`; both untested against real sandbox accounts).
 
 ## 3. Start the stack
 
