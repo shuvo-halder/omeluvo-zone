@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/smtp"
 	"strconv"
 	"strings"
 	"time"
@@ -674,23 +673,6 @@ func (s *Server) sendTelegram(token, chatID, message string) error {
 		return fmt.Errorf("telegram %s: %s", resp.Status, strings.TrimSpace(string(b)))
 	}
 	return nil
-}
-
-func (s *Server) sendEmail(to, subject, body string) error {
-	from := s.cfg.SMTPFrom
-	if from == "" {
-		from = s.cfg.SMTPUser
-	}
-	if from == "" {
-		from = "omeluvo-zone@localhost"
-	}
-	msg := "From: " + from + "\r\nTo: " + to + "\r\nSubject: " + subject + "\r\n\r\n" + body + "\r\n"
-	addr := s.cfg.SMTPHost + ":" + s.cfg.SMTPPort
-	var auth smtp.Auth
-	if s.cfg.SMTPUser != "" {
-		auth = smtp.PlainAuth("", s.cfg.SMTPUser, s.cfg.SMTPPassword, s.cfg.SMTPHost)
-	}
-	return smtp.SendMail(addr, auth, from, []string{to}, []byte(msg))
 }
 
 // --- monitoring ------------------------------------------------------------

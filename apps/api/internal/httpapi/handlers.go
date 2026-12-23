@@ -95,12 +95,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		s.logger.Printf("healthz store ping failed: %v", err)
 	}
 	writeJSON(w, status, map[string]any{
-		"status":         overall,
-		"service":        "omeluvo-zone-api",
-		"version":        Version,
-		"database":       dbStatus,
-		"uptime_seconds": int(time.Since(s.startedAt).Seconds()),
-		"mtls_issuance":  s.ca != nil,
+		"status":          overall,
+		"service":         "omeluvo-zone-api",
+		"version":         Version,
+		"database":        dbStatus,
+		"uptime_seconds":  int(time.Since(s.startedAt).Seconds()),
+		"mtls_issuance":   s.ca != nil,
+		"smtp_configured": s.cfg.SMTPHost != "",
 	})
 }
 
