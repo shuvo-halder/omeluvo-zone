@@ -13,7 +13,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/omeluvo-zone/api/internal/auth"
@@ -29,15 +31,25 @@ const sessionCookieName = "oz_session"
 
 // Server wires configuration and storage to HTTP handlers.
 type Server struct {
-	cfg       config.Config
-	store     store.Store
-	logger    *log.Logger
-	mux       *http.ServeMux
-	hub       *Hub
-	gateways  *billing.Registry
-	limiter   *rateLimiter
-	ca        *agentCA
-	startedAt time.Time
+	cfg      config.Config
+	store    store.Store
+	logger   *log.Logger
+	mux      *http.ServeMux
+	hub      *Hub
+	gateways *billing.Registry
+	limiter  *rateLimiter
+	ca       *agentCA
+	// trustedProxies is parsed TRUSTED_PROXIES (empty = trust nobody,
+	// X-Forwarded-For ignored). See clientip.go.
+	trustedProxies []netip.Prefix
+	// wsTickets holds issued browser WebSocket tickets by token hash
+	// (audit #5; in-memory, see wsticket.go for the multi-instance note).
+	wsTicketsMu sync.Mutex
+	wsTickets   map[string]wsTicket
+	startedAt   time.Time
+	// mailer sends one email; nil = SMTP config / dev log (dunning,
+	// audit #9). Tests inject a fake.
+	mailer func(to, subject, body string) error
 }
 
 // New builds a Server with all routes registered.
@@ -45,7 +57,20 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	if logger == nil {
 		logger = log.Default()
 	}
-	s := &Server{cfg: cfg, store: st, logger: logger, mux: http.NewServeMux(), hub: NewHub(), gateways: billing.NewRegistry(cfg, nil), limiter: newRateLimiter(), startedAt: time.Now().UTC()}
+	s := &Server{cfg: cfg, store: st, logger: logger, mux: http.NewServeMux(), hub: NewHub(), gateways: billing.NewRegistry(cfg, nil), limiter: newRateLimiter(), wsTickets: map[string]wsTicket{}, startedAt: time.Now().UTC()}
+	if len(cfg.AllowedOrigins()) == 0 {
+		logger.Printf("browser WebSocket Origin check: no WEB_ORIGIN/PANEL_PUBLIC_URL origin configured; allowing same-host origins only (dev fallback — set WEB_ORIGIN in production)")
+	}
+	if prefixes, err := config.ParseTrustedProxies(cfg.TrustedProxies); err != nil {
+		// Fail closed: a typo must never widen trust. XFF stays ignored
+		// until the operator fixes TRUSTED_PROXIES.
+		logger.Printf("TRUSTED_PROXIES invalid (%v); trusting no proxies, X-Forwarded-For ignored", err)
+	} else {
+		s.trustedProxies = prefixes
+		if len(prefixes) > 0 {
+			logger.Printf("trusted proxies: %v (X-Forwarded-For honoured only from these)", prefixes)
+		}
+	}
 	if ca, err := loadAgentCA(cfg); err != nil {
 		logger.Printf("agent mTLS CA disabled: %v", err)
 	} else if ca != nil {
@@ -60,6 +85,9 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	// Phase 5: email verification, 2FA, sessions.
+	s.mux.HandleFunc("POST /api/v1/auth/forgot-password", s.handleForgotPassword)
+	s.mux.HandleFunc("POST /api/v1/auth/reset-password", s.handleResetPassword)
+	s.mux.HandleFunc("POST /api/v1/auth/change-password", s.handleChangePassword)
 	s.mux.HandleFunc("POST /api/v1/auth/verify-email", s.handleVerifyEmail)
 	s.mux.HandleFunc("POST /api/v1/auth/resend-verification", s.handleResendVerification)
 	s.mux.HandleFunc("GET /api/v1/auth/2fa", s.handleTwoFactorStatus)
@@ -69,6 +97,16 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	s.mux.HandleFunc("GET /api/v1/auth/sessions", s.handleListSessions)
 	s.mux.HandleFunc("DELETE /api/v1/auth/sessions/{id}", s.handleRevokeSession)
 
+	// Team members/subusers (audit #11).
+	s.mux.HandleFunc("GET /api/v1/team", s.handleListTeam)
+	s.mux.HandleFunc("GET /api/v1/team/memberships", s.handleTeamMemberships)
+	s.mux.HandleFunc("POST /api/v1/team/invites", s.handleCreateTeamInvite)
+	s.mux.HandleFunc("POST /api/v1/team/invites/accept", s.handleAcceptTeamInvite)
+	s.mux.HandleFunc("DELETE /api/v1/team/invites/{id}", s.handleDeleteTeamInvite)
+	s.mux.HandleFunc("PUT /api/v1/team/members/{id}", s.handleUpdateTeamMember)
+	s.mux.HandleFunc("DELETE /api/v1/team/members/{id}", s.handleDeleteTeamMember)
+
+	s.mux.HandleFunc("POST /api/v1/ws-ticket", s.handleWSTicket)
 	s.mux.HandleFunc("GET /api/v1/me", s.handleMe)
 	s.mux.HandleFunc("GET /api/v1/plans", s.handlePlans)
 	s.mux.HandleFunc("GET /api/v1/nodes", s.handleListNodes)
@@ -101,6 +139,11 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 
 	// Phase 3: files, terminal, backups, monitoring, cron (apps + servers).
 	for _, prefix := range []string{"/api/v1/apps", "/api/v1/servers"} {
+		// Git deploy + per-service status (audit #13).
+		s.mux.HandleFunc("POST "+prefix+"/{id}/redeploy", s.handleRedeploy)
+		s.mux.HandleFunc("GET "+prefix+"/{id}/deployments", s.handleListDeployments)
+		s.mux.HandleFunc("PUT "+prefix+"/{id}/git", s.handleUpdateGitConfig)
+		s.mux.HandleFunc("GET "+prefix+"/{id}/services", s.handleAppServices)
 		s.mux.HandleFunc("POST "+prefix+"/{id}/files", s.handleFileOp)
 		s.mux.HandleFunc("GET "+prefix+"/{id}/terminal", s.handleTerminalWS)
 		s.mux.HandleFunc("GET "+prefix+"/{id}/backups", s.handleListBackups)
@@ -127,6 +170,24 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	s.mux.HandleFunc("POST /api/v1/agent/heartbeat", s.handleAgentHeartbeat)
 	s.mux.HandleFunc("GET /api/v1/agent/ws", s.handleAgentWS)
 	s.mux.HandleFunc("POST /api/v1/agent/cert/rotate", s.handleAgentCertRotate)
+	// Host tools (audit #12): per-node opt-in, owner/admin, audited.
+	for _, prefix := range []string{"/api/v1/nodes", "/api/v1/vps"} {
+		s.mux.HandleFunc("GET "+prefix+"/{id}/host", s.handleHostStatus)
+		s.mux.HandleFunc("PUT "+prefix+"/{id}/host", s.handleHostToggle)
+		s.mux.HandleFunc("POST "+prefix+"/{id}/host/exec", s.handleHostExec)
+		s.mux.HandleFunc("GET "+prefix+"/{id}/host/firewall", s.handleHostFirewallList)
+		s.mux.HandleFunc("POST "+prefix+"/{id}/host/firewall/rules", s.handleHostFirewallAdd)
+		s.mux.HandleFunc("DELETE "+prefix+"/{id}/host/firewall/rules", s.handleHostFirewallRemove)
+		s.mux.HandleFunc("GET "+prefix+"/{id}/host/ssh-keys", s.handleHostSSHKeysList)
+		s.mux.HandleFunc("POST "+prefix+"/{id}/host/ssh-keys", s.handleHostSSHKeyAdd)
+		s.mux.HandleFunc("DELETE "+prefix+"/{id}/host/ssh-keys", s.handleHostSSHKeyRemove)
+	}
+
+	// Audit #8: owner agent-token rotation / revocation.
+	for _, prefix := range []string{"/api/v1/nodes", "/api/v1/vps"} {
+		s.mux.HandleFunc("POST "+prefix+"/{id}/agent-token/rotate", s.handleRotateAgentToken)
+		s.mux.HandleFunc("POST "+prefix+"/{id}/agent-token/revoke", s.handleRevokeAgentToken)
+	}
 
 	// Phase 4: billing + announcements + tickets.
 	s.mux.HandleFunc("GET /api/v1/billing", s.handleBilling)
@@ -182,7 +243,7 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 // Handler returns the full middleware chain: logging, security headers,
 // rate limiting, CORS.
 func (s *Server) Handler() http.Handler {
-	return s.withLogging(s.withSecurityHeaders(s.withRateLimit(s.withCORS(s.mux))))
+	return s.withLogging(s.withClientCertHeaderGuard(s.withSecurityHeaders(s.withRateLimit(s.withCORS(s.mux)))))
 }
 
 // --- middleware -----------------------------------------------------------
@@ -225,14 +286,15 @@ func (s *Server) withLogging(next http.Handler) http.Handler {
 		next.ServeHTTP(rec, r)
 		// Structured key=value access log; never log tokens or bodies.
 		s.logger.Printf("method=%s path=%s status=%d duration_ms=%d ip=%s request_id=%s",
-			r.Method, r.URL.Path, rec.status, time.Since(start).Milliseconds(), clientIP(r), reqID)
+			r.Method, r.URL.Path, rec.status, time.Since(start).Milliseconds(), s.clientIP(r), reqID)
 	})
 }
 
 func (s *Server) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		if origin != "" && origin == s.cfg.WebOrigin {
+		if normalized, ok := normalizeOrigin(origin); origin != "" && ok &&
+			containsString(s.allowedBrowserOrigins(), normalized) {
 			h := w.Header()
 			h.Set("Access-Control-Allow-Origin", origin)
 			h.Set("Access-Control-Allow-Credentials", "true")
@@ -250,6 +312,15 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 }
 
 // --- helpers --------------------------------------------------------------
+
+func containsString(list []string, want string) bool {
+	for _, v := range list {
+		if v == want {
+			return true
+		}
+	}
+	return false
+}
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -353,7 +424,7 @@ func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, user store
 		ID:        auth.NewID(),
 		UserID:    user.ID,
 		TokenHash: auth.HashToken(token),
-		IP:        clientIP(r),
+		IP:        s.clientIP(r),
 		UserAgent: r.UserAgent(),
 		CreatedAt: now,
 		ExpiresAt: now.Add(s.cfg.SessionTTL),

@@ -23,20 +23,6 @@ services:
       retries: 10
       start_period: 10s
 
-  redis:
-    image: redis:7-alpine
-    restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis_data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-      start_period: 5s
 
   api:
     build:
@@ -51,13 +37,10 @@ services:
       SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-168}
       JOIN_TOKEN_TTL_MINUTES: ${JOIN_TOKEN_TTL_MINUTES:-60}
       DATABASE_URL: postgres://${POSTGRES_USER:-omeluvo}:${POSTGRES_PASSWORD:-omeluvo}@postgres:5432/${POSTGRES_DB:-omeluvo}?sslmode=disable
-      REDIS_URL: redis://redis:6379/0
     ports:
       - "8080:8080"
     depends_on:
       postgres:
-        condition: service_healthy
-      redis:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8080/healthz || exit 1"]
@@ -84,4 +67,3 @@ services:
 
 volumes:
   postgres_data:
-  redis_data:

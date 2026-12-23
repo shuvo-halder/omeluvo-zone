@@ -5,6 +5,7 @@ package httpapi
 // every admin mutation writes an audit entry. No impersonation.
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/omeluvo-zone/api/internal/auth"
+	"github.com/omeluvo-zone/api/internal/billing"
 	"github.com/omeluvo-zone/api/internal/store"
 )
 
@@ -496,10 +498,24 @@ func (s *Server) handleAdminPayments(w http.ResponseWriter, r *http.Request) {
 
 type refundRequest struct {
 	Note string `json:"note"`
+	// AmountMinor optionally refunds part of the payment; 0 = full.
+	AmountMinor int64 `json:"amount_minor"`
+	// Manual forces a labelled manual refund record even when the
+	// gateway could refund (money already moved outside the panel).
+	Manual bool `json:"manual"`
 }
 
-// handleAdminRefundRecord records a refund done outside the panel (or via
-// gateway dashboard). It does not move money itself.
+// handleAdminRefundRecord refunds a paid payment (audit #9):
+//
+//   - Stripe/bKash with a captured refund reference: calls the
+//     gateway refund API (idempotency key per payment+amount).
+//     Gateway failure records refund_status=refund_failed, leaves the
+//     payment paid, audits, and returns 502 so the admin can retry.
+//   - Nagad/manual/mock, a missing refund reference, or manual=true:
+//     records a clearly labelled manual refund — no money moves in
+//     the panel and the response says so.
+//
+// Repeating a completed refund is an idempotent no-op.
 func (s *Server) handleAdminRefundRecord(w http.ResponseWriter, r *http.Request) {
 	admin, ok := s.requireAdmin(w, r)
 	if !ok {
@@ -510,25 +526,135 @@ func (s *Server) handleAdminRefundRecord(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusNotFound, "not_found", "Payment not found.")
 		return
 	}
-	if payment.Status != "paid" {
-		writeError(w, http.StatusBadRequest, "validation_error", "Only paid payments can be refunded.")
-		return
-	}
 	var req refundRequest
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	payment.Status = "refunded"
-	payment.Reference = strings.TrimSpace(req.Note)
-	payment.UpdatedAt = time.Now().UTC()
-	_ = s.store.UpdatePayment(payment)
-	if invoice, ok := s.store.InvoiceByID(payment.InvoiceID); ok && invoice.Status == "paid" {
-		invoice.Status = "refunded"
-		invoice.UpdatedAt = time.Now().UTC()
-		_ = s.store.UpdateInvoice(invoice)
+	if payment.Status == "refunded" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"payment": paymentJSON(payment), "already_refunded": true,
+			"refund": refundJSON(payment, ""),
+		})
+		return
 	}
-	s.audit(admin.ID, "admin.payment_refund_recorded", payment.ID+" "+req.Note)
-	writeJSON(w, http.StatusOK, map[string]any{"payment": paymentJSON(payment)})
+	if payment.Status != "paid" && payment.Status != "partially_refunded" {
+		writeError(w, http.StatusBadRequest, "validation_error", "Only paid payments can be refunded.")
+		return
+	}
+	amount := req.AmountMinor
+	if amount == 0 {
+		amount = payment.AmountMinor - payment.RefundAmountMinor
+	}
+	if amount <= 0 || payment.RefundAmountMinor+amount > payment.AmountMinor {
+		writeError(w, http.StatusBadRequest, "validation_error",
+			"Refund amount must be positive and no more than the unrefunded remainder.")
+		return
+	}
+	now := time.Now().UTC()
+	note := strings.TrimSpace(req.Note)
+
+	// Decide gateway vs manual.
+	manualReason := "gateway has no refund API in this integration; refund the customer outside the panel"
+	var refunder billing.Refunder
+	if !req.Manual {
+		if gw, found := s.gateways.Get(payment.Gateway); found {
+			if rf, isRefunder := gw.(billing.Refunder); isRefunder && gw.Configured() {
+				refunder = rf
+			}
+		}
+	} else {
+		manualReason = "admin recorded a refund done outside the panel"
+	}
+
+	if refunder != nil {
+		result, err := refunder.Refund(r.Context(), billing.RefundRequest{
+			GatewayTxnID:   payment.GatewayTxnID,
+			PaymentRef:     payment.GatewayPaymentRef,
+			AmountMinor:    amount,
+			Currency:       payment.Currency,
+			Reason:         note,
+			IdempotencyKey: fmt.Sprintf("refund-%s-%d", payment.ID, payment.RefundAmountMinor+amount),
+		})
+		switch {
+		case errors.Is(err, billing.ErrRefundMissingRef), errors.Is(err, billing.ErrRefundManualOnly):
+			// Fall through to labelled manual below.
+			manualReason = "payment has no gateway refund reference (recorded before it was captured); refund the customer outside the panel"
+		case err != nil:
+			payment.RefundStatus = "refund_failed"
+			payment.UpdatedAt = now
+			_ = s.store.UpdatePayment(payment)
+			s.audit(admin.ID, "admin.payment_refund_failed", payment.ID+" "+payment.Gateway+" "+err.Error())
+			writeError(w, http.StatusBadGateway, "gateway_error",
+				"Gateway refund failed (payment unchanged, safe to retry): "+err.Error())
+			return
+		default:
+			payment.RefundStatus = "gateway_refunded"
+			payment.RefundGatewayRef = result.GatewayRefundID
+			if result.Raw != "" {
+				payment.RawPayload = result.Raw
+			}
+			s.applyRefund(&payment, amount, note, now)
+			s.audit(admin.ID, "admin.payment_refunded_gateway",
+				fmt.Sprintf("%s %s amount=%d %s refund_ref=%s %s",
+					payment.ID, payment.Gateway, amount, payment.Currency, result.GatewayRefundID, note))
+			writeJSON(w, http.StatusOK, map[string]any{
+				"payment": paymentJSON(payment), "refund": refundJSON(payment, ""),
+			})
+			return
+		}
+	}
+
+	// Labelled manual refund: record only, no money moves here.
+	payment.RefundStatus = "manual_refund_recorded"
+	s.applyRefund(&payment, amount, note, now)
+	s.audit(admin.ID, "admin.payment_refund_manual",
+		fmt.Sprintf("%s %s amount=%d %s %s", payment.ID, payment.Gateway, amount, payment.Currency, note))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"payment": paymentJSON(payment),
+		"refund":  refundJSON(payment, manualReason),
+		"warning": "Manual refund recorded only — no gateway refund was made. " + manualReason + ".",
+	})
+}
+
+// applyRefund updates payment (+ invoice on full refund) after a
+// gateway or manual refund of amount.
+func (s *Server) applyRefund(payment *store.Payment, amount int64, note string, now time.Time) {
+	payment.RefundAmountMinor += amount
+	payment.RefundedAt = &now
+	if note != "" {
+		payment.Reference = note
+	}
+	if payment.RefundAmountMinor >= payment.AmountMinor {
+		payment.Status = "refunded"
+	} else {
+		payment.Status = "partially_refunded"
+	}
+	payment.UpdatedAt = now
+	_ = s.store.UpdatePayment(*payment)
+	if payment.Status == "refunded" {
+		if invoice, ok := s.store.InvoiceByID(payment.InvoiceID); ok && invoice.Status == "paid" {
+			invoice.Status = "refunded"
+			invoice.UpdatedAt = now
+			_ = s.store.UpdateInvoice(invoice)
+		}
+	}
+}
+
+func refundJSON(payment store.Payment, manualReason string) map[string]any {
+	mode := "gateway"
+	if payment.RefundStatus == "manual_refund_recorded" {
+		mode = "manual"
+	}
+	out := map[string]any{
+		"mode": mode, "status": payment.RefundStatus,
+		"gateway_ref":  payment.RefundGatewayRef,
+		"amount_minor": payment.RefundAmountMinor,
+		"currency":     payment.Currency, "refunded_at": tsPtr(payment.RefundedAt),
+	}
+	if manualReason != "" {
+		out["manual_reason"] = manualReason
+	}
+	return out
 }
 
 // --- announcements admin -------------------------------------------------------------

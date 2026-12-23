@@ -24,7 +24,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/omeluvo-zone/api/internal/auth"
 	"github.com/omeluvo-zone/api/internal/config"
 )
 
@@ -158,10 +157,8 @@ func (s *Server) issueAgentCert(nodeID string) *issuedCert {
 // handleAgentCertRotate re-issues the caller's client certificate.
 // Authenticated by the agent bearer token, like heartbeat.
 func (s *Server) handleAgentCertRotate(w http.ResponseWriter, r *http.Request) {
-	token := bearerToken(r)
-	node, ok := s.store.NodeByAgentTokenHash(auth.HashToken(token))
-	if token == "" || !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "Agent token is invalid.")
+	node, _, ok := s.authenticateAgent(w, r)
+	if !ok {
 		return
 	}
 	if s.ca == nil {

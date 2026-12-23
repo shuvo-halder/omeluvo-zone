@@ -201,18 +201,72 @@ type S3Config struct {
 	Region    string `json:"region"`
 	AccessKey string `json:"access_key"`
 	SecretKey string `json:"secret_key"`
+	// PartSizeBytes is the multipart part size (audit #10). 0 = 8 MiB
+	// default. Real S3 requires parts (except the last) >= 5 MiB;
+	// smaller values are honoured as-is for S3-compatible stores and
+	// tests. Objects up to one part use a single PUT.
+	PartSizeBytes int64 `json:"part_size_bytes,omitempty"`
+
+	httpClient      *http.Client  // tests
+	maxPartAttempts int           // tests; 0 = 3
+	retryBackoff    time.Duration // tests; 0 = 1s base
 }
 
-func (c S3Config) url(key string) string {
-	endpoint := strings.TrimRight(c.Endpoint, "/")
+const defaultS3PartSize = 8 << 20
+
+func (c S3Config) partSize() int64 {
+	if c.PartSizeBytes > 0 {
+		return c.PartSizeBytes
+	}
+	return defaultS3PartSize
+}
+
+func (c S3Config) client() *http.Client {
+	if c.httpClient != nil {
+		return c.httpClient
+	}
+	return http.DefaultClient
+}
+
+// validate fails fast with a clear, actionable error instead of an
+// opaque gateway 403 when credentials/endpoint are wrong (audit #10).
+func (c S3Config) validate() error {
+	if strings.TrimSpace(c.Bucket) == "" {
+		return fmt.Errorf("s3: bucket is not configured (Settings -> Storage)")
+	}
+	if strings.TrimSpace(c.AccessKey) == "" || strings.TrimSpace(c.SecretKey) == "" {
+		return fmt.Errorf("s3: access key / secret key are not configured (Settings -> Storage)")
+	}
+	if ep := strings.TrimSpace(c.Endpoint); ep != "" {
+		u, err := url.Parse(ep)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return fmt.Errorf("s3: endpoint %q is not a valid http(s) URL", c.Endpoint)
+		}
+	}
+	return nil
+}
+
+func (c S3Config) endpoint() string {
+	endpoint := strings.TrimRight(strings.TrimSpace(c.Endpoint), "/")
 	if endpoint == "" {
 		endpoint = "https://s3.amazonaws.com"
 	}
+	return endpoint
+}
+
+func (c S3Config) region() string {
+	if c.Region == "" {
+		return "us-east-1"
+	}
+	return c.Region
+}
+
+func (c S3Config) url(key string) string {
 	parts := strings.Split(key, "/")
 	for i := range parts {
 		parts[i] = url.PathEscape(parts[i])
 	}
-	return endpoint + "/" + c.Bucket + "/" + strings.Join(parts, "/")
+	return c.endpoint() + "/" + c.Bucket + "/" + strings.Join(parts, "/")
 }
 
 func hmacSHA256(key []byte, data string) []byte {
@@ -221,14 +275,45 @@ func hmacSHA256(key []byte, data string) []byte {
 	return h.Sum(nil)
 }
 
-func (c S3Config) do(ctx context.Context, method, key string, body io.Reader, size int64) (*http.Response, error) {
-	region := c.Region
-	if region == "" {
-		region = "us-east-1"
+func (c S3Config) signingKey(dateStamp string) []byte {
+	kDate := hmacSHA256([]byte("AWS4"+c.SecretKey), dateStamp)
+	kRegion := hmacSHA256(kDate, c.region())
+	kService := hmacSHA256(kRegion, "s3")
+	return hmacSHA256(kService, "aws4_request")
+}
+
+// canonicalQuery renders query values in SigV4 canonical form
+// (sorted keys, URI-encoded; empty value for flag params like uploads).
+func canonicalQuery(q url.Values) string {
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		keys = append(keys, k)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.url(key), body)
-	if err != nil {
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		for _, v := range q[k] {
+			parts = append(parts, url.QueryEscape(k)+"="+url.QueryEscape(v))
+		}
+	}
+	return strings.Join(parts, "&")
+}
+
+func (c S3Config) do(ctx context.Context, method, key string, body io.Reader, size int64) (*http.Response, error) {
+	return c.doQuery(ctx, method, key, nil, body, size)
+}
+
+func (c S3Config) doQuery(ctx context.Context, method, key string, query url.Values, body io.Reader, size int64) (*http.Response, error) {
+	if err := c.validate(); err != nil {
 		return nil, err
+	}
+	rawURL := c.url(key)
+	if len(query) > 0 {
+		rawURL += "?" + canonicalQuery(query)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, body)
+	if err != nil {
+		return nil, fmt.Errorf("s3: build request for endpoint %s: %w", c.endpoint(), err)
 	}
 	if size >= 0 {
 		req.ContentLength = size
@@ -239,24 +324,61 @@ func (c S3Config) do(ctx context.Context, method, key string, body io.Reader, si
 	payloadHash := "UNSIGNED-PAYLOAD"
 	req.Header.Set("x-amz-date", amzDate)
 	req.Header.Set("x-amz-content-sha256", payloadHash)
-	canonicalURI := req.URL.EscapedPath()
 	canonicalHeaders := "host:" + req.URL.Host + "\nx-amz-content-sha256:" + payloadHash + "\nx-amz-date:" + amzDate + "\n"
 	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
-	canonical := strings.Join([]string{method, canonicalURI, "", canonicalHeaders, signedHeaders, payloadHash}, "\n")
-	scope := dateStamp + "/" + region + "/s3/aws4_request"
+	canonical := strings.Join([]string{method, req.URL.EscapedPath(), canonicalQuery(query), canonicalHeaders, signedHeaders, payloadHash}, "\n")
+	scope := dateStamp + "/" + c.region() + "/s3/aws4_request"
 	canonHash := sha256.Sum256([]byte(canonical))
 	toSign := "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + hex.EncodeToString(canonHash[:])
-	kDate := hmacSHA256([]byte("AWS4"+c.SecretKey), dateStamp)
-	kRegion := hmacSHA256(kDate, region)
-	kService := hmacSHA256(kRegion, "s3")
-	kSigning := hmacSHA256(kService, "aws4_request")
-	signature := hex.EncodeToString(hmacSHA256(kSigning, toSign))
+	signature := hex.EncodeToString(hmacSHA256(c.signingKey(dateStamp), toSign))
 	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+c.AccessKey+"/"+scope+
 		", SignedHeaders="+signedHeaders+", Signature="+signature)
-	return http.DefaultClient.Do(req)
+	resp, err := c.client().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("s3: request to endpoint %s failed (check endpoint/network): %w", c.endpoint(), err)
+	}
+	return resp, nil
 }
 
-// Put uploads an object.
+// s3ResponseError turns an S3 XML error body into a clear message
+// naming the gateway error code (InvalidAccessKeyId,
+// SignatureDoesNotMatch, NoSuchBucket, ...) so bad credentials or a
+// wrong endpoint/bucket are diagnosable from the backup record.
+func s3ResponseError(op string, resp *http.Response) error {
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	body := strings.TrimSpace(string(b))
+	code := xmlTag(body, "Code")
+	message := xmlTag(body, "Message")
+	switch {
+	case code != "" && message != "":
+		return fmt.Errorf("s3 %s: %s (%s: %s)", op, resp.Status, code, message)
+	case code != "":
+		return fmt.Errorf("s3 %s: %s (%s)", op, resp.Status, code)
+	case body != "":
+		return fmt.Errorf("s3 %s: %s: %s", op, resp.Status, body)
+	default:
+		return fmt.Errorf("s3 %s: %s", op, resp.Status)
+	}
+}
+
+// xmlTag extracts <tag>...</tag> text without a full XML parse
+// (error bodies from S3-compatible stores are not always valid XML).
+func xmlTag(body, tag string) string {
+	open, close := "<"+tag+">", "</"+tag+">"
+	i := strings.Index(body, open)
+	if i < 0 {
+		return ""
+	}
+	rest := body[i+len(open):]
+	j := strings.Index(rest, close)
+	if j < 0 {
+		return ""
+	}
+	return strings.TrimSpace(rest[:j])
+}
+
+// Put uploads an object with a single PUT (small objects; see Upload
+// for the multipart path used for large backups).
 func (c S3Config) Put(ctx context.Context, key string, body io.Reader, size int64) error {
 	resp, err := c.do(ctx, http.MethodPut, key, body, size)
 	if err != nil {
@@ -264,8 +386,7 @@ func (c S3Config) Put(ctx context.Context, key string, body io.Reader, size int6
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("s3 put %s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return s3ResponseError("put", resp)
 	}
 	return nil
 }
@@ -277,9 +398,8 @@ func (c S3Config) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 		return nil, err
 	}
 	if resp.StatusCode/100 != 2 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		resp.Body.Close()
-		return nil, fmt.Errorf("s3 get %s: %s", resp.Status, strings.TrimSpace(string(b)))
+		defer resp.Body.Close()
+		return nil, s3ResponseError("get", resp)
 	}
 	return resp.Body, nil
 }
@@ -292,7 +412,7 @@ func (c S3Config) Delete(ctx context.Context, key string) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 && resp.StatusCode != http.StatusNotFound {
-		return fmt.Errorf("s3 delete: %s", resp.Status)
+		return s3ResponseError("delete", resp)
 	}
 	return nil
 }

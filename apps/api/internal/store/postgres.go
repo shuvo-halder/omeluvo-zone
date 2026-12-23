@@ -295,14 +295,14 @@ func (s *PostgresStore) RevokeSessionByTokenHash(hash string) error {
 
 const nodeCols = `id::text,owner_id::text,name,status,hostname,os,arch,agent_version,
 	COALESCE(agent_token_hash,''),cpu_cores,memory_mb,disk_mb,last_heartbeat_at,created_at,public_ip,
-	cert_serial,cert_expires_at`
+	cert_serial,cert_expires_at,host_tools_enabled`
 
 func scanNode(row interface{ Scan(...any) error }) (Node, error) {
 	var n Node
 	var hb, certExp sql.NullTime
 	err := row.Scan(&n.ID, &n.OwnerID, &n.Name, &n.Status, &n.Hostname, &n.OS, &n.Arch,
 		&n.AgentVersion, &n.AgentTokenHash, &n.Capacity.CPUCores, &n.Capacity.MemoryMB,
-		&n.Capacity.DiskMB, &hb, &n.CreatedAt, &n.PublicIP, &n.CertSerial, &certExp)
+		&n.Capacity.DiskMB, &hb, &n.CreatedAt, &n.PublicIP, &n.CertSerial, &certExp, &n.HostToolsEnabled)
 	if hb.Valid {
 		n.LastHeartbeatAt = &hb.Time
 	}
@@ -347,6 +347,9 @@ func (s *PostgresStore) CreateNode(n Node) error {
 }
 
 func (s *PostgresStore) NodeByAgentTokenHash(hash string) (Node, bool) {
+	if hash == "" {
+		return Node{}, false // revoked nodes store NULL/empty hash
+	}
 	n, err := scanNode(s.db.QueryRow(`SELECT `+nodeCols+` FROM nodes WHERE agent_token_hash=$1`, hash))
 	if err != nil {
 		s.logErr("NodeByAgentTokenHash", err)
@@ -412,6 +415,75 @@ func (s *PostgresStore) ConsumeJoinToken(tokenHash string, now time.Time) (JoinT
 		return JoinToken{}, err
 	}
 	return t, nil
+}
+
+// RegisterNodeFromJoinToken: see Store interface. One transaction:
+// lock the token row, lock the owner row (serializes registrations and
+// plan changes for that owner), re-check suspension + node limit, then
+// consume + insert. Limit/suspension rejection rolls back, so the token
+// is not burned.
+func (s *PostgresStore) RegisterNodeFromJoinToken(tokenHash string, now time.Time, node Node) (JoinToken, Plan, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return JoinToken{}, Plan{}, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var t JoinToken
+	err = tx.QueryRow(`SELECT id::text,user_id::text,node_name,token_hash,created_at,expires_at,used_at
+		FROM node_join_tokens WHERE token_hash=$1 FOR UPDATE`, tokenHash).
+		Scan(&t.ID, &t.OwnerID, &t.NodeName, &t.TokenHash, &t.CreatedAt, &t.ExpiresAt, &t.UsedAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return JoinToken{}, Plan{}, ErrInvalidJoinToken
+		}
+		return JoinToken{}, Plan{}, err
+	}
+	if t.UsedAt != nil || !now.Before(t.ExpiresAt) {
+		return JoinToken{}, Plan{}, ErrInvalidJoinToken
+	}
+	var suspendedAt sql.NullTime
+	plan := Plan{Slug: "free", Name: "Free", NodeLimit: 1}
+	err = tx.QueryRow(`SELECT u.suspended_at,
+			COALESCE(p.slug,'free'), COALESCE(p.name,'Free'),
+			COALESCE(p.node_limit,(SELECT node_limit FROM plans WHERE slug='free'),1)
+		FROM users u LEFT JOIN plans p ON p.id=u.plan_id
+		WHERE u.id=$1 FOR UPDATE OF u`, t.OwnerID).
+		Scan(&suspendedAt, &plan.Slug, &plan.Name, &plan.NodeLimit)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return JoinToken{}, Plan{}, ErrInvalidJoinToken
+		}
+		return JoinToken{}, Plan{}, err
+	}
+	if suspendedAt.Valid {
+		return t, plan, ErrAccountSuspended
+	}
+	var count int
+	if err := tx.QueryRow(`SELECT count(*) FROM nodes WHERE owner_id=$1`, t.OwnerID).Scan(&count); err != nil {
+		return JoinToken{}, Plan{}, err
+	}
+	if count >= plan.NodeLimit {
+		return t, plan, ErrPlanLimitExceeded
+	}
+	if _, err := tx.Exec(`UPDATE node_join_tokens SET used_at=$2 WHERE id=$1`, t.ID, now); err != nil {
+		return JoinToken{}, Plan{}, err
+	}
+	node.OwnerID = t.OwnerID
+	node.Name = t.NodeName
+	if _, err := tx.Exec(`INSERT INTO nodes(id,owner_id,name,status,hostname,os,arch,agent_version,
+		agent_token_hash,cpu_cores,memory_mb,disk_mb,last_heartbeat_at,created_at,public_ip)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,''),$10,$11,$12,$13,$14,$15)`,
+		node.ID, node.OwnerID, node.Name, node.Status, node.Hostname, node.OS, node.Arch, node.AgentVersion,
+		node.AgentTokenHash, node.Capacity.CPUCores, node.Capacity.MemoryMB, node.Capacity.DiskMB,
+		node.LastHeartbeatAt, node.CreatedAt, node.PublicIP); err != nil {
+		return JoinToken{}, Plan{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return JoinToken{}, Plan{}, err
+	}
+	used := now
+	t.UsedAt = &used
+	return t, plan, nil
 }
 
 // --- Templates -------------------------------------------------------------
@@ -489,7 +561,8 @@ func (s *PostgresStore) TemplateByID(id string) (Template, bool) {
 
 const serverCols = `sv.id::text,sv.owner_id::text,sv.node_id::text,sv.template_id::text,t.slug,
 	sv.name,sv.status,sv.container_id,sv.memory_mb,sv.cpu_limit,sv.disk_mb,
-	COALESCE(sv.allocation_port,0),sv.allocation_protocol,sv.env,sv.created_at,sv.updated_at,sv.stack,sv.secrets,sv.public_port`
+	COALESCE(sv.allocation_port,0),sv.allocation_protocol,sv.env,sv.created_at,sv.updated_at,sv.stack,sv.secrets,sv.public_port,
+	sv.git_repo_url,sv.git_branch,sv.git_build_command,sv.git_start_command,sv.git_port,sv.status_reason`
 const serverJoin = `FROM servers sv JOIN templates t ON t.id=sv.template_id`
 
 func scanServer(row interface{ Scan(...any) error }) (Server, error) {
@@ -498,7 +571,9 @@ func scanServer(row interface{ Scan(...any) error }) (Server, error) {
 	err := row.Scan(&srv.ID, &srv.OwnerID, &srv.NodeID, &srv.TemplateID, &srv.TemplateSlug,
 		&srv.Name, &srv.Status, &srv.ContainerID, &srv.MemoryMB, &srv.CPULimit, &srv.DiskMB,
 		&srv.Port, &srv.Protocol, &envJSON, &srv.CreatedAt, &srv.UpdatedAt,
-		&stackJSON, &secretsJSON, &srv.PublicPort)
+		&stackJSON, &secretsJSON, &srv.PublicPort,
+		&srv.GitRepoURL, &srv.GitBranch, &srv.GitBuildCommand, &srv.GitStartCommand,
+		&srv.GitPort, &srv.StatusReason)
 	if err == nil {
 		srv.Env = map[string]string{}
 		_ = json.Unmarshal(envJSON, &srv.Env)
@@ -510,21 +585,59 @@ func scanServer(row interface{ Scan(...any) error }) (Server, error) {
 }
 
 func (s *PostgresStore) CreateServer(srv Server) error {
-	envJSON, _ := json.Marshal(srv.Env)
-	stackJSON, _ := json.Marshal(srv.Stack)
-	secretsJSON, _ := json.Marshal(srv.Secrets)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck
+	if err := insertServerTx(tx, srv); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// CreateServerWithinLimit: lock the owner row (serializes app creation
+// and plan changes for that owner), count, then insert — concurrent
+// creates cannot race past the plan server limit.
+func (s *PostgresStore) CreateServerWithinLimit(srv Server, limit int) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var ownerID string
+	if err := tx.QueryRow(`SELECT id::text FROM users WHERE id=$1 FOR UPDATE`, srv.OwnerID).Scan(&ownerID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	var count int
+	if err := tx.QueryRow(`SELECT count(*) FROM servers WHERE owner_id=$1`, srv.OwnerID).Scan(&count); err != nil {
+		return err
+	}
+	if count >= limit {
+		return ErrPlanLimitExceeded
+	}
+	if err := insertServerTx(tx, srv); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func insertServerTx(tx *sql.Tx, srv Server) error {
+	envJSON, _ := json.Marshal(srv.Env)
+	stackJSON, _ := json.Marshal(srv.Stack)
+	secretsJSON, _ := json.Marshal(srv.Secrets)
 	if _, err := tx.Exec(`INSERT INTO servers(id,owner_id,node_id,template_id,name,status,cpu_limit,
 		memory_mb,disk_mb,container_id,env,allocation_port,allocation_protocol,created_at,updated_at,
-		stack,secrets,public_port)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULLIF($12,0),$13,$14,$15,$16,$17,$18)`,
+		stack,secrets,public_port,git_repo_url,git_branch,git_build_command,git_start_command,git_port,status_reason)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULLIF($12,0),$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)`,
 		srv.ID, srv.OwnerID, srv.NodeID, srv.TemplateID, srv.Name, srv.Status, srv.CPULimit,
 		srv.MemoryMB, srv.DiskMB, srv.ContainerID, envJSON, srv.Port, srv.Protocol,
-		srv.CreatedAt, srv.UpdatedAt, stackJSON, secretsJSON, srv.PublicPort); err != nil {
+		srv.CreatedAt, srv.UpdatedAt, stackJSON, secretsJSON, srv.PublicPort,
+		srv.GitRepoURL, srv.GitBranch, srv.GitBuildCommand, srv.GitStartCommand,
+		srv.GitPort, srv.StatusReason); err != nil {
 		return err
 	}
 	if srv.Port > 0 {
@@ -538,7 +651,7 @@ func (s *PostgresStore) CreateServer(srv Server) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *PostgresStore) ServerByID(id string) (Server, bool) {
@@ -791,4 +904,16 @@ func (s *PostgresStore) UpdateNodePublicIP(nodeID, ip string) error {
 	}
 	_, err := s.db.Exec(`UPDATE nodes SET public_ip=$2,updated_at=now() WHERE id=$1`, nodeID, ip)
 	return err
+}
+
+// SetNodeHostTools flips the per-node host-tools opt-in (audit #12).
+func (s *PostgresStore) SetNodeHostTools(nodeID string, enabled bool) error {
+	res, err := s.db.Exec(`UPDATE nodes SET host_tools_enabled=$2,updated_at=now() WHERE id=$1`, nodeID, enabled)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }

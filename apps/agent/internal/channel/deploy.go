@@ -1,0 +1,407 @@
+package channel
+
+// Git deploy + stack readiness + per-service status (audit #13).
+//
+// Git deploy (public repos only in v1): clone --depth 1 --branch, build
+// with the repo's Dockerfile if present, else a generated
+// node:20-alpine Dockerfile (npm ci/install, optional build command,
+// start command). Build output lines stream to the app console and are
+// returned (capped) for the panel's deployment record.
+//
+// Readiness: dependencies are polled (Docker health if the image has a
+// healthcheck, else TCP dial to the container IP:port) before
+// dependents start, and the main service before the app is reported
+// online. Timeout => status "degraded" with a reason, containers left
+// running (they may recover; power restart re-checks).
+
+import (
+	"archive/tar"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/omeluvo-zone/agent/internal/hosttools"
+)
+
+// degradedError marks a stack that is running but not ready.
+type degradedError struct{ reason string }
+
+func (e *degradedError) Error() string { return e.reason }
+
+func isDegraded(err error) bool {
+	var de *degradedError
+	return errors.As(err, &de)
+}
+
+func (m *Manager) readiness() (timeout, poll time.Duration) {
+	timeout = m.readinessTimeout
+	if timeout <= 0 {
+		timeout = 90 * time.Second
+	}
+	poll = m.readinessPoll
+	if poll <= 0 {
+		poll = 2 * time.Second
+	}
+	return timeout, poll
+}
+
+// inferServicePort returns the service's container port, inferring
+// well-known database ports for stack snapshots that predate explicit
+// container_port on dependency services.
+func inferServicePort(svc ServiceSpec) int {
+	if svc.ContainerPort > 0 {
+		return svc.ContainerPort
+	}
+	image := strings.ToLower(svc.Image)
+	switch {
+	case strings.Contains(image, "mysql"), strings.Contains(image, "mariadb"):
+		return 3306
+	case strings.Contains(image, "postgres"):
+		return 5432
+	case strings.Contains(image, "redis"):
+		return 6379
+	case strings.Contains(image, "mongo"):
+		return 27017
+	}
+	return 0
+}
+
+// serviceReady reports whether one service is ready right now.
+func (m *Manager) serviceReady(ctx context.Context, spec ServerSpec, svc ServiceSpec) (bool, string) {
+	_, status, health, ip, err := m.docker.InspectDetail(ctx, serviceContainer(spec.ID, svc.Name))
+	if err != nil {
+		return false, fmt.Sprintf("service %s not found", svc.Name)
+	}
+	if status != "running" {
+		return false, fmt.Sprintf("service %s is %s", svc.Name, status)
+	}
+	if health == "healthy" {
+		return true, ""
+	}
+	if health == "unhealthy" {
+		return false, fmt.Sprintf("service %s healthcheck is unhealthy", svc.Name)
+	}
+	port := inferServicePort(svc)
+	if port == 0 {
+		return true, "" // running, nothing to probe
+	}
+	host := ip
+	if host == "" && svc.Main && spec.Port > 0 {
+		host = "127.0.0.1"
+		port = spec.Port
+	}
+	if host == "" {
+		return false, fmt.Sprintf("service %s has no container IP yet", svc.Name)
+	}
+	dial := m.dialTCP
+	if dial == nil {
+		dial = func(ctx context.Context, addr string) error {
+			var d net.Dialer
+			conn, err := d.DialContext(ctx, "tcp", addr)
+			if err != nil {
+				return err
+			}
+			return conn.Close()
+		}
+	}
+	dctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := dial(dctx, net.JoinHostPort(host, strconv.Itoa(port))); err != nil {
+		return false, fmt.Sprintf("service %s not accepting connections on port %d yet", svc.Name, port)
+	}
+	return true, ""
+}
+
+// waitServiceReady polls until ready or timeout; returns a degraded
+// reason on timeout ("" when ready).
+func (m *Manager) waitServiceReady(ctx context.Context, spec ServerSpec, svc ServiceSpec) string {
+	timeout, poll := m.readiness()
+	deadline := time.Now().Add(timeout)
+	reason := ""
+	for {
+		ready, why := m.serviceReady(ctx, spec, svc)
+		if ready {
+			return ""
+		}
+		reason = why
+		if time.Now().After(deadline) {
+			return fmt.Sprintf("%s (readiness timeout after %s)", reason, timeout)
+		}
+		select {
+		case <-ctx.Done():
+			return reason + " (cancelled)"
+		case <-time.After(poll):
+		}
+	}
+}
+
+// --- per-service status -----------------------------------------------------
+
+type serviceStatus struct {
+	Name          string  `json:"name"`
+	Image         string  `json:"image"`
+	Main          bool    `json:"main"`
+	ContainerID   string  `json:"container_id,omitempty"`
+	Status        string  `json:"status"` // running|exited|missing|...
+	Health        string  `json:"health,omitempty"`
+	Ready         bool    `json:"ready"`
+	ContainerPort int     `json:"container_port,omitempty"`
+	DependsOn     []string `json:"depends_on,omitempty"`
+	Stats         *Stats  `json:"stats,omitempty"`
+}
+
+func (m *Manager) handleServiceStatus(ctx context.Context, cmd Command) {
+	spec := cmd.Server
+	out := []serviceStatus{}
+	for _, svc := range services(spec) {
+		item := serviceStatus{
+			Name: svc.Name, Image: svc.Image, Main: svc.Main,
+			ContainerPort: inferServicePort(svc), DependsOn: svc.DependsOn,
+			Status: "missing",
+		}
+		if id, status, health, _, err := m.docker.InspectDetail(ctx, serviceContainer(spec.ID, svc.Name)); err == nil {
+			item.ContainerID = id
+			item.Status = status
+			item.Health = health
+			if st, err := m.docker.Stats(ctx, id); err == nil {
+				item.Stats = &Stats{CPUPercent: st.CPUPercent, MemoryMB: st.MemoryMB,
+					MemoryPct: st.MemoryPct, NetRxMB: st.NetRxMB, NetTxMB: st.NetTxMB}
+			}
+		}
+		item.Ready, _ = m.serviceReady(ctx, spec, svc)
+		out = append(out, item)
+	}
+	m.resultData(cmd, map[string]any{"services": out}, nil)
+}
+
+// --- git deploy -------------------------------------------------------------
+
+type gitDeployRequest struct {
+	RepoURL      string `json:"repo_url"`
+	Branch       string `json:"branch"`
+	BuildCommand string `json:"build_command"`
+	StartCommand string `json:"start_command"`
+	Port         int    `json:"port"`
+	Image        string `json:"image"`
+	DeploymentID string `json:"deployment_id"`
+}
+
+const deployLogCap = 64 << 10
+
+type deployLog struct {
+	lines []string
+	size  int
+	emit  func(string)
+}
+
+func (l *deployLog) add(line string) {
+	if l.emit != nil {
+		l.emit(line)
+	}
+	if l.size > deployLogCap {
+		return
+	}
+	l.lines = append(l.lines, line)
+	l.size += len(line) + 1
+}
+
+func (l *deployLog) String() string {
+	out := strings.Join(l.lines, "\n")
+	if l.size > deployLogCap {
+		out += "\n[omeluvo] build log truncated"
+	}
+	return out
+}
+
+func (m *Manager) gitRunner() hosttools.Runner {
+	if m.deployRunner != nil {
+		return m.deployRunner
+	}
+	return hosttools.ExecRunner{}
+}
+
+// generatedDockerfile builds the fallback Dockerfile for repos without
+// one. build/start commands are the app owner's own commands.
+func generatedDockerfile(req gitDeployRequest, hasPackageJSON bool) string {
+	port := req.Port
+	if port <= 0 {
+		port = 3000
+	}
+	var b strings.Builder
+	b.WriteString("FROM node:20-alpine\nWORKDIR /app\n")
+	if hasPackageJSON {
+		b.WriteString("COPY package*.json ./\n")
+		b.WriteString("RUN npm ci --omit=dev || npm install --omit=dev\n")
+	}
+	b.WriteString("COPY . .\n")
+	if strings.TrimSpace(req.BuildCommand) != "" {
+		b.WriteString("RUN " + strings.TrimSpace(req.BuildCommand) + "\n")
+	}
+	fmt.Fprintf(&b, "ENV NODE_ENV=production PORT=%d\nEXPOSE %d\n", port, port)
+	start := strings.TrimSpace(req.StartCommand)
+	if start == "" {
+		start = "npm start"
+	}
+	quoted, _ := json.Marshal(start)
+	fmt.Fprintf(&b, "CMD [\"sh\", \"-c\", %s]\n", quoted)
+	return b.String()
+}
+
+// tarBuildContext tars dir (skipping .git and node_modules), capped.
+func tarBuildContext(dir string) (io.Reader, error) {
+	pr, pw := io.Pipe()
+	go func() {
+		tw := tar.NewWriter(pw)
+		var total int64
+		err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(dir, path)
+			if err != nil || rel == "." {
+				return err
+			}
+			parts := strings.Split(rel, string(filepath.Separator))
+			for _, part := range parts {
+				if part == ".git" || part == "node_modules" {
+					if info.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+			}
+			if info.IsDir() {
+				return nil
+			}
+			if !info.Mode().IsRegular() {
+				return nil // skip symlinks/devices
+			}
+			total += info.Size()
+			if total > 200<<20 {
+				return errors.New("build context too large (max 200MB excluding .git/node_modules)")
+			}
+			hdr, err := tar.FileInfoHeader(info, "")
+			if err != nil {
+				return err
+			}
+			hdr.Name = filepath.ToSlash(rel)
+			if err := tw.WriteHeader(hdr); err != nil {
+				return err
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			_, copyErr := io.Copy(tw, f)
+			_ = f.Close()
+			return copyErr
+		})
+		if err == nil {
+			err = tw.Close()
+		} else {
+			_ = tw.Close()
+		}
+		_ = pw.CloseWithError(err)
+	}()
+	return pr, nil
+}
+
+func (m *Manager) handleGitDeploy(ctx context.Context, cmd Command) {
+	var req gitDeployRequest
+	_ = json.Unmarshal(cmd.Payload, &req)
+	log := &deployLog{emit: func(line string) {
+		m.emit(Message{Type: "event", Event: "console", ServerID: cmd.Server.ID, Line: "[deploy] " + line})
+	}}
+	commit, err := m.gitDeploy(ctx, req, log)
+	data := map[string]any{"log": log.String(), "commit": commit, "image": req.Image}
+	if err != nil {
+		log.add("deploy failed: " + err.Error())
+		data["log"] = log.String()
+		// Return log+error together: resultData with err drops Data, so
+		// encode failure in Data and let the panel record it.
+		m.resultData(cmd, map[string]any{
+			"log": data["log"], "commit": commit, "image": req.Image,
+			"error": err.Error(), "failed": true,
+		}, nil)
+		return
+	}
+	m.resultData(cmd, data, nil)
+}
+
+func (m *Manager) gitDeploy(ctx context.Context, req gitDeployRequest, log *deployLog) (string, error) {
+	runner := m.gitRunner()
+	if _, err := runner.LookPath("git"); err != nil {
+		return "", errors.New("git is not installed on this VPS; install git (apt install git) and redeploy")
+	}
+	if req.Image == "" {
+		return "", errors.New("deploy image tag missing")
+	}
+	branch := req.Branch
+	if branch == "" {
+		branch = "main"
+	}
+	dir, err := os.MkdirTemp("", "oz-git-deploy-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(dir)
+	cloneDir := filepath.Join(dir, "repo")
+
+	cloneCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	log.add(fmt.Sprintf("cloning %s (branch %s)", req.RepoURL, branch))
+	out, exit, err := runner.Run(cloneCtx, "git", "clone", "--depth", "1",
+		"--branch", branch, "--", req.RepoURL, cloneDir)
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if line != "" {
+			log.add(line)
+		}
+	}
+	if err != nil {
+		return "", fmt.Errorf("git clone: %w", err)
+	}
+	if exit != 0 {
+		return "", fmt.Errorf("git clone failed (exit %d) — public repository and branch %q required in v1", exit, branch)
+	}
+	commitOut, _, _ := runner.Run(ctx, "git", "-C", cloneDir, "rev-parse", "HEAD")
+	commit := strings.TrimSpace(commitOut)
+	if commit != "" {
+		log.add("commit " + commit)
+	}
+
+	if _, err := os.Stat(filepath.Join(cloneDir, "Dockerfile")); errors.Is(err, os.ErrNotExist) {
+		_, pkgErr := os.Stat(filepath.Join(cloneDir, "package.json"))
+		hasPkg := pkgErr == nil
+		if !hasPkg && strings.TrimSpace(req.StartCommand) == "" {
+			return commit, errors.New("repo has no Dockerfile and no package.json; add one or set a start command")
+		}
+		log.add("no Dockerfile in repo; generating node:20-alpine Dockerfile")
+		dockerfile := generatedDockerfile(req, hasPkg)
+		if err := os.WriteFile(filepath.Join(cloneDir, "Dockerfile"), []byte(dockerfile), 0o644); err != nil {
+			return commit, err
+		}
+	} else {
+		log.add("using Dockerfile from repo")
+	}
+
+	contextTar, err := tarBuildContext(cloneDir)
+	if err != nil {
+		return commit, err
+	}
+	buildCtx, cancelBuild := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancelBuild()
+	log.add("docker build " + req.Image)
+	if err := m.docker.BuildImage(buildCtx, req.Image, contextTar, log.add); err != nil {
+		return commit, err
+	}
+	log.add("build succeeded: " + req.Image)
+	return commit, nil
+}

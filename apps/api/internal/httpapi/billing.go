@@ -58,11 +58,17 @@ func subscriptionJSON(v store.Subscription) map[string]any {
 }
 
 func invoiceJSON(v store.Invoice) map[string]any {
+	subtotal := v.SubtotalMinor
+	if subtotal == 0 { // pre-VAT invoice
+		subtotal = v.AmountMinor - v.TaxMinor
+	}
 	return map[string]any{
 		"id": v.ID, "number": v.Number, "user_id": v.UserID,
 		"subscription_id": v.SubscriptionID, "plan_slug": v.PlanSlug,
 		"description": v.Description, "amount_minor": v.AmountMinor,
-		"currency": v.Currency, "status": v.Status, "gateway": v.Gateway,
+		"subtotal_minor": subtotal, "tax_minor": v.TaxMinor,
+		"tax_rate_percent": float64(v.TaxRateBps) / 100,
+		"currency":         v.Currency, "status": v.Status, "gateway": v.Gateway,
 		"due_at": tsPtr(v.DueAt), "paid_at": tsPtr(v.PaidAt),
 		"period_start": tsPtr(v.PeriodStart), "period_end": tsPtr(v.PeriodEnd),
 		"created_at": v.CreatedAt.UTC().Format(time.RFC3339),
@@ -75,6 +81,8 @@ func paymentJSON(v store.Payment) map[string]any {
 		"gateway": v.Gateway, "currency": v.Currency,
 		"amount_minor": v.AmountMinor, "status": v.Status,
 		"gateway_txn_id": v.GatewayTxnID, "reference": v.Reference,
+		"refund_status": v.RefundStatus, "refund_gateway_ref": v.RefundGatewayRef,
+		"refund_amount_minor": v.RefundAmountMinor, "refunded_at": tsPtr(v.RefundedAt),
 		"created_at": v.CreatedAt.UTC().Format(time.RFC3339),
 	}
 }
@@ -96,6 +104,18 @@ func (s *Server) ensureSubscription(user store.User) store.Subscription {
 	}
 	_ = s.store.SaveSubscription(sub)
 	return sub
+}
+
+// vatTotals splits a plan price (subtotal) into VAT + total at the
+// configured VAT_RATE (audit #9). Tax rounds half-up to minor units.
+// Rate 0 (default) = tax 0, total = subtotal, as before.
+func (s *Server) vatTotals(subtotal int64) (tax, total int64, rateBps int) {
+	rateBps = s.cfg.VATRateBps()
+	if rateBps == 0 || subtotal <= 0 {
+		return 0, subtotal, rateBps
+	}
+	tax = (subtotal*int64(rateBps) + 5000) / 10000
+	return tax, subtotal + tax, rateBps
 }
 
 func planPrice(plan store.Plan, currency string) int64 {
@@ -181,7 +201,8 @@ func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
 	if currency == "" { // manual/mock: BDT default (BD-first)
 		currency = "BDT"
 	}
-	amount := planPrice(plan, currency)
+	subtotal := planPrice(plan, currency)
+	tax, amount, rateBps := s.vatTotals(subtotal)
 	if amount <= 0 {
 		writeError(w, http.StatusBadRequest, "validation_error", "This plan has no price in "+currency+" yet (draft pricing).")
 		return
@@ -215,7 +236,8 @@ func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
 		created, err := s.store.CreateInvoice(store.Invoice{
 			ID: auth.NewID(), UserID: user.ID, SubscriptionID: sub.ID,
 			PlanSlug: plan.Slug, Description: plan.Name + " plan — 1 month (draft price)",
-			AmountMinor: amount, Currency: currency, Status: "open",
+			AmountMinor: amount, SubtotalMinor: subtotal, TaxMinor: tax, TaxRateBps: rateBps,
+			Currency: currency, Status: "open",
 			Gateway: gw.Name(), IdempotencyKey: "invoice-" + idem,
 			DueAt: &due, CreatedAt: now, UpdatedAt: now,
 		})
@@ -324,7 +346,12 @@ func (s *Server) failPayment(payment store.Payment, raw string) {
 	_ = s.store.UpdatePayment(payment)
 }
 
-// verifyAndApply checks amount/currency against the invoice before applying.
+// verifyAndApply checks amount AND currency against the invoice before
+// applying (audit issue #4). Both must be present and exactly equal:
+// a missing/zero amount or a missing/mismatched currency is audited
+// and rejected, never treated as "gateway didn't say, assume paid".
+// The payment is left pending (not failed) on mismatch so a corrected
+// gateway event can still apply; the audit entry is the alarm.
 func (s *Server) verifyAndApply(payment store.Payment, res billing.VerifyResult) bool {
 	invoice, ok := s.store.InvoiceByID(payment.InvoiceID)
 	if !ok {
@@ -334,13 +361,27 @@ func (s *Server) verifyAndApply(payment store.Payment, res billing.VerifyResult)
 		s.failPayment(payment, res.Raw)
 		return false
 	}
-	if res.AmountMinor != 0 && res.AmountMinor != invoice.AmountMinor {
+	if res.AmountMinor <= 0 || res.AmountMinor != invoice.AmountMinor {
 		s.audit(payment.UserID, "billing.amount_mismatch",
-			fmt.Sprintf("%s invoice=%d gateway=%d", invoice.Number, invoice.AmountMinor, res.AmountMinor))
+			fmt.Sprintf("%s gateway=%s invoice_amount=%d %s gateway_amount=%d",
+				invoice.Number, payment.Gateway, invoice.AmountMinor, invoice.Currency, res.AmountMinor))
+		s.logger.Printf("billing: amount mismatch invoice=%s gateway=%s want=%d got=%d",
+			invoice.Number, payment.Gateway, invoice.AmountMinor, res.AmountMinor)
+		return false
+	}
+	if currency := strings.ToUpper(strings.TrimSpace(res.Currency)); currency == "" || currency != strings.ToUpper(invoice.Currency) {
+		s.audit(payment.UserID, "billing.currency_mismatch",
+			fmt.Sprintf("%s gateway=%s invoice_currency=%s gateway_currency=%q",
+				invoice.Number, payment.Gateway, invoice.Currency, res.Currency))
+		s.logger.Printf("billing: currency mismatch invoice=%s gateway=%s want=%s got=%q",
+			invoice.Number, payment.Gateway, invoice.Currency, res.Currency)
 		return false
 	}
 	if res.Raw != "" {
 		payment.RawPayload = res.Raw
+	}
+	if res.GatewayPaymentRef != "" {
+		payment.GatewayPaymentRef = res.GatewayPaymentRef
 	}
 	s.applyPaidInvoice(invoice, payment, time.Now().UTC())
 	return true
@@ -370,7 +411,11 @@ func (s *Server) handleMockComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, _ := gw.VerifyPayment(r.Context(), payment.GatewayTxnID)
+	// Mock gateway moves no money and reports no amount/currency; the
+	// dev-only completion echoes the payment record so the strict
+	// verifyAndApply checks still run end to end.
 	res.AmountMinor = payment.AmountMinor
+	res.Currency = payment.Currency
 	if !s.verifyAndApply(payment, res) {
 		writeError(w, http.StatusBadRequest, "payment_failed", "Mock payment could not be applied.")
 		return
@@ -433,13 +478,16 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		Type string `json:"type"`
 		Data struct {
 			Object struct {
-				ID            string            `json:"id"`
-				PaymentStatus string            `json:"payment_status"`
-				Status        string            `json:"status"`
-				AmountTotal   int64             `json:"amount_total"`
-				AmountPaid    int64             `json:"amount_paid"`
-				Currency      string            `json:"currency"`
-				Metadata      map[string]string `json:"metadata"`
+				ID             string            `json:"id"`
+				PaymentStatus  string            `json:"payment_status"`
+				Status         string            `json:"status"`
+				AmountTotal    int64             `json:"amount_total"`
+				AmountPaid     int64             `json:"amount_paid"`
+				Amount         int64             `json:"amount"`
+				AmountReceived int64             `json:"amount_received"`
+				Currency       string            `json:"currency"`
+				PaymentIntent  string            `json:"payment_intent"`
+				Metadata       map[string]string `json:"metadata"`
 			} `json:"object"`
 		} `json:"data"`
 	}
@@ -461,14 +509,29 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	obj := event.Data.Object
+	// Granting events and what "paid" means for each (audit issue #4):
+	// a completed Checkout Session is NOT necessarily paid — delayed
+	// payment methods complete with payment_status="unpaid" and only
+	// later fire async_payment_succeeded. Granting on status="complete"
+	// alone gave the plan away for free.
+	grant := false
+	var amount int64
 	switch event.Type {
-	case "checkout.session.completed", "checkout.session.async_payment_succeeded",
-		"invoice.paid", "payment_intent.succeeded":
-		paid := obj.PaymentStatus == "paid" || obj.Status == "paid" ||
-			obj.Status == "succeeded" || obj.Status == "complete"
-		if !paid {
-			break
+	case "checkout.session.completed", "checkout.session.async_payment_succeeded":
+		grant = obj.PaymentStatus == "paid"
+		amount = obj.AmountTotal
+	case "invoice.paid":
+		grant = obj.Status == "paid"
+		amount = obj.AmountPaid
+	case "payment_intent.succeeded":
+		grant = obj.Status == "succeeded"
+		amount = obj.AmountReceived
+		if amount == 0 {
+			amount = obj.Amount
 		}
+	}
+	switch {
+	case grant:
 		payment, ok := s.store.PaymentByGatewayTxn("stripe", obj.ID)
 		if !ok && obj.Metadata["invoice_id"] != "" {
 			for _, p := range s.store.ListPaymentsByInvoice(obj.Metadata["invoice_id"]) {
@@ -479,19 +542,35 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !ok {
-			s.logger.Printf("stripe webhook %s: no matching payment (session %s)", event.ID, obj.ID)
+			s.logger.Printf("stripe webhook %s: no matching payment (object %s)", event.ID, obj.ID)
 			break
 		}
-		amount := obj.AmountTotal
-		if amount == 0 {
-			amount = obj.AmountPaid
+		// Capture the refund reference: checkout sessions carry
+		// payment_intent; payment_intent events ARE the intent.
+		paymentRef := obj.PaymentIntent
+		if paymentRef == "" && strings.HasPrefix(obj.ID, "pi_") {
+			paymentRef = obj.ID
 		}
+		// Strict amount+currency check inside; mismatch = audit+reject.
 		s.verifyAndApply(payment, billing.VerifyResult{
 			Paid: true, AmountMinor: amount, Currency: strings.ToUpper(obj.Currency),
-			GatewayTxnID: obj.ID, Raw: string(body),
+			GatewayTxnID: obj.ID, GatewayPaymentRef: paymentRef, Raw: string(body),
 		})
-	case "checkout.session.expired", "checkout.session.async_payment_failed",
-		"invoice.payment_failed", "payment_intent.payment_failed":
+	case event.Type == "checkout.session.completed" ||
+		event.Type == "checkout.session.async_payment_succeeded":
+		// Completed but not paid (async method pending/failed): grant
+		// nothing, fail nothing yet — async_payment_succeeded may
+		// still arrive. Audit so the attempt is visible.
+		if payment, ok := s.store.PaymentByGatewayTxn("stripe", obj.ID); ok {
+			s.audit(payment.UserID, "billing.stripe_unpaid_complete",
+				fmt.Sprintf("event=%s session=%s payment_status=%q", event.Type, obj.ID, obj.PaymentStatus))
+		}
+		s.logger.Printf("stripe webhook %s: %s not paid (payment_status=%q), no grant",
+			event.ID, event.Type, obj.PaymentStatus)
+	case event.Type == "checkout.session.expired" ||
+		event.Type == "checkout.session.async_payment_failed" ||
+		event.Type == "invoice.payment_failed" ||
+		event.Type == "payment_intent.payment_failed":
 		if payment, ok := s.store.PaymentByGatewayTxn("stripe", obj.ID); ok {
 			s.failPayment(payment, string(body))
 		}
@@ -670,7 +749,8 @@ func (s *Server) billingTick(now time.Time) {
 			if !found {
 				continue
 			}
-			amount := planPrice(plan, sub.Currency)
+			subtotal := planPrice(plan, sub.Currency)
+			tax, amount, rateBps := s.vatTotals(subtotal)
 			periodStart := *sub.CurrentPeriodEnd
 			periodEnd := periodStart.AddDate(0, 1, 0)
 			graceEnd := periodEnd.Add(-time.Duration(0)) // placeholder, set below
@@ -680,7 +760,8 @@ func (s *Server) billingTick(now time.Time) {
 			invoice, err := s.store.CreateInvoice(store.Invoice{
 				ID: auth.NewID(), UserID: user.ID, SubscriptionID: sub.ID,
 				PlanSlug: target, Description: plan.Name + " plan renewal — 1 month (draft price)",
-				AmountMinor: amount, Currency: sub.Currency, Status: "open",
+				AmountMinor: amount, SubtotalMinor: subtotal, TaxMinor: tax, TaxRateBps: rateBps,
+				Currency: sub.Currency, Status: "open",
 				Gateway: sub.Gateway, IdempotencyKey: idem,
 				DueAt: &graceEnd, PeriodStart: &periodStart, PeriodEnd: &periodEnd,
 				CreatedAt: now, UpdatedAt: now,
@@ -710,6 +791,9 @@ func (s *Server) billingTick(now time.Time) {
 			}
 		}
 	}
+	// Renewal/dunning emails (audit #9), after transitions so a
+	// just-graced subscription is reminded in the same tick.
+	s.billingRemindersTick(now)
 	// Mark stale open invoices overdue (outside grace handling above).
 	for _, inv := range s.store.ListAllInvoices() {
 		if inv.Status == "open" && inv.DueAt != nil && inv.DueAt.Before(now.Add(-gracePeriod)) {

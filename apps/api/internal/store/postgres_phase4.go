@@ -210,14 +210,14 @@ func (s *PostgresStore) SaveSubscription(v Subscription) error {
 // --- Invoices --------------------------------------------------------------
 
 const invoiceCols = `id::text,number,user_id::text,COALESCE(subscription_id::text,''),plan_slug,
-	description,amount_minor,currency,status,COALESCE(gateway,''),COALESCE(gateway_invoice_id,''),
+	description,amount_minor,subtotal_minor,tax_minor,tax_rate_bps,currency,status,COALESCE(gateway,''),COALESCE(gateway_invoice_id,''),
 	COALESCE(idempotency_key,''),due_at,paid_at,period_start,period_end,created_at,updated_at`
 
 func scanInvoice(row interface{ Scan(...any) error }) (Invoice, error) {
 	var v Invoice
 	var due, paid, ps, pe sql.NullTime
 	err := row.Scan(&v.ID, &v.Number, &v.UserID, &v.SubscriptionID, &v.PlanSlug, &v.Description,
-		&v.AmountMinor, &v.Currency, &v.Status, &v.Gateway, &v.GatewayInvoice, &v.IdempotencyKey,
+		&v.AmountMinor, &v.SubtotalMinor, &v.TaxMinor, &v.TaxRateBps, &v.Currency, &v.Status, &v.Gateway, &v.GatewayInvoice, &v.IdempotencyKey,
 		&due, &paid, &ps, &pe, &v.CreatedAt, &v.UpdatedAt)
 	if due.Valid {
 		v.DueAt = &due.Time
@@ -247,12 +247,16 @@ func (s *PostgresStore) CreateInvoice(v Invoice) (Invoice, error) {
 		}
 		v.Number = invoiceNumber(v.CreatedAt, seq)
 	}
+	if v.SubtotalMinor == 0 {
+		v.SubtotalMinor = v.AmountMinor - v.TaxMinor
+	}
 	_, err := s.db.Exec(`INSERT INTO invoices(id,number,user_id,subscription_id,plan_slug,description,
-		amount_minor,currency,status,gateway,gateway_invoice_id,idempotency_key,due_at,paid_at,
+		amount_minor,subtotal_minor,tax_minor,tax_rate_bps,currency,status,gateway,gateway_invoice_id,idempotency_key,due_at,paid_at,
 		period_start,period_end,created_at,updated_at)
-		VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8,$9,NULLIF($10,''),NULLIF($11,''),
-		NULLIF($12,''),$13,$14,$15,$16,$17,$18)`,
+		VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8,$9,$10,$11,$12,NULLIF($13,''),NULLIF($14,''),
+		NULLIF($15,''),$16,$17,$18,$19,$20,$21)`,
 		v.ID, v.Number, v.UserID, v.SubscriptionID, v.PlanSlug, v.Description, v.AmountMinor,
+		v.SubtotalMinor, v.TaxMinor, v.TaxRateBps,
 		v.Currency, v.Status, v.Gateway, v.GatewayInvoice, v.IdempotencyKey, v.DueAt, v.PaidAt,
 		v.PeriodStart, v.PeriodEnd, v.CreatedAt, v.UpdatedAt)
 	if err != nil {
@@ -309,10 +313,10 @@ func (s *PostgresStore) ListAllInvoices() []Invoice { return s.listInvoices(``) 
 
 func (s *PostgresStore) UpdateInvoice(v Invoice) error {
 	res, err := s.db.Exec(`UPDATE invoices SET subscription_id=NULLIF($2,'')::uuid,plan_slug=$3,
-		description=$4,amount_minor=$5,currency=$6,status=$7,gateway=NULLIF($8,''),
-		gateway_invoice_id=NULLIF($9,''),due_at=$10,paid_at=$11,period_start=$12,period_end=$13,
-		updated_at=$14 WHERE id=$1`,
-		v.ID, v.SubscriptionID, v.PlanSlug, v.Description, v.AmountMinor, v.Currency, v.Status,
+		description=$4,amount_minor=$5,subtotal_minor=$6,tax_minor=$7,tax_rate_bps=$8,currency=$9,status=$10,gateway=NULLIF($11,''),
+		gateway_invoice_id=NULLIF($12,''),due_at=$13,paid_at=$14,period_start=$15,period_end=$16,
+		updated_at=$17 WHERE id=$1`,
+		v.ID, v.SubscriptionID, v.PlanSlug, v.Description, v.AmountMinor, v.SubtotalMinor, v.TaxMinor, v.TaxRateBps, v.Currency, v.Status,
 		v.Gateway, v.GatewayInvoice, v.DueAt, v.PaidAt, v.PeriodStart, v.PeriodEnd, v.UpdatedAt)
 	if err != nil {
 		return err
@@ -326,13 +330,19 @@ func (s *PostgresStore) UpdateInvoice(v Invoice) error {
 // --- Payments --------------------------------------------------------------
 
 const paymentCols = `id::text,invoice_id::text,user_id::text,gateway,currency,amount_minor,status,
-	COALESCE(gateway_txn_id,''),idempotency_key,reference,raw_payload::text,created_at,updated_at`
+	COALESCE(gateway_txn_id,''),gateway_payment_ref,idempotency_key,reference,raw_payload::text,
+	refund_status,refund_gateway_ref,refund_amount_minor,refunded_at,created_at,updated_at`
 
 func scanPayment(row interface{ Scan(...any) error }) (Payment, error) {
 	var v Payment
+	var refundedAt sql.NullTime
 	err := row.Scan(&v.ID, &v.InvoiceID, &v.UserID, &v.Gateway, &v.Currency, &v.AmountMinor,
-		&v.Status, &v.GatewayTxnID, &v.IdempotencyKey, &v.Reference, &v.RawPayload,
+		&v.Status, &v.GatewayTxnID, &v.GatewayPaymentRef, &v.IdempotencyKey, &v.Reference, &v.RawPayload,
+		&v.RefundStatus, &v.RefundGatewayRef, &v.RefundAmountMinor, &refundedAt,
 		&v.CreatedAt, &v.UpdatedAt)
+	if refundedAt.Valid {
+		v.RefundedAt = &refundedAt.Time
+	}
 	return v, err
 }
 
@@ -345,10 +355,12 @@ func rawJSON(raw string) []byte {
 
 func (s *PostgresStore) CreatePayment(v Payment) error {
 	_, err := s.db.Exec(`INSERT INTO payments(id,invoice_id,user_id,gateway,currency,amount_minor,
-		status,gateway_txn_id,idempotency_key,reference,raw_payload,created_at,updated_at)
-		VALUES($1,$2,$3,$4,$5,$6,$7,NULLIF($8,''),$9,$10,$11,$12,$13)`,
+		status,gateway_txn_id,gateway_payment_ref,idempotency_key,reference,raw_payload,
+		refund_status,refund_gateway_ref,refund_amount_minor,refunded_at,created_at,updated_at)
+		VALUES($1,$2,$3,$4,$5,$6,$7,NULLIF($8,''),$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
 		v.ID, v.InvoiceID, v.UserID, v.Gateway, v.Currency, v.AmountMinor, v.Status,
-		v.GatewayTxnID, v.IdempotencyKey, v.Reference, rawJSON(v.RawPayload), v.CreatedAt, v.UpdatedAt)
+		v.GatewayTxnID, v.GatewayPaymentRef, v.IdempotencyKey, v.Reference, rawJSON(v.RawPayload),
+		v.RefundStatus, v.RefundGatewayRef, v.RefundAmountMinor, v.RefundedAt, v.CreatedAt, v.UpdatedAt)
 	return err
 }
 
@@ -410,8 +422,10 @@ func (s *PostgresStore) ListAllPayments() []Payment { return s.listPayments(``) 
 
 func (s *PostgresStore) UpdatePayment(v Payment) error {
 	res, err := s.db.Exec(`UPDATE payments SET status=$2,gateway_txn_id=NULLIF($3,''),
-		reference=$4,raw_payload=$5,updated_at=$6 WHERE id=$1`,
-		v.ID, v.Status, v.GatewayTxnID, v.Reference, rawJSON(v.RawPayload), v.UpdatedAt)
+		gateway_payment_ref=$4,reference=$5,raw_payload=$6,refund_status=$7,refund_gateway_ref=$8,
+		refund_amount_minor=$9,refunded_at=$10,updated_at=$11 WHERE id=$1`,
+		v.ID, v.Status, v.GatewayTxnID, v.GatewayPaymentRef, v.Reference, rawJSON(v.RawPayload),
+		v.RefundStatus, v.RefundGatewayRef, v.RefundAmountMinor, v.RefundedAt, v.UpdatedAt)
 	if err != nil {
 		return err
 	}
@@ -635,4 +649,26 @@ func (s *PostgresStore) SetSetting(key, value string) error {
 	_, err := s.db.Exec(`INSERT INTO settings(key,value,updated_at) VALUES($1,$2,now())
 		ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()`, key, raw)
 	return err
+}
+
+// --- Billing reminders (audit #9 dunning dedupe) ---------------------------
+
+func (s *PostgresStore) HasBillingReminder(dedupeKey string) bool {
+	var n int
+	if err := s.db.QueryRow(`SELECT count(*) FROM billing_reminders WHERE dedupe_key=$1`, dedupeKey).Scan(&n); err != nil {
+		s.logErr("HasBillingReminder", err)
+		return false
+	}
+	return n > 0
+}
+
+func (s *PostgresStore) RecordBillingReminder(id, dedupeKey, userID, stage string, now time.Time) (bool, error) {
+	res, err := s.db.Exec(`INSERT INTO billing_reminders(id,dedupe_key,user_id,stage,created_at)
+		VALUES($1,$2,NULLIF($3,'')::uuid,$4,$5) ON CONFLICT(dedupe_key) DO NOTHING`,
+		id, dedupeKey, userID, stage, now)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }

@@ -56,12 +56,14 @@ func (rl *rateLimiter) allow(key string, limit int, now time.Time) bool {
 func (s *Server) withRateLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now().UTC()
-		ip := clientIP(r)
+		ip := s.clientIP(r)
 		path := r.URL.Path
 		limited := false
 		switch {
 		case path == "/api/v1/auth/login" || path == "/api/v1/auth/register" ||
-			path == "/api/v1/auth/verify-email" || path == "/api/v1/agent/register":
+			path == "/api/v1/auth/verify-email" || path == "/api/v1/agent/register" ||
+			path == "/api/v1/auth/forgot-password" || path == "/api/v1/auth/reset-password" ||
+			path == "/api/v1/auth/change-password":
 			limited = !s.limiter.allow("auth:"+ip, s.cfg.RateLimitAuthPerMinute, now)
 		case path == "/api/v1/nodes/join-token":
 			key := "join:" + ip

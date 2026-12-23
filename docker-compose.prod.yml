@@ -3,7 +3,7 @@
 #   cp .env.production.example .env.production   # fill every secret
 #   docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build
 #
-# Only Caddy publishes ports (80/443). API, web, Postgres and Redis stay
+# Only Caddy publishes ports (80/443). API, web and Postgres stay
 # on the internal network. See docs/DEPLOY.md for the full owner guide.
 
 services:
@@ -13,8 +13,18 @@ services:
     ports:
       - "80:80"
       - "443:443"
+    environment:
+      # Panel agent CA cert (public) Caddy verifies agent client
+      # certificates against (deploy/Caddyfile client_auth). The host
+      # file below is mounted at this path.
+      AGENT_CA_CERT_FILE: /etc/caddy/agent-ca.pem
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # MUST be the same CA cert as the API's AGENT_CA_CERT_PEM once
+      # mTLS is enabled. Default is the committed placeholder (token-
+      # only installs); set AGENT_CA_CERT_HOST_FILE=/path/agent-ca.crt
+      # in .env.production to mount the real CA cert instead.
+      - ${AGENT_CA_CERT_HOST_FILE:-./deploy/agent-ca.pem}:/etc/caddy/agent-ca.pem:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
@@ -22,6 +32,12 @@ services:
         condition: service_healthy
       web:
         condition: service_started
+    networks:
+      default:
+      proxy:
+        # Pinned so the API can trust X-Forwarded-For from Caddy only
+        # (TRUSTED_PROXIES below). Keep in sync with that value.
+        ipv4_address: 172.28.0.2
 
   api:
     build:
@@ -31,9 +47,9 @@ services:
       APP_ENV: production
       PORT: "8080"
       DATABASE_URL: postgres://omeluvo:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.production}@postgres:5432/omeluvo_zone?sslmode=disable
-      REDIS_URL: redis://redis:6379/0
       PANEL_PUBLIC_URL: https://zone.omeluvo.online
-      CORS_ALLOWED_ORIGINS: https://zone.omeluvo.online
+      # Browser Origin allowlist (CORS + console/terminal WebSockets).
+      WEB_ORIGIN: https://zone.omeluvo.online
       ADMIN_EMAIL: ${ADMIN_EMAIL:?set ADMIN_EMAIL}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD}
       ADMIN_NAME: ${ADMIN_NAME:-Admin}
@@ -58,11 +74,22 @@ services:
       NAGAD_PUBLIC_KEY: ${NAGAD_PUBLIC_KEY:-}
       NAGAD_BASE_URL: ${NAGAD_BASE_URL:-}
       MANUAL_PAYMENT_INSTRUCTIONS: ${MANUAL_PAYMENT_INSTRUCTIONS:-}
+      VAT_RATE: ${VAT_RATE:-0}
+      # Only Caddy (pinned 172.28.0.2 on the proxy network) may set
+      # X-Forwarded-For; every other peer's header is ignored, so rate
+      # limits / session IPs / node IPs cannot be spoofed. If 172.28.0.0/24
+      # collides with a host network, change the subnet + Caddy IP +
+      # this value together.
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.28.0.2/32}
+    # Not on `default`: Caddy reaches the API only via `proxy`, so its
+    # source IP is always the pinned trusted one. Postgres is
+    # reached via `backend`.
+    networks:
+      - proxy
+      - backend
     depends_on:
       postgres:
         condition: service_healthy
-      redis:
-        condition: service_started
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz || exit 1"]
       interval: 30s
@@ -83,6 +110,8 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    networks:
+      - backend
     environment:
       POSTGRES_DB: omeluvo_zone
       POSTGRES_USER: omeluvo
@@ -95,15 +124,20 @@ services:
       timeout: 5s
       retries: 5
 
-  redis:
-    image: redis:7-alpine
-    restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
-    volumes:
-      - redis_data:/data
+
+networks:
+  # Dedicated Caddy<->API network with a fixed subnet so Caddy's source
+  # IP is known and can be the single TRUSTED_PROXIES entry. Other
+  # services stay off it and cannot spoof X-Forwarded-For.
+  proxy:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+  # API <-> Postgres only; nothing here can reach the API as a
+  # trusted proxy.
+  backend:
 
 volumes:
   caddy_data:
   caddy_config:
   postgres_data:
-  redis_data:

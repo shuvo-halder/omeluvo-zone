@@ -1,10 +1,17 @@
 package httpapi
 
-// Encryption for customer-provided secrets at rest (S3 secret key,
-// Telegram bot token). With SECRET_ENCRYPTION_KEY set: AES-256-GCM,
-// key = SHA-256(passphrase), stored as "enc:v1:<base64>". Without it:
-// "plain:<base64>" — obfuscation only, documented in docs/PHASE3.md;
-// production deployments must set the key.
+// Encryption for customer-provided secrets at rest (app secrets, TOTP
+// secrets, S3 secret keys, Telegram bot tokens). With
+// SECRET_ENCRYPTION_KEY set: AES-256-GCM, key = SHA-256(passphrase),
+// stored as "enc:v1:<base64>". Without it (development only):
+// "plain:<base64>" — obfuscation only.
+//
+// Production (APP_ENV=production) refuses to start without a strong
+// key (config.ValidateProduction, audit #6), and this layer is the
+// second line of defence: encrypting without a key, or decrypting a
+// "plain:" value, is an error in production — the fallback is
+// unreachable there even if startup validation is bypassed. A crypto
+// failure never falls back to "plain:" in any environment.
 
 import (
 	"crypto/aes"
@@ -16,28 +23,32 @@ import (
 	"strings"
 )
 
-func (s *Server) encryptSecret(plain string) string {
+// encryptSecret encrypts one secret for storage. Empty stays empty.
+func (s *Server) encryptSecret(plain string) (string, error) {
 	if plain == "" {
-		return ""
+		return "", nil
 	}
 	if s.cfg.SecretEncryptionKey == "" {
-		return "plain:" + base64.StdEncoding.EncodeToString([]byte(plain))
+		if s.cfg.IsProduction() {
+			return "", fmt.Errorf("SECRET_ENCRYPTION_KEY is required in production; refusing to store a secret with plain: obfuscation")
+		}
+		return "plain:" + base64.StdEncoding.EncodeToString([]byte(plain)), nil
 	}
 	key := sha256.Sum256([]byte(s.cfg.SecretEncryptionKey))
 	block, err := aes.NewCipher(key[:])
 	if err != nil {
-		return "plain:" + base64.StdEncoding.EncodeToString([]byte(plain))
+		return "", fmt.Errorf("encrypt secret: %w", err)
 	}
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
-		return "plain:" + base64.StdEncoding.EncodeToString([]byte(plain))
+		return "", fmt.Errorf("encrypt secret: %w", err)
 	}
 	nonce := make([]byte, gcm.NonceSize())
 	if _, err := rand.Read(nonce); err != nil {
-		return "plain:" + base64.StdEncoding.EncodeToString([]byte(plain))
+		return "", fmt.Errorf("encrypt secret: %w", err)
 	}
 	sealed := gcm.Seal(nonce, nonce, []byte(plain), nil)
-	return "enc:v1:" + base64.StdEncoding.EncodeToString(sealed)
+	return "enc:v1:" + base64.StdEncoding.EncodeToString(sealed), nil
 }
 
 func (s *Server) decryptSecret(stored string) (string, error) {
@@ -45,6 +56,13 @@ func (s *Server) decryptSecret(stored string) (string, error) {
 		return "", nil
 	}
 	if strings.HasPrefix(stored, "plain:") {
+		if s.cfg.IsProduction() {
+			// Written by a dev instance without a key. Refuse rather
+			// than silently trusting obfuscated storage in production;
+			// the owner must re-enter the secret (or migrate it with
+			// the key set outside production).
+			return "", fmt.Errorf("stored secret uses plain: obfuscation, which is not accepted in production; re-enter it in Settings")
+		}
 		data, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, "plain:"))
 		return string(data), err
 	}
@@ -71,5 +89,5 @@ func (s *Server) decryptSecret(stored string) (string, error) {
 		plain, err := gcm.Open(nil, data[:gcm.NonceSize()], data[gcm.NonceSize():], nil)
 		return string(plain), err
 	}
-	return stored, nil // legacy plaintext
+	return stored, nil // legacy plaintext (pre-Phase 5; migrated at startup)
 }

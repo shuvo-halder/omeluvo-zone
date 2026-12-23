@@ -47,7 +47,7 @@ func (s *Server) agentRequest(w http.ResponseWriter, srv store.Server, action st
 // --- file manager ----------------------------------------------------------
 
 func (s *Server) handleFileOp(w http.ResponseWriter, r *http.Request) {
-	user, srv, ok := s.ownedServer(w, r)
+	user, srv, role, ok := s.ownedServerRole(w, r, store.TeamRoleViewer)
 	if !ok {
 		return
 	}
@@ -70,6 +70,12 @@ func (s *Server) handleFileOp(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_op", "Unknown file operation.")
 		return
 	}
+	// Viewers are read-only in the file manager (audit #11).
+	if req.Op != "list" && req.Op != "read" && req.Op != "download" && req.Op != "volumes" {
+		if !requireRole(w, role, store.TeamRoleMember) {
+			return
+		}
+	}
 	data, ok := s.agentRequest(w, srv, "file_op", req, 2*time.Minute)
 	if !ok {
 		return
@@ -90,23 +96,33 @@ func (s *Server) handleFileOp(w http.ResponseWriter, r *http.Request) {
 // handleTerminalWS: browser WS <-> agent terminal session (container exec
 // with TTY). Container shell only; host shell is deferred (docs/PHASE3.md).
 func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
-	if bearerToken(r) == "" && r.URL.Query().Get("token") != "" {
-		r.Header.Set("Authorization", "Bearer "+r.URL.Query().Get("token"))
-	}
-	user, ok := s.authenticate(w, r)
+	// Auth: single-use ?ticket= (purpose "terminal") + Origin allowlist;
+	// session tokens in the URL are rejected (audit #5, see wsticket.go).
+	user, ok := s.authenticateBrowserWS(w, r, wsPurposeTerminal, r.PathValue("id"))
 	if !ok {
 		return
 	}
 	srv, ok := s.store.ServerByID(r.PathValue("id"))
-	if !ok || srv.OwnerID != user.ID {
+	if !ok {
 		writeError(w, http.StatusNotFound, "not_found", "App not found.")
+		return
+	}
+	// Terminal needs member+ (audit #11); ticket issuance enforces the
+	// same, this re-checks in case the role changed after issuance.
+	role, related := s.teamRole(user, srv.OwnerID)
+	if !related {
+		writeError(w, http.StatusNotFound, "not_found", "App not found.")
+		return
+	}
+	if !requireRole(w, role, store.TeamRoleMember) {
 		return
 	}
 	if !s.hub.AgentOnline(srv.NodeID) {
 		writeError(w, http.StatusServiceUnavailable, "agent_offline", "The VPS agent is offline.")
 		return
 	}
-	ws, err := wsUpgrader.Upgrade(w, r, nil)
+	upgrader := s.browserWSUpgrader()
+	ws, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
@@ -303,7 +319,7 @@ func backupScheduleJSON(v store.BackupSchedule) map[string]any {
 }
 
 func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
-	user, srv, ok := s.ownedServer(w, r)
+	user, srv, _, ok := s.ownedServerRole(w, r, store.TeamRoleMember)
 	if !ok {
 		return
 	}
@@ -324,7 +340,7 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b := store.Backup{
-		ID: auth.NewID(), ServerID: srv.ID, OwnerID: user.ID, NodeID: srv.NodeID,
+		ID: auth.NewID(), ServerID: srv.ID, OwnerID: srv.OwnerID, NodeID: srv.NodeID,
 		Name: req.Name, Storage: req.Storage, Status: "pending", CreatedAt: time.Now().UTC(),
 	}
 	if b.Name == "" {
@@ -335,7 +351,8 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(user.ID, "app.backup.create", srv.ID+" "+b.ID)
-	retention := s.planBackupLimit(user)
+	owner, _ := s.store.UserByID(srv.OwnerID)
+	retention := s.planBackupLimit(owner)
 	if r.URL.Query().Get("wait") == "1" {
 		s.runBackup(b, retention)
 		b, _ = s.store.BackupByID(b.ID)
@@ -352,7 +369,7 @@ func (s *Server) ownedBackup(w http.ResponseWriter, r *http.Request) (store.User
 		return user, srv, store.Backup{}, false
 	}
 	b, ok := s.store.BackupByID(r.PathValue("backupId"))
-	if !ok || b.ServerID != srv.ID || b.OwnerID != user.ID {
+	if !ok || b.ServerID != srv.ID {
 		writeError(w, http.StatusNotFound, "not_found", "Backup not found.")
 		return user, srv, store.Backup{}, false
 	}
@@ -364,13 +381,16 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if role, _ := s.teamRole(user, srv.OwnerID); !requireRole(w, role, store.TeamRoleMember) {
+		return
+	}
 	if b.Status != "completed" {
 		writeError(w, http.StatusConflict, "not_completed", "Only a completed backup can be restored.")
 		return
 	}
 	payload := map[string]any{"storage": b.Storage, "path": b.Path}
 	if b.Storage == "s3" {
-		s3, err := s.s3Payload(user.ID)
+		s3, err := s.s3Payload(srv.OwnerID)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "storage_not_configured", err.Error())
 			return
@@ -389,9 +409,12 @@ func (s *Server) handleDeleteBackup(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if role, _ := s.teamRole(user, srv.OwnerID); !requireRole(w, role, store.TeamRoleAdmin) {
+		return
+	}
 	payload := map[string]any{"storage": b.Storage, "path": b.Path}
 	if b.Storage == "s3" {
-		if s3, err := s.s3Payload(user.ID); err == nil {
+		if s3, err := s.s3Payload(srv.OwnerID); err == nil {
 			payload["s3"] = s3
 		}
 	}
@@ -402,30 +425,8 @@ func (s *Server) handleDeleteBackup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
-	user, srv, b, ok := s.ownedBackup(w, r)
-	if !ok {
-		return
-	}
-	payload := map[string]any{"storage": b.Storage, "path": b.Path}
-	if b.Storage == "s3" {
-		s3, err := s.s3Payload(user.ID)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "storage_not_configured", err.Error())
-			return
-		}
-		payload["s3"] = s3
-	}
-	data, ok := s.agentRequest(w, srv, "backup_download", payload, 5*time.Minute)
-	if !ok {
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write(data)
-}
-
 func (s *Server) handleCreateBackupSchedule(w http.ResponseWriter, r *http.Request) {
-	user, srv, ok := s.ownedServer(w, r)
+	user, srv, _, ok := s.ownedServerRole(w, r, store.TeamRoleMember)
 	if !ok {
 		return
 	}
@@ -445,12 +446,13 @@ func (s *Server) handleCreateBackupSchedule(w http.ResponseWriter, r *http.Reque
 	if req.Storage == "" {
 		req.Storage = "local"
 	}
-	limit := s.planBackupLimit(user)
+	owner, _ := s.store.UserByID(srv.OwnerID)
+	limit := s.planBackupLimit(owner)
 	if req.Retention <= 0 || req.Retention > limit {
 		req.Retention = limit
 	}
 	v := store.BackupSchedule{
-		ID: auth.NewID(), ServerID: srv.ID, OwnerID: user.ID, Cron: req.Cron,
+		ID: auth.NewID(), ServerID: srv.ID, OwnerID: srv.OwnerID, Cron: req.Cron,
 		Storage: req.Storage, Retention: req.Retention, Active: true,
 		NextRunAt: &next, CreatedAt: time.Now().UTC(),
 	}
@@ -463,11 +465,11 @@ func (s *Server) handleCreateBackupSchedule(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleDeleteBackupSchedule(w http.ResponseWriter, r *http.Request) {
-	user, _, ok := s.ownedServer(w, r)
+	_, srv, _, ok := s.ownedServerRole(w, r, store.TeamRoleMember)
 	if !ok {
 		return
 	}
-	if err := s.store.DeleteBackupSchedule(r.PathValue("scheduleId"), user.ID); err != nil {
+	if err := s.store.DeleteBackupSchedule(r.PathValue("scheduleId"), srv.OwnerID); err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "Schedule not found.")
 		return
 	}
@@ -506,7 +508,11 @@ func (s *Server) handlePutStorageSettings(w http.ResponseWriter, r *http.Request
 	existing, _ := s.store.StorageSettingsByOwner(user.ID)
 	enc := existing.S3SecretKeyEnc
 	if req.SecretKey != "" {
-		enc = s.encryptSecret(req.SecretKey)
+		var err error
+		if enc, err = s.encryptSecret(req.SecretKey); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "Could not store the secret key.")
+			return
+		}
 	}
 	if req.Region == "" {
 		req.Region = "us-east-1"
@@ -555,7 +561,11 @@ func (s *Server) handlePutAlertSettings(w http.ResponseWriter, r *http.Request) 
 	existing, _ := s.store.AlertSettingsByOwner(user.ID)
 	enc := existing.TelegramBotTokenEnc
 	if req.TelegramBotToken != "" {
-		enc = s.encryptSecret(req.TelegramBotToken)
+		var err error
+		if enc, err = s.encryptSecret(req.TelegramBotToken); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "Could not store the bot token.")
+			return
+		}
 	}
 	enabled := true
 	if req.Enabled != nil {
@@ -755,13 +765,8 @@ func (s *Server) handleAppMetrics(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleVPSMetrics(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.authenticate(w, r)
+	_, node, _, ok := s.accessibleNode(w, r, store.TeamRoleViewer)
 	if !ok {
-		return
-	}
-	node, ok := s.store.NodeByID(r.PathValue("id"))
-	if !ok || node.OwnerID != user.ID {
-		writeError(w, http.StatusNotFound, "not_found", "VPS not found.")
 		return
 	}
 	s.metricsResponse(w, r, node.ID, "")
@@ -806,7 +811,7 @@ func (s *Server) handleListCronJobs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateCronJob(w http.ResponseWriter, r *http.Request) {
-	user, srv, ok := s.ownedServer(w, r)
+	user, srv, _, ok := s.ownedServerRole(w, r, store.TeamRoleMember)
 	if !ok {
 		return
 	}
@@ -836,7 +841,7 @@ func (s *Server) handleCreateCronJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v := store.CronJob{
-		ID: auth.NewID(), ServerID: srv.ID, OwnerID: user.ID, Name: req.Name,
+		ID: auth.NewID(), ServerID: srv.ID, OwnerID: srv.OwnerID, Name: req.Name,
 		Cron: req.Cron, Action: req.Action, Command: req.Command, Active: true,
 		NextRunAt: &next, CreatedAt: time.Now().UTC(),
 	}
@@ -849,11 +854,11 @@ func (s *Server) handleCreateCronJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteCronJob(w http.ResponseWriter, r *http.Request) {
-	user, _, ok := s.ownedServer(w, r)
+	_, srv, _, ok := s.ownedServerRole(w, r, store.TeamRoleMember)
 	if !ok {
 		return
 	}
-	if err := s.store.DeleteCronJob(r.PathValue("jobId"), user.ID); err != nil {
+	if err := s.store.DeleteCronJob(r.PathValue("jobId"), srv.OwnerID); err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "Cron job not found.")
 		return
 	}

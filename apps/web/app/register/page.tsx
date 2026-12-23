@@ -85,7 +85,7 @@ export default function RegisterPage() {
               minLength={10}
               value={password}
               onChange={(event) => setPassword(event.target.value)}
-              placeholder="At least 8 characters"
+              placeholder="10+ characters, letters and numbers"
             />
             <p className="field-hint">Use at least 10 characters with letters and numbers.</p>
           </div>

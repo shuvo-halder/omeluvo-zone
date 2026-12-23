@@ -15,7 +15,7 @@ import {
   deleteBackup,
   deleteBackupSchedule,
   deleteCronJob,
-  downloadBackup,
+  startBackupDownload,
   fileOp,
   formatDateTime,
   listBackups,
@@ -291,7 +291,15 @@ export function TerminalPanel({ appId }: { appId: string }) {
       t.open(hostRef.current);
       fit.fit();
       term = t;
-      ws = new WebSocket(terminalSocketUrl(appId));
+      let url: string;
+      try {
+        url = await terminalSocketUrl(appId);
+      } catch {
+        if (!disposed) setStatus("closed");
+        return;
+      }
+      if (disposed) return;
+      ws = new WebSocket(url);
       setStatus("connecting…");
       ws.onopen = () => {
         ws?.send(JSON.stringify({ type: "resize", cols: t.cols, rows: t.rows }));
@@ -423,8 +431,7 @@ export function BackupsPanel({ appId }: { appId: string }) {
                   </button>
                   <button type="button" className="btn btn-ghost btn-sm" disabled={busy || b.status !== "completed"}
                     onClick={() => void act(async () => {
-                      const res = await downloadBackup(appId, b.id);
-                      saveBase64(res.filename, res.data_b64);
+                      await startBackupDownload(appId, b.id);
                     })}>
                     Download
                   </button>

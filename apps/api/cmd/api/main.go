@@ -25,6 +25,13 @@ import (
 func main() {
 	logger := log.New(os.Stdout, "omeluvo-zone-api ", log.LstdFlags|log.LUTC)
 	cfg := config.Load()
+	// Audit #6: in production, placeholder/missing secrets are fatal
+	// before anything else starts (no in-memory fallback, no plain:
+	// secret obfuscation, no example admin password).
+	if err := cfg.ValidateProduction(); err != nil {
+		logger.Fatalf("%v", err)
+	}
+	logger.Printf("app_env=%s secret_encryption=%s", cfg.AppEnv, cfg.EncryptionMode())
 	var st store.Store
 	if cfg.DatabaseURL != "" {
 		pg, err := store.OpenPostgres(cfg.DatabaseURL, logger)
@@ -130,12 +137,16 @@ func seedAdmin(cfg config.Config, st store.Store, logger *log.Logger) error {
 	if err != nil {
 		return err
 	}
+	name := cfg.AdminName
+	if name == "" {
+		name = strings.SplitN(cfg.AdminEmail, "@", 2)[0]
+	}
 	now := time.Now().UTC()
 	admin := store.User{
 		EmailVerifiedAt: &now,
 		ID:              auth.NewID(),
 		Email:           cfg.AdminEmail,
-		Name:            strings.SplitN(cfg.AdminEmail, "@", 2)[0],
+		Name:            name,
 		PasswordHash:    hash,
 		Role:            store.RoleAdmin,
 		PlanSlug:        "team",

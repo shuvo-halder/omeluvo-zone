@@ -23,7 +23,7 @@ export default function AdminPaymentsPage() {
   return (
     <>
       <div className="page-head"><h1>Payments</h1>
-        <p>Invoices and payments. Mark-paid confirms a manual payment; refund records one done outside the panel.</p></div>
+        <p>Invoices and payments. Mark-paid confirms a manual payment. Refund calls the gateway refund API where supported (Stripe/bKash); other gateways are recorded as manual-only and you must move the money outside the panel.</p></div>
       {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
       <section className="card"><h2>Invoices</h2>
         {invoices.length === 0 ? <p className="muted">No invoices yet.</p> : (
@@ -58,11 +58,15 @@ export default function AdminPaymentsPage() {
                 <td className="mono">{p.invoice_number}</td><td className="mono">{p.owner_email}</td>
                 <td>{p.gateway}</td><td>{formatMoney(p.amount_minor, p.currency)}</td>
                 <td><span className="badge">{p.status}</span></td><td>{formatDateTime(p.created_at)}</td>
-                <td>{p.status === "paid" ? (
+                <td>{p.refund_status ? <span className="badge badge-muted">{p.refund_status}</span> : null}{" "}
+                {p.status === "paid" || p.status === "partially_refunded" ? (
                   <button type="button" className="btn btn-ghost btn-sm" onClick={() => {
-                    const note = window.prompt("Refund note (money moved outside panel):", "") ?? "";
-                    void act(() => adminRefundRecord(p.id, note));
-                  }}>Record refund</button>) : null}</td>
+                    const note = window.prompt(`Refund note (gateway refund via ${p.gateway} where supported, otherwise manual record):`, "") ?? "";
+                    void act(async () => {
+                      const res = await adminRefundRecord(p.id, note);
+                      if (res.warning) window.alert(res.warning);
+                    });
+                  }}>Refund</button>) : null}</td>
               </tr>))}
             </tbody></table></div>)}
       </section>

@@ -25,11 +25,15 @@ type fakeDaemon struct {
 	containers map[string]bool           // name -> running
 	networks   map[string]bool
 	volumeRoot string // host dir returned as volume mountpoints (Phase 3)
+	health     string // health status reported by inspect (audit #13)
+	builds     []string
+	buildTar   []byte
 }
 
 func newFakeDaemon(t *testing.T) (*fakeDaemon, *docker.Client) {
 	t.Helper()
 	f := &fakeDaemon{
+		health:  "healthy",
 		creates: map[string]map[string]any{}, containers: map[string]bool{},
 		networks: map[string]bool{},
 	}
@@ -125,8 +129,12 @@ func newFakeDaemon(t *testing.T) (*fakeDaemon, *docker.Client) {
 			if running {
 				status = "running"
 			}
+			f.mu.Lock()
+			health := f.health
+			f.mu.Unlock()
 			io.WriteString(w, `{"Id":"id-`+name+`","State":{"Status":"`+status+`","Running":`+
-				map[bool]string{true: "true", false: "false"}[running]+`}}`)
+				map[bool]string{true: "true", false: "false"}[running]+
+				`,"Health":{"Status":"`+health+`"}},"NetworkSettings":{"Networks":{"oz-net":{"IPAddress":"172.20.0.2"}}}}`)
 		case "logs":
 			// Immediate EOF: log stream ends, status re-emitted.
 		case "stats":
@@ -150,6 +158,15 @@ func newFakeDaemon(t *testing.T) (*fakeDaemon, *docker.Client) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/build", func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		body, _ := io.ReadAll(r.Body)
+		f.mu.Lock()
+		f.builds = append(f.builds, r.URL.Query().Get("t"))
+		f.buildTar = body
+		f.mu.Unlock()
+		io.WriteString(w, "{\"stream\":\"Step 1/5 : FROM node:20-alpine\\n\"}\n{\"stream\":\"Successfully built abc123\\n\"}\n")
 	})
 	mux.HandleFunc("/containers/json", func(w http.ResponseWriter, r *http.Request) {
 		record(r)

@@ -78,6 +78,12 @@ export default function AppsPage() {
   const [customImage, setCustomImage] = useState("");
   const [containerPort, setContainerPort] = useState(80);
   const [customRows, setCustomRows] = useState<EnvRow[]>([]);
+  // Git deploy config (Node.js apps, audit #13).
+  const [gitRepo, setGitRepo] = useState("");
+  const [gitBranch, setGitBranch] = useState("main");
+  const [gitBuild, setGitBuild] = useState("");
+  const [gitStart, setGitStart] = useState("npm start");
+  const [gitPort, setGitPort] = useState(3000);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<ApiError | null>(null);
   const [created, setCreated] = useState<CreateAppResponse | null>(null);
@@ -165,6 +171,15 @@ export default function AppsPage() {
       }
       if (wizard.template.category === "database" && publicPort) {
         input.public_port = true;
+      }
+      if (wizard.template.slug === "node-app") {
+        input.git = {
+          repo_url: gitRepo.trim(),
+          branch: gitBranch.trim() || "main",
+          build_command: gitBuild.trim(),
+          start_command: gitStart.trim(),
+          port: gitPort,
+        };
       }
       const env: Record<string, string> = {};
       for (const [key, value] of Object.entries(envValues)) {
@@ -447,6 +462,48 @@ export default function AppsPage() {
                 ) : null}
               </div>
 
+              {wizardTemplate?.slug === "node-app" ? (
+                <fieldset className="env-fieldset">
+                  <legend>Git deploy</legend>
+                  <p className="field-hint">
+                    Your public git repository is cloned on your VPS and
+                    built with Docker (a Dockerfile in the repo is used if
+                    present, otherwise one is generated for Node 20).
+                    Private repositories are not supported yet.
+                  </p>
+                  <div className="form-grid">
+                    <div className="field">
+                      <label htmlFor="git-repo">Repository URL (https)</label>
+                      <input id="git-repo" className="input mono" value={gitRepo}
+                        onChange={(e) => setGitRepo(e.target.value)}
+                        placeholder="https://github.com/you/your-app.git" required />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="git-branch">Branch</label>
+                      <input id="git-branch" className="input mono" value={gitBranch}
+                        onChange={(e) => setGitBranch(e.target.value)} />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="git-build">Build command (optional)</label>
+                      <input id="git-build" className="input mono" value={gitBuild}
+                        onChange={(e) => setGitBuild(e.target.value)}
+                        placeholder="npm run build" />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="git-start">Start command</label>
+                      <input id="git-start" className="input mono" value={gitStart}
+                        onChange={(e) => setGitStart(e.target.value)} />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="git-port">App port</label>
+                      <input id="git-port" className="input mono" type="number" min={1} max={65535}
+                        value={gitPort} onChange={(e) => setGitPort(Number(e.target.value))} />
+                      <p className="field-hint">Your app must listen on $PORT.</p>
+                    </div>
+                  </div>
+                </fieldset>
+              ) : null}
+
               {wizardTemplate?.category === "database" || wizard?.kind === "custom" ? (
                 <label className="toggle-row">
                   <input
@@ -517,7 +574,8 @@ export default function AppsPage() {
                     creating ||
                     !name.trim() ||
                     !nodeId ||
-                    (wizard?.kind === "custom" && !customImage.trim())
+                    (wizard?.kind === "custom" && !customImage.trim()) ||
+                    (wizardTemplate?.slug === "node-app" && !gitRepo.trim())
                   }
                 >
                   {creating ? "Deploying…" : "Deploy app"}

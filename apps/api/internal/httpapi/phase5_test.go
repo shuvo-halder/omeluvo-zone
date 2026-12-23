@@ -243,7 +243,10 @@ func TestSessionsListAndRevoke(t *testing.T) {
 
 func TestAppSecretsEncryptedAndPlaintextMigration(t *testing.T) {
 	s, _ := phase5Server(t, func(cfg *config.Config) { cfg.SecretEncryptionKey = "test-key" })
-	enc := s.encryptSecretsMap(map[string]string{"db_password": "hunter2-secret"})
+	enc, err := s.encryptSecretsMap(map[string]string{"db_password": "hunter2-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.HasPrefix(enc["db_password"], "enc:v1:") || strings.Contains(enc["db_password"], "hunter2") {
 		t.Fatalf("secret not encrypted: %v", enc)
 	}

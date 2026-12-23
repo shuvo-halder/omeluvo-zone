@@ -28,7 +28,7 @@ fmt: ## Format Go code in apps/api and apps/agent
 	cd apps/api && gofmt -w .
 	cd apps/agent && gofmt -w .
 
-compose-up: ## Build and start the full stack (postgres, redis, api, web)
+compose-up: ## Build and start the full stack (postgres, api, web)
 	docker compose up --build
 
 compose-down: ## Stop the stack (volumes are kept; use `docker compose down -v` to wipe data)

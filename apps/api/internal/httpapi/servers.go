@@ -18,6 +18,22 @@ import (
 	"github.com/omeluvo-zone/api/internal/store"
 )
 
+type gitConfigJSON struct {
+	RepoURL      string `json:"repo_url"`
+	Branch       string `json:"branch"`
+	BuildCommand string `json:"build_command"`
+	StartCommand string `json:"start_command"`
+	Port         int    `json:"port"`
+}
+
+type serviceJSON struct {
+	Name          string   `json:"name"`
+	Image         string   `json:"image"`
+	Main          bool     `json:"main"`
+	ContainerPort int      `json:"container_port,omitempty"`
+	DependsOn     []string `json:"depends_on,omitempty"`
+}
+
 type domainJSON struct {
 	Hostname  string `json:"hostname"`
 	Status    string `json:"status"`
@@ -43,8 +59,31 @@ type serverJSON struct {
 	Protocol     string            `json:"protocol"`
 	Domains      []domainJSON      `json:"domains"`
 	Env          map[string]string `json:"env"`
-	CreatedAt    string            `json:"created_at"`
-	UpdatedAt    string            `json:"updated_at"`
+	OwnerID      string            `json:"owner_id"`
+	// Shared/Role (audit #11): set when the caller is a team member of
+	// the owner account; Role is the caller's role (owner|admin|member|viewer).
+	Shared    bool   `json:"shared"`
+	Role      string `json:"role"`
+	// Git deploy (audit #13) + degraded reason.
+	StatusReason string           `json:"status_reason,omitempty"`
+	Git          *gitConfigJSON   `json:"git,omitempty"`
+	Services     []serviceJSON    `json:"services"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+// toServerJSONFor renders an app for actor, marking shared team access
+// and redacting env values for viewers.
+func (s *Server) toServerJSONFor(actor store.User, srv store.Server) serverJSON {
+	out := s.toServerJSON(srv)
+	if role, ok := s.teamRole(actor, srv.OwnerID); ok {
+		out.Role = role
+		out.Shared = role != store.TeamRoleOwner
+		if role == store.TeamRoleViewer {
+			out.Env = map[string]string{}
+		}
+	}
+	return out
 }
 
 func (s *Server) toServerJSON(srv store.Server) serverJSON {
@@ -53,7 +92,8 @@ func (s *Server) toServerJSON(srv store.Server) serverJSON {
 		TemplateID: srv.TemplateID, TemplateSlug: srv.TemplateSlug,
 		ContainerID: srv.ContainerID, MemoryMB: srv.MemoryMB, CPULimit: srv.CPULimit,
 		DiskMB: srv.DiskMB, Port: srv.Port, PublicPort: srv.PublicPort, Protocol: srv.Protocol,
-		Domains: []domainJSON{}, Env: srv.Env,
+		Domains: []domainJSON{}, Env: srv.Env, OwnerID: srv.OwnerID, Role: store.TeamRoleOwner,
+		StatusReason: srv.StatusReason, Services: []serviceJSON{},
 		CreatedAt: srv.CreatedAt.UTC().Format(time.RFC3339),
 		UpdatedAt: srv.UpdatedAt.UTC().Format(time.RFC3339),
 	}
@@ -66,6 +106,14 @@ func (s *Server) toServerJSON(srv store.Server) serverJSON {
 	}
 	if tpl, ok := s.store.TemplateByID(srv.TemplateID); ok {
 		out.Category = tpl.Category
+	}
+	if srv.GitRepoURL != "" {
+		out.Git = &gitConfigJSON{RepoURL: srv.GitRepoURL, Branch: srv.GitBranch,
+			BuildCommand: srv.GitBuildCommand, StartCommand: srv.GitStartCommand, Port: srv.GitPort}
+	}
+	for _, svc := range srv.Stack.Services {
+		out.Services = append(out.Services, serviceJSON{Name: svc.Name, Image: svc.Image,
+			Main: svc.Main, ContainerPort: svc.ContainerPort, DependsOn: svc.DependsOn})
 	}
 	for _, d := range s.store.ListDomainsByServer(srv.ID) {
 		out.Domains = append(out.Domains, domainJSON{
@@ -165,6 +213,8 @@ type createServerRequest struct {
 	MemoryMB      int               `json:"memory_mb"`
 	CPULimit      int               `json:"cpu_limit"`
 	Env           map[string]string `json:"env"`
+	// Git deploy config (audit #13; required for node-app).
+	Git *gitConfigRequest `json:"git"`
 }
 
 func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
@@ -185,18 +235,34 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 			"App name must be 1-64 chars: letters, numbers, space, _ . -")
 		return
 	}
-	plan, found := s.store.PlanBySlug(user.PlanSlug)
-	if !found {
-		plan, _ = s.store.PlanBySlug("free")
-	}
-	if s.store.CountServersByOwner(user.ID) >= plan.ServerLimit {
-		writeError(w, http.StatusForbidden, "plan_limit_exceeded",
-			fmt.Sprintf("Your %s plan allows %d app(s). Upgrade to create more.", plan.Name, plan.ServerLimit))
+	node, ok := s.store.NodeByID(strings.TrimSpace(req.NodeID))
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "VPS not found.")
 		return
 	}
-	node, ok := s.store.NodeByID(strings.TrimSpace(req.NodeID))
-	if !ok || node.OwnerID != user.ID {
+	// Creating an app on a shared VPS needs admin on the owner's
+	// account (audit #11); the app counts against the OWNER's plan.
+	role, related := s.teamRole(user, node.OwnerID)
+	if !related {
 		writeError(w, http.StatusNotFound, "not_found", "VPS not found.")
+		return
+	}
+	if !requireRole(w, role, store.TeamRoleAdmin) {
+		return
+	}
+	owner, found := s.store.UserByID(node.OwnerID)
+	if !found {
+		writeError(w, http.StatusNotFound, "not_found", "VPS not found.")
+		return
+	}
+	if owner.Suspended() && owner.ID != user.ID {
+		writeError(w, http.StatusForbidden, "account_suspended", "The owner's account is suspended.")
+		return
+	}
+	plan := s.planFor(owner)
+	if s.store.CountServersByOwner(owner.ID) >= plan.ServerLimit {
+		writeError(w, http.StatusForbidden, "plan_limit_exceeded",
+			fmt.Sprintf("The %s plan allows %d app(s). Upgrade to create more.", plan.Name, plan.ServerLimit))
 		return
 	}
 	if node.Status != store.NodeStatusOnline || !s.hub.AgentOnline(node.ID) {
@@ -248,6 +314,24 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 			Name: "app", Image: customImage, Main: true, ContainerPort: containerPort,
 			Volumes: []store.VolumeDef{{Name: "app-data", Mount: "/data"}},
 		}}}
+	}
+
+	// Node.js git deploy (audit #13): repo config required, stack is
+	// the git-built image. Public repos only in v1.
+	var gitCfg *gitConfigRequest
+	if tpl.Slug == "node-app" && customImage == "" {
+		if req.Git == nil {
+			writeError(w, http.StatusBadRequest, "validation_error",
+				"Node.js apps deploy from git: provide git.repo_url (public https repo), branch, build/start commands and port.")
+			return
+		}
+		validated, errMsg := validateGitConfig(*req.Git)
+		if errMsg != "" {
+			writeError(w, http.StatusBadRequest, "validation_error", errMsg)
+			return
+		}
+		gitCfg = &validated
+		containerPort = gitCfg.Port
 	}
 
 	memoryMB := req.MemoryMB
@@ -324,16 +408,38 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	encSecrets, err := s.encryptSecretsMap(secrets)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Could not store app secrets.")
+		return
+	}
 	now := time.Now().UTC()
+	serverID := auth.NewID()
+	if gitCfg != nil {
+		stack = gitStack(serverID, *gitCfg)
+		env["PORT"] = fmt.Sprintf("%d", gitCfg.Port)
+	}
 	srv := store.Server{
-		ID: auth.NewID(), OwnerID: user.ID, NodeID: node.ID,
+		ID: serverID, OwnerID: owner.ID, NodeID: node.ID,
 		TemplateID: tpl.ID, TemplateSlug: tpl.Slug, Name: name,
 		Status: store.ServerStatusInstalling, MemoryMB: memoryMB,
 		CPULimit: cpuLimit, DiskMB: 10240, Port: port, PublicPort: publicPort,
-		Protocol: "tcp", Env: env, Stack: stack, Secrets: s.encryptSecretsMap(secrets),
+		Protocol: "tcp", Env: env, Stack: stack, Secrets: encSecrets,
 		CreatedAt: now, UpdatedAt: now,
 	}
-	if err := s.store.CreateServer(srv); err != nil {
+	if gitCfg != nil {
+		srv.GitRepoURL, srv.GitBranch = gitCfg.RepoURL, gitCfg.Branch
+		srv.GitBuildCommand, srv.GitStartCommand, srv.GitPort = gitCfg.BuildCommand, gitCfg.StartCommand, gitCfg.Port
+	}
+	// Atomic count+create in the store: the early limit check above is
+	// for a fast, clear error; this one cannot be raced by concurrent
+	// creates (audit issue #3).
+	if err := s.store.CreateServerWithinLimit(srv, plan.ServerLimit); err != nil {
+		if errors.Is(err, store.ErrPlanLimitExceeded) {
+			writeError(w, http.StatusForbidden, "plan_limit_exceeded",
+				fmt.Sprintf("Your %s plan allows %d app(s). Upgrade to create more.", plan.Name, plan.ServerLimit))
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "internal_error", "Could not create app.")
 		return
 	}
@@ -354,6 +460,16 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.audit(user.ID, "server.create", srv.ID+" "+name+" node="+node.ID+" template="+tpl.Slug)
+	if gitCfg != nil {
+		dep := s.startDeployment(user, srv)
+		resp := map[string]any{"server": s.toServerJSONFor(user, srv), "app": s.toServerJSONFor(user, srv),
+			"deployment": deploymentJSON(dep)}
+		if domain != "" {
+			resp["dns"] = dnsGuidance(domain, node)
+		}
+		writeJSON(w, http.StatusCreated, resp)
+		return
+	}
 	if !s.hub.SendCommand(node.ID, AgentCommand{Action: "create", Server: s.specFor(srv)}) {
 		_ = s.store.UpdateServerState(srv.ID, store.ServerStatusError, "")
 		writeError(w, http.StatusServiceUnavailable, "node_offline",
@@ -365,7 +481,7 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		s.audit(user.ID, "domain.attach", srv.ID+" "+domain)
 	}
 
-	resp := map[string]any{"server": s.toServerJSON(srv), "app": s.toServerJSON(srv)}
+	resp := map[string]any{"server": s.toServerJSONFor(user, srv), "app": s.toServerJSONFor(user, srv)}
 	plainSrv := srv
 	plainSrv.Secrets = secrets // shown once, never stored in plaintext
 	if creds := credentialsOnce(tpl, plainSrv, node); len(creds) > 0 {
@@ -433,17 +549,17 @@ func dnsGuidance(domain string, node store.Node) map[string]any {
 	}
 }
 
+// ownedServer resolves an app the caller owns or shares via team
+// membership (viewer+; audit #11). Mutating handlers additionally call
+// requireRole with their minimum. Non-members get 404.
 func (s *Server) ownedServer(w http.ResponseWriter, r *http.Request) (store.User, store.Server, bool) {
-	user, ok := s.authenticate(w, r)
-	if !ok {
-		return store.User{}, store.Server{}, false
-	}
-	srv, ok := s.store.ServerByID(r.PathValue("id"))
-	if !ok || srv.OwnerID != user.ID {
-		writeError(w, http.StatusNotFound, "not_found", "App not found.")
-		return store.User{}, store.Server{}, false
-	}
-	return user, srv, true
+	user, srv, _, ok := s.accessibleServer(w, r, store.TeamRoleViewer)
+	return user, srv, ok
+}
+
+// ownedServerRole is ownedServer plus the caller's team role.
+func (s *Server) ownedServerRole(w http.ResponseWriter, r *http.Request, minRole string) (store.User, store.Server, string, bool) {
+	return s.accessibleServer(w, r, minRole)
 }
 
 func (s *Server) handleListServersV1(w http.ResponseWriter, r *http.Request) {
@@ -452,19 +568,23 @@ func (s *Server) handleListServersV1(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	servers := s.store.ListServersByOwner(user.ID)
+	// Shared apps from accounts the caller is a team member of (#11).
+	for _, m := range s.store.TeamMemberships(user.ID) {
+		servers = append(servers, s.store.ListServersByOwner(m.OwnerID)...)
+	}
 	out := make([]serverJSON, 0, len(servers))
 	for _, srv := range servers {
-		out = append(out, s.toServerJSON(srv))
+		out = append(out, s.toServerJSONFor(user, srv))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"servers": out, "apps": out})
 }
 
 func (s *Server) handleGetServer(w http.ResponseWriter, r *http.Request) {
-	_, srv, ok := s.ownedServer(w, r)
+	user, srv, ok := s.ownedServer(w, r)
 	if !ok {
 		return
 	}
-	app := s.toServerJSON(srv)
+	app := s.toServerJSONFor(user, srv)
 	writeJSON(w, http.StatusOK, map[string]any{"server": app, "app": app})
 }
 
@@ -473,7 +593,7 @@ type powerRequest struct {
 }
 
 func (s *Server) handleServerPower(w http.ResponseWriter, r *http.Request) {
-	user, srv, ok := s.ownedServer(w, r)
+	user, srv, _, ok := s.ownedServerRole(w, r, store.TeamRoleMember)
 	if !ok {
 		return
 	}
@@ -498,12 +618,12 @@ func (s *Server) handleServerPower(w http.ResponseWriter, r *http.Request) {
 	_ = s.store.UpdateServerState(srv.ID, next, "")
 	s.audit(user.ID, "server.power."+action, srv.ID+" "+srv.Name)
 	srv.Status = next
-	app := s.toServerJSON(srv)
+	app := s.toServerJSONFor(user, srv)
 	writeJSON(w, http.StatusAccepted, map[string]any{"server": app, "app": app})
 }
 
 func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
-	user, srv, ok := s.ownedServer(w, r)
+	user, srv, _, ok := s.ownedServerRole(w, r, store.TeamRoleAdmin)
 	if !ok {
 		return
 	}
@@ -545,7 +665,7 @@ type domainRequest struct {
 }
 
 func (s *Server) handleAttachDomain(w http.ResponseWriter, r *http.Request) {
-	user, srv, ok := s.ownedServer(w, r)
+	user, srv, _, ok := s.ownedServerRole(w, r, store.TeamRoleMember)
 	if !ok {
 		return
 	}
@@ -592,14 +712,14 @@ func (s *Server) handleAttachDomain(w http.ResponseWriter, r *http.Request) {
 	s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "create", Server: s.specFor(srv)})
 	s.syncProxy(srv.NodeID, srv.ID)
 	node, _ := s.store.NodeByID(srv.NodeID)
-	app := s.toServerJSON(srv)
+	app := s.toServerJSONFor(user, srv)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"server": app, "app": app, "dns": dnsGuidance(hostname, node),
 	})
 }
 
 func (s *Server) handleDetachDomain(w http.ResponseWriter, r *http.Request) {
-	user, srv, ok := s.ownedServer(w, r)
+	user, srv, _, ok := s.ownedServerRole(w, r, store.TeamRoleMember)
 	if !ok {
 		return
 	}
@@ -616,7 +736,7 @@ func (s *Server) handleDetachDomain(w http.ResponseWriter, r *http.Request) {
 	if s.hub.AgentOnline(srv.NodeID) {
 		s.syncProxy(srv.NodeID, srv.ID)
 	}
-	app := s.toServerJSON(srv)
+	app := s.toServerJSONFor(user, srv)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "server": app, "app": app})
 }
 
@@ -627,7 +747,7 @@ type envRequest struct {
 }
 
 func (s *Server) handleUpdateEnv(w http.ResponseWriter, r *http.Request) {
-	user, srv, ok := s.ownedServer(w, r)
+	user, srv, _, ok := s.ownedServerRole(w, r, store.TeamRoleMember)
 	if !ok {
 		return
 	}
@@ -671,7 +791,7 @@ func (s *Server) handleUpdateEnv(w http.ResponseWriter, r *http.Request) {
 			srv.Status = store.ServerStatusStarting
 		}
 	}
-	app := s.toServerJSON(srv)
+	app := s.toServerJSONFor(user, srv)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"server": app, "app": app, "applied": applied,
 		"note": "Env vars apply on recreate; if the VPS is offline they apply on next start.",
@@ -683,7 +803,7 @@ type publicPortRequest struct {
 }
 
 func (s *Server) handlePublicPort(w http.ResponseWriter, r *http.Request) {
-	user, srv, ok := s.ownedServer(w, r)
+	user, srv, _, ok := s.ownedServerRole(w, r, store.TeamRoleMember)
 	if !ok {
 		return
 	}
@@ -717,6 +837,6 @@ func (s *Server) handlePublicPort(w http.ResponseWriter, r *http.Request) {
 	if s.hub.AgentOnline(srv.NodeID) {
 		applied = s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "create", Server: s.specFor(srv)})
 	}
-	app := s.toServerJSON(srv)
+	app := s.toServerJSONFor(user, srv)
 	writeJSON(w, http.StatusOK, map[string]any{"server": app, "app": app, "applied": applied})
 }

@@ -3,6 +3,7 @@
 import { useAuth } from "@/lib/auth-context";
 import SettingsPhase3 from "@/components/SettingsPhase3";
 import SecuritySettings from "@/components/SecuritySettings";
+import TeamSettings from "@/components/TeamSettings";
 
 export default function SettingsPage() {
   const { user, plan } = useAuth();
@@ -45,6 +46,8 @@ export default function SettingsPage() {
       </section>
 
       <SecuritySettings />
+
+      <TeamSettings />
 
       <section className="card">
         <h2>

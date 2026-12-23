@@ -41,7 +41,7 @@ type Mock struct{ cfg config.Config }
 func (g *Mock) Name() string     { return "mock" }
 func (g *Mock) Currency() string { return "" }
 func (g *Mock) Configured() bool {
-	return g.cfg.BillingMockEnabled && g.cfg.AppEnv != "production"
+	return g.cfg.BillingMockEnabled && !g.cfg.IsProduction()
 }
 
 func (g *Mock) CreateCheckout(ctx context.Context, req CheckoutRequest) (CheckoutResult, error) {

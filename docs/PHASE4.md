@@ -143,10 +143,27 @@ secrets are never shown in the admin UI (masked status only).
   Stripe BD eligibility are owner tasks (above).
 - Nagad adapter follows the documented shape but is unverified against
   Nagad sandbox; expect small fixes once credentials exist.
-- Refunds are records only (no gateway refund API calls yet); no
-  proration, coupons, taxes/VAT, or dunning emails.
-- Renewal is invoice + manual re-checkout (no stored-card auto-charge);
-  Stripe is one-off Checkout per period, not a Stripe Subscription.
+- Refunds (audit #9): admin refund calls the gateway API for Stripe
+  (`POST /v1/refunds` on the captured payment_intent/charge) and bKash
+  (tokenized refund endpoint with paymentID+trxID — implemented from
+  the documented shape, **unverified against the real bKash sandbox**).
+  Nagad/manual/mock and payments recorded before the refund reference
+  was captured are labelled manual-only: the panel records the refund,
+  the admin moves the money outside it, and the API/UI say so.
+  Partial refunds supported; gateway failure leaves the payment paid
+  and retryable. No proration or coupons.
+- VAT (audit #9): `VAT_RATE` percent (default 0) is added on top of
+  plan prices at invoice creation; invoices carry
+  subtotal/tax/total + rate. Existing invoices are never repriced.
+- Dunning emails (audit #9): renewal reminder 3 days before period
+  end, grace-started, and downgrade warning 2 days before grace ends,
+  deduped per subscription+stage+period (`billing_reminders`).
+  SMTP-gated; dev-logged when SMTP is unset.
+- **Auto-charge decision:** renewal stays invoice + manual
+  re-checkout for now (no stored-card auto-charge). Stripe is one-off
+  Checkout per period, not a Stripe Subscription; bKash recurring is
+  likewise future work. The dunning emails above are the mitigation
+  until a gateway with working recurring billing is live.
 - Real Docker/Caddy/SSL/app boots remain unverified (no Docker in the dev
   VM) — first real VPS run is still the acceptance gate from Phases 1–3.
 - `install-agent.sh` is still not served; generated app secrets are still

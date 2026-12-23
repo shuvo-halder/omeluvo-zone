@@ -12,6 +12,7 @@ import type { CredentialsOnce, DnsGuidance } from "@/lib/api";
 export function statusBadgeClass(status: string): string {
   if (status === "online" || status === "running") return "badge badge-online";
   if (status === "error") return "badge badge-error";
+  if (status === "degraded") return "badge badge-pending";
   if (status === "offline" || status === "stopped") return "badge badge-muted";
   return "badge badge-pending";
 }

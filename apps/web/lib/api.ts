@@ -99,6 +99,21 @@ export interface PanelNode {
   capacity: NodeCapacity | null;
   last_heartbeat_at: string | null;
   created_at: string;
+  /** Owner revoked the agent token; agent cannot connect (audit #8). */
+  agent_token_revoked?: boolean;
+  /** Team sharing (audit #11): shared VPS + caller's role. */
+  owner_id?: string;
+  shared?: boolean;
+  role?: TeamRole;
+  host_tools_enabled?: boolean;
+}
+
+export interface RotateAgentTokenResponse {
+  node_id: string;
+  /** New agent token, shown exactly once. Old token already invalid. */
+  agent_token: string;
+  disconnected: boolean;
+  instructions: string;
 }
 
 export interface NodesResponse {
@@ -114,7 +129,7 @@ export interface JoinTokenResponse {
 
 export type ServerStatus =
   | "installing" | "starting" | "online" | "stopping" | "offline" | "error"
-  | (string & {});
+  | (string & {}) | "degraded";
 
 export interface PanelServer {
   id: string;
@@ -208,6 +223,12 @@ export interface PanelApp {
   public_port?: number | null;
   domains: AppDomain[];
   env: Record<string, string>;
+  owner_id?: string;
+  shared?: boolean;
+  role?: TeamRole;
+  status_reason?: string;
+  git?: GitConfig | null;
+  services?: AppService[];
   created_at: string;
   updated_at?: string;
 }
@@ -236,6 +257,36 @@ export interface DnsGuidance {
   note?: string;
 }
 
+export interface GitConfig {
+  repo_url: string;
+  branch: string;
+  build_command: string;
+  start_command: string;
+  port: number;
+}
+
+export interface AppService {
+  name: string;
+  image: string;
+  main: boolean;
+  status?: string;
+  health?: string;
+  ready?: boolean;
+  container_port?: number;
+  depends_on?: string[];
+  stats?: { cpu_percent?: number; memory_mb?: number; memory_limit_mb?: number } | null;
+}
+
+export interface Deployment {
+  id: string;
+  status: "running" | "succeeded" | "failed";
+  commit?: string;
+  log?: string;
+  error?: string;
+  started_at: string;
+  finished_at?: string;
+}
+
 export interface CreateAppInput {
   name: string;
   node_id: string;
@@ -247,6 +298,7 @@ export interface CreateAppInput {
   public_port?: boolean;
   memory_mb?: number;
   env?: Record<string, string>;
+  git?: GitConfig;
 }
 
 export interface CreateAppResponse {
@@ -508,6 +560,28 @@ export function nodes(): Promise<NodesResponse> {
   return apiFetch<NodesResponse>("/api/v1/nodes");
 }
 
+/** Rotate a VPS agent token: old token dies immediately, live agent
+ *  connection is dropped, new token is returned once. */
+export function rotateAgentToken(
+  nodeId: string,
+): Promise<RotateAgentTokenResponse> {
+  return apiFetch<RotateAgentTokenResponse>(
+    `/api/v1/nodes/${nodeId}/agent-token/rotate`,
+    { method: "POST", body: {} },
+  );
+}
+
+/** Revoke a VPS agent token: agent is disconnected and blocked until
+ *  the token is rotated or the VPS re-joins. */
+export function revokeAgentToken(
+  nodeId: string,
+): Promise<{ ok: boolean; revoked: boolean; instructions: string }> {
+  return apiFetch(`/api/v1/nodes/${nodeId}/agent-token/revoke`, {
+    method: "POST",
+    body: {},
+  });
+}
+
 export function createJoinToken(name: string): Promise<JoinTokenResponse> {
   return apiFetch<JoinTokenResponse>("/api/v1/nodes/join-token", {
     method: "POST",
@@ -560,11 +634,29 @@ export function serverStats(
   return apiFetch(`/api/v1/servers/${id}/stats`);
 }
 
-/** WebSocket URL for the live console (token via query: browsers cannot set WS headers). */
-export function consoleSocketUrl(id: string): string {
+/**
+ * Fetch a short-lived (60s), single-use WebSocket ticket. Browsers
+ * cannot set WS headers, and the session token must never travel in a
+ * socket URL (it would leak into logs/history) — only this ticket,
+ * bound to one purpose + server, goes in the query string. Fetch a
+ * fresh ticket for every (re)connect; tickets cannot be reused.
+ */
+export async function fetchWsTicket(
+  purpose: "console" | "terminal",
+  serverId: string,
+): Promise<string> {
+  const { ticket } = await apiFetch<{ ticket: string }>("/api/v1/ws-ticket", {
+    method: "POST",
+    body: { purpose, server_id: serverId },
+  });
+  return ticket;
+}
+
+/** WebSocket URL for the live console (single-use ticket, see fetchWsTicket). */
+export async function consoleSocketUrl(id: string): Promise<string> {
   const base = API_BASE_URL.replace(/^http/, "ws");
-  const token = getToken();
-  return `${base}/api/v1/servers/${id}/console${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+  const ticket = await fetchWsTicket("console", id);
+  return `${base}/api/v1/servers/${id}/console?ticket=${encodeURIComponent(ticket)}`;
 }
 
 /* Phase 2 endpoints ------------------------------------------------- */
@@ -610,11 +702,11 @@ export function appStats(
   return apiFetch(`/api/v1/apps/${id}/stats`);
 }
 
-/** WebSocket URL for an app's live logs console (same pattern as servers). */
-export function appConsoleSocketUrl(id: string): string {
+/** WebSocket URL for an app's live logs console (single-use ticket). */
+export async function appConsoleSocketUrl(id: string): Promise<string> {
   const base = API_BASE_URL.replace(/^http/, "ws");
-  const token = getToken();
-  return `${base}/api/v1/apps/${id}/console${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+  const ticket = await fetchWsTicket("console", id);
+  return `${base}/api/v1/apps/${id}/console?ticket=${encodeURIComponent(ticket)}`;
 }
 
 export function addAppDomain(
@@ -696,7 +788,11 @@ export interface Invoice {
   user_id: string;
   plan_slug: string;
   description: string;
+  /** Invoice total (subtotal + VAT). */
   amount_minor: number;
+  subtotal_minor?: number;
+  tax_minor?: number;
+  tax_rate_percent?: number;
   currency: string;
   status: string;
   gateway: string;
@@ -717,7 +813,25 @@ export interface Payment {
   status: string;
   gateway_txn_id: string;
   reference: string;
+  refund_status?: string;
+  refund_gateway_ref?: string;
+  refund_amount_minor?: number;
+  refunded_at?: string | null;
   created_at: string;
+}
+
+export interface RefundResponse {
+  payment: Payment;
+  refund: {
+    mode: "gateway" | "manual";
+    status: string;
+    gateway_ref: string;
+    amount_minor: number;
+    currency: string;
+    manual_reason?: string;
+  };
+  warning?: string;
+  already_refunded?: boolean;
 }
 
 export interface BillingResponse {
@@ -910,7 +1024,9 @@ export function adminPayments(): Promise<{ payments: Payment[] }> {
   return apiFetch("/api/v1/admin/payments");
 }
 
-export function adminRefundRecord(id: string, note: string): Promise<{ payment: Payment }> {
+/** Refund a payment: gateway API where supported (Stripe/bKash),
+ *  otherwise a labelled manual record (warning in the response). */
+export function adminRefundRecord(id: string, note: string): Promise<RefundResponse> {
   return apiFetch(`/api/v1/admin/payments/${id}/refund`, {
     method: "POST",
     body: { note },
@@ -1025,10 +1141,10 @@ export function fileOp<T = Record<string, unknown>>(
   return apiFetch<T>(`/api/v1/apps/${appId}/files`, { method: "POST", body });
 }
 
-export function terminalSocketUrl(appId: string): string {
+export async function terminalSocketUrl(appId: string): Promise<string> {
   const base = API_BASE_URL.replace(/^http/, "ws");
-  const token = getToken();
-  return `${base}/api/v1/apps/${appId}/terminal${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+  const ticket = await fetchWsTicket("terminal", appId);
+  return `${base}/api/v1/apps/${appId}/terminal?ticket=${encodeURIComponent(ticket)}`;
 }
 
 export interface Backup {
@@ -1078,11 +1194,72 @@ export function deleteBackup(appId: string, backupId: string): Promise<{ ok: boo
   return apiFetch(`/api/v1/apps/${appId}/backups/${backupId}`, { method: "DELETE" });
 }
 
+/**
+ * Backup download (audit #10). S3 backups return a presigned
+ * download_url (browser fetches straight from the bucket, no size
+ * cap). Local backups stream as a binary attachment from the same
+ * endpoint — use downloadBackupUrl() and navigate/fetch it with the
+ * session cookie instead of this JSON helper.
+ */
 export function downloadBackup(
   appId: string,
   backupId: string,
-): Promise<{ data_b64: string; filename: string; size: number }> {
+): Promise<{
+  download_url: string;
+  filename: string;
+  size_bytes: number;
+  expires_at: string;
+}> {
   return apiFetch(`/api/v1/apps/${appId}/backups/${backupId}/download`);
+}
+
+/**
+ * Start a backup download in the browser: S3 backups hand back a
+ * presigned URL to navigate to; local backups stream as a binary
+ * attachment fetched with the session token and saved via blob URL.
+ * No size cap either way (audit #10).
+ */
+export async function startBackupDownload(
+  appId: string,
+  backupId: string,
+): Promise<void> {
+  const token = getToken();
+  const response = await fetch(
+    `${API_BASE_URL}/api/v1/apps/${appId}/backups/${backupId}/download`,
+    { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+  );
+  const contentType = response.headers.get("Content-Type") ?? "";
+  if (contentType.includes("application/json")) {
+    const body = (await response.json()) as {
+      download_url?: string;
+      error?: { message?: string };
+    };
+    if (!response.ok || !body.download_url) {
+      throw new ApiError(
+        "download_failed",
+        body.error?.message ?? "Backup download failed.",
+        response.status,
+      );
+    }
+    window.location.assign(body.download_url);
+    return;
+  }
+  if (!response.ok) {
+    throw new ApiError("download_failed", "Backup download failed.", response.status);
+  }
+  const disposition = response.headers.get("Content-Disposition") ?? "";
+  const match = /filename="([^"]+)"/.exec(disposition);
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = match?.[1] ?? `${backupId}.tar.gz`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+export function downloadBackupUrl(appId: string, backupId: string): string {
+  return `${API_BASE_URL}/api/v1/apps/${appId}/backups/${backupId}/download?redirect=1`;
 }
 
 export function createBackupSchedule(
@@ -1264,4 +1441,258 @@ export function revokeSession(id: string): Promise<{ ok: boolean }> {
   return apiFetch(`/api/v1/auth/sessions/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
+}
+
+/* Password reset + change-password (audit #7) ----------------------- */
+
+/** Always resolves with the same generic message (no enumeration). */
+export function forgotPassword(
+  email: string,
+): Promise<{ ok: boolean; message: string }> {
+  return apiFetch("/api/v1/auth/forgot-password", {
+    method: "POST",
+    body: { email },
+    auth: false,
+  });
+}
+
+export function resetPassword(
+  token: string,
+  password: string,
+): Promise<{ ok: boolean; message: string }> {
+  return apiFetch("/api/v1/auth/reset-password", {
+    method: "POST",
+    body: { token, password },
+    auth: false,
+  });
+}
+
+export function changePassword(input: {
+  currentPassword: string;
+  newPassword: string;
+  totpCode?: string;
+  recoveryCode?: string;
+}): Promise<{ ok: boolean; other_sessions_revoked: boolean }> {
+  return apiFetch("/api/v1/auth/change-password", {
+    method: "POST",
+    body: {
+      current_password: input.currentPassword,
+      new_password: input.newPassword,
+      totp_code: input.totpCode ?? "",
+      recovery_code: input.recoveryCode ?? "",
+    },
+  });
+}
+
+/* Team members / subusers (audit #11) -------------------------------- */
+
+export type TeamRole = "owner" | "admin" | "member" | "viewer";
+
+export interface TeamMember {
+  id: string;
+  owner_id: string;
+  user_id: string;
+  email: string;
+  name: string;
+  role: TeamRole;
+  owner_email?: string;
+  owner_name?: string;
+  created_at: string;
+}
+
+export interface TeamInvite {
+  id: string;
+  owner_id: string;
+  email: string;
+  role: TeamRole;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface TeamResponse {
+  owner_id: string;
+  owner_email: string;
+  your_role: TeamRole;
+  members: TeamMember[];
+  invites: TeamInvite[];
+  subuser_limit: number;
+  subuser_count: number;
+}
+
+export function team(ownerId?: string): Promise<TeamResponse> {
+  const q = ownerId ? `?owner_id=${encodeURIComponent(ownerId)}` : "";
+  return apiFetch(`/api/v1/team${q}`);
+}
+
+export function teamMemberships(): Promise<{ memberships: TeamMember[] }> {
+  return apiFetch("/api/v1/team/memberships");
+}
+
+export function inviteTeamMember(
+  email: string,
+  role: Exclude<TeamRole, "owner">,
+  ownerId?: string,
+): Promise<{ invite: TeamInvite }> {
+  return apiFetch("/api/v1/team/invites", {
+    method: "POST",
+    body: { email, role, owner_id: ownerId ?? "" },
+  });
+}
+
+export function acceptTeamInvite(token: string): Promise<{ member: TeamMember }> {
+  return apiFetch("/api/v1/team/invites/accept", {
+    method: "POST",
+    body: { token },
+  });
+}
+
+export function revokeTeamInvite(id: string, ownerId?: string): Promise<{ ok: boolean }> {
+  const q = ownerId ? `?owner_id=${encodeURIComponent(ownerId)}` : "";
+  return apiFetch(`/api/v1/team/invites/${encodeURIComponent(id)}${q}`, { method: "DELETE" });
+}
+
+export function updateTeamMemberRole(
+  id: string,
+  role: Exclude<TeamRole, "owner">,
+  ownerId?: string,
+): Promise<{ member: TeamMember }> {
+  return apiFetch(`/api/v1/team/members/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: { role, owner_id: ownerId ?? "" },
+  });
+}
+
+export function removeTeamMember(id: string, ownerId?: string): Promise<{ ok: boolean }> {
+  const q = ownerId ? `?owner_id=${encodeURIComponent(ownerId)}` : "";
+  return apiFetch(`/api/v1/team/members/${encodeURIComponent(id)}${q}`, { method: "DELETE" });
+}
+
+/* Host tools (audit #12): per-VPS opt-in, owner/admin only ----------- */
+
+export interface HostStatus {
+  node_id: string;
+  host_tools_enabled: boolean;
+  your_role: TeamRole;
+  agent_online: boolean;
+  exec_mode: string;
+}
+
+export interface HostExecResult {
+  output: string;
+  exit_code: number;
+  truncated?: boolean;
+  duration_ms?: number;
+  pty: boolean;
+  mode: string;
+}
+
+export interface FirewallState {
+  backend: string;
+  ssh_port: number;
+  rules: string[];
+  raw?: string;
+  read_only?: boolean;
+  note?: string;
+}
+
+export interface HostSSHKey {
+  type: string;
+  fingerprint: string;
+  comment?: string;
+}
+
+export function hostStatus(nodeId: string): Promise<HostStatus> {
+  return apiFetch(`/api/v1/vps/${encodeURIComponent(nodeId)}/host`);
+}
+
+export function setHostToolsEnabled(
+  nodeId: string,
+  enabled: boolean,
+): Promise<{ node_id: string; host_tools_enabled: boolean }> {
+  return apiFetch(`/api/v1/vps/${encodeURIComponent(nodeId)}/host`, {
+    method: "PUT",
+    body: { enabled },
+  });
+}
+
+export function hostExec(
+  nodeId: string,
+  command: string,
+  timeoutSeconds = 30,
+): Promise<HostExecResult> {
+  return apiFetch(`/api/v1/vps/${encodeURIComponent(nodeId)}/host/exec`, {
+    method: "POST",
+    body: { command, timeout_seconds: timeoutSeconds },
+  });
+}
+
+export function hostFirewall(nodeId: string): Promise<FirewallState> {
+  return apiFetch(`/api/v1/vps/${encodeURIComponent(nodeId)}/host/firewall`);
+}
+
+export function hostFirewallAdd(
+  nodeId: string,
+  rule: { port: number; proto: string; source: string },
+): Promise<FirewallState> {
+  return apiFetch(`/api/v1/vps/${encodeURIComponent(nodeId)}/host/firewall/rules`, {
+    method: "POST",
+    body: rule,
+  });
+}
+
+export function hostFirewallRemove(
+  nodeId: string,
+  rule: { port: number; proto: string; source: string },
+): Promise<FirewallState> {
+  return apiFetch(`/api/v1/vps/${encodeURIComponent(nodeId)}/host/firewall/rules`, {
+    method: "DELETE",
+    body: rule,
+  });
+}
+
+export function hostSSHKeys(nodeId: string): Promise<{ keys: HostSSHKey[] }> {
+  return apiFetch(`/api/v1/vps/${encodeURIComponent(nodeId)}/host/ssh-keys`);
+}
+
+export function hostSSHKeyAdd(
+  nodeId: string,
+  publicKey: string,
+): Promise<{ key: HostSSHKey }> {
+  return apiFetch(`/api/v1/vps/${encodeURIComponent(nodeId)}/host/ssh-keys`, {
+    method: "POST",
+    body: { public_key: publicKey },
+  });
+}
+
+export function hostSSHKeyRemove(
+  nodeId: string,
+  fingerprint: string,
+): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/v1/vps/${encodeURIComponent(nodeId)}/host/ssh-keys`, {
+    method: "DELETE",
+    body: { fingerprint },
+  });
+}
+
+
+/** Git deploy (audit #13): redeploy, deployment history, services. */
+export function redeployApp(id: string): Promise<{ deployment: Deployment }> {
+  return apiFetch(`/api/v1/apps/${id}/redeploy`, { method: "POST" });
+}
+
+export function fetchDeployments(id: string): Promise<{ deployments: Deployment[] }> {
+  return apiFetch(`/api/v1/apps/${id}/deployments`);
+}
+
+export function updateGitConfig(id: string, git: GitConfig): Promise<{ app: PanelApp; note?: string }> {
+  return apiFetch(`/api/v1/apps/${id}/git`, { method: "PUT", body: git });
+}
+
+export function fetchAppServices(id: string): Promise<{
+  services: AppService[];
+  agent_online: boolean;
+  app_status?: string;
+  status_reason?: string;
+}> {
+  return apiFetch(`/api/v1/apps/${id}/services`);
 }

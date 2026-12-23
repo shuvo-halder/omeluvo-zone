@@ -113,6 +113,9 @@ export default function LoginPage() {
         </form>
 
         <p className="auth-switch">
+          Forgot your password? <Link href="/forgot-password">Reset it</Link>
+        </p>
+        <p className="auth-switch">
           New to Omeluvo Zone? <Link href="/register">Create an account</Link>
         </p>
       </section>

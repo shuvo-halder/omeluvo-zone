@@ -102,3 +102,50 @@ func (s *MemoryStore) UpdateNodeCert(nodeID, serial string, expiresAt time.Time)
 	s.nodesByID[nodeID] = n
 	return nil
 }
+
+func (s *MemoryStore) PeekAuthToken(kind, tokenHash string, now time.Time) (AuthToken, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	t, ok := s.authTokens[tokenHash]
+	if !ok || t.Kind != kind || t.UsedAt != nil || !now.Before(t.ExpiresAt) {
+		return AuthToken{}, ErrNotFound
+	}
+	return t, nil
+}
+
+func (s *MemoryStore) InvalidateAuthTokens(userID, kind string, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for hash, t := range s.authTokens {
+		if t.UserID == userID && t.Kind == kind && t.UsedAt == nil {
+			used := now
+			t.UsedAt = &used
+			s.authTokens[hash] = t
+		}
+	}
+	return nil
+}
+
+func (s *MemoryStore) UpdateUserPassword(userID, passwordHash string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.usersByID[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	u.PasswordHash = passwordHash
+	s.usersByID[userID] = u
+	return nil
+}
+
+func (s *MemoryStore) RevokeAllSessions(userID, exceptTokenHash string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for hash, sess := range s.sessions {
+		if sess.UserID == userID && hash != exceptTokenHash && !sess.Revoked {
+			sess.Revoked = true
+			s.sessions[hash] = sess
+		}
+	}
+	return nil
+}

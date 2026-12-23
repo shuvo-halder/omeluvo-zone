@@ -109,5 +109,59 @@ func (s *PostgresStore) UpdateNodeCert(nodeID, serial string, expiresAt time.Tim
 	return nil
 }
 
+func (s *PostgresStore) PeekAuthToken(kind, tokenHash string, now time.Time) (AuthToken, error) {
+	var t AuthToken
+	err := s.db.QueryRow(`SELECT id::text,user_id::text,kind,token_hash,expires_at,used_at,created_at
+		FROM auth_tokens
+		WHERE kind=$1 AND token_hash=$2 AND used_at IS NULL AND expires_at>$3`,
+		kind, tokenHash, now).Scan(&t.ID, &t.UserID, &t.Kind, &t.TokenHash, &t.ExpiresAt, &t.UsedAt, &t.CreatedAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return AuthToken{}, ErrNotFound
+		}
+		return AuthToken{}, err
+	}
+	return t, nil
+}
+
+func (s *PostgresStore) InvalidateAuthTokens(userID, kind string, now time.Time) error {
+	_, err := s.db.Exec(`UPDATE auth_tokens SET used_at=$3
+		WHERE user_id=$1 AND kind=$2 AND used_at IS NULL`, userID, kind, now)
+	return err
+}
+
+func (s *PostgresStore) UpdateUserPassword(userID, passwordHash string) error {
+	res, err := s.db.Exec(`UPDATE users SET password_hash=$2,updated_at=now() WHERE id=$1`,
+		userID, passwordHash)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PostgresStore) RevokeAllSessions(userID, exceptTokenHash string) error {
+	_, err := s.db.Exec(`UPDATE sessions SET revoked_at=now()
+		WHERE user_id=$1 AND revoked_at IS NULL AND token_hash<>$2`,
+		userID, exceptTokenHash)
+	return err
+}
+
+// UpdateNodeAgentToken: see Store interface. Empty hash stores NULL
+// (revoked); the node is marked offline either way.
+func (s *PostgresStore) UpdateNodeAgentToken(nodeID, tokenHash string) error {
+	res, err := s.db.Exec(`UPDATE nodes SET agent_token_hash=NULLIF($2,''),status='offline',updated_at=now() WHERE id=$1`,
+		nodeID, tokenHash)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // Ping checks the database connection (deep /healthz).
 func (s *PostgresStore) Ping() error { return s.db.Ping() }

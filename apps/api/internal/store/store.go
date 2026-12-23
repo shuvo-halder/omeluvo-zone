@@ -32,6 +32,10 @@ var (
 	ErrInvalidJoinToken = errors.New("invalid join token")
 	ErrNotFound         = errors.New("not found")
 	ErrDomainTaken      = errors.New("domain already in use on this VPS")
+	// ErrPlanLimitExceeded: owner is at their plan's node/server limit.
+	ErrPlanLimitExceeded = errors.New("plan limit exceeded")
+	// ErrAccountSuspended: owner account is suspended.
+	ErrAccountSuspended = errors.New("account suspended")
 )
 
 // Plan is a freemium subscription tier.
@@ -85,7 +89,7 @@ type Session struct {
 type AuthToken struct {
 	ID        string
 	UserID    string
-	Kind      string // "email_verify"
+	Kind      string // "email_verify" | "password_reset"
 	TokenHash string
 	ExpiresAt time.Time
 	UsedAt    *time.Time
@@ -115,10 +119,13 @@ type Node struct {
 	Capacity       Capacity
 	AgentTokenHash string
 	// Phase 5 mTLS: issued client-certificate serial + expiry ("" = none).
-	CertSerial      string
-	CertExpiresAt   *time.Time
-	LastHeartbeatAt *time.Time
-	CreatedAt       time.Time
+	CertSerial    string
+	CertExpiresAt *time.Time
+	// HostToolsEnabled is the owner's per-node opt-in for host tools
+	// (audit #12). Default false.
+	HostToolsEnabled bool
+	LastHeartbeatAt  *time.Time
+	CreatedAt        time.Time
 }
 
 // JoinToken is a single-use, expiring, account-bound token that lets one
@@ -173,6 +180,13 @@ type Store interface {
 	// ConsumeJoinToken atomically validates (exists, unused, unexpired at
 	// now) and marks the token used. ErrInvalidJoinToken otherwise.
 	ConsumeJoinToken(tokenHash string, now time.Time) (JoinToken, error)
+	// RegisterNodeFromJoinToken atomically validates the join token,
+	// re-checks the owner's suspension + plan node limit, consumes the
+	// token and creates the node (OwnerID/Name taken from the token).
+	// On ErrPlanLimitExceeded / ErrAccountSuspended the token is NOT
+	// consumed, so it stays usable after an upgrade/unsuspension.
+	// The returned Plan is the owner's current plan (for error copy).
+	RegisterNodeFromJoinToken(tokenHash string, now time.Time, node Node) (JoinToken, Plan, error)
 
 	NodeByID(id string) (Node, bool)
 	SetNodeStatus(nodeID, status string) error
@@ -182,6 +196,11 @@ type Store interface {
 	TemplateBySlug(slug string) (Template, bool)
 	TemplateByID(id string) (Template, bool)
 	CreateServer(srv Server) error
+	// CreateServerWithinLimit is CreateServer with the owner's app
+	// count checked against limit under the same lock/transaction, so
+	// concurrent creates cannot race past the plan server limit.
+	// ErrPlanLimitExceeded when already at the limit.
+	CreateServerWithinLimit(srv Server, limit int) error
 	ServerByID(id string) (Server, bool)
 	ListServersByOwner(ownerID string) []Server
 	ListServersByNode(nodeID string) []Server
@@ -190,6 +209,12 @@ type Store interface {
 	UpdateServerState(serverID, status, containerID string) error
 	DeleteServer(serverID string) error
 	UpdateServerEnv(serverID string, env map[string]string) error
+	// Git deploy (audit #13): deployments, git config, degraded status.
+	CreateDeployment(d Deployment) error
+	UpdateDeployment(d Deployment) error
+	ListDeployments(serverID string, limit int) []Deployment
+	UpdateServerGit(srv Server) error
+	SetServerStatus(serverID, status, reason string) error
 	UpdateServerPort(serverID string, port int, public bool) error
 	UpdateNodePublicIP(nodeID, ip string) error
 
@@ -257,6 +282,11 @@ type Store interface {
 	ListPaymentsByInvoice(invoiceID string) []Payment
 	ListAllPayments() []Payment
 	UpdatePayment(v Payment) error
+	// Billing reminders (audit #9 dunning dedupe): HasBillingReminder
+	// reports whether dedupeKey was already sent; RecordBillingReminder
+	// records it (false = already existed).
+	HasBillingReminder(dedupeKey string) bool
+	RecordBillingReminder(id, dedupeKey, userID, stage string, now time.Time) (bool, error)
 	RecordWebhookEvent(v WebhookEvent) (bool, error) // false = duplicate replay
 	ListWebhookEvents(limit int) []WebhookEvent
 	CreateAnnouncement(v Announcement) error
@@ -279,8 +309,41 @@ type Store interface {
 	RevokeSessionByID(userID, sessionID string) error
 	CreateAuthToken(t AuthToken) error
 	ConsumeAuthToken(kind, tokenHash string, now time.Time) (AuthToken, error)
+	// PeekAuthToken validates (kind, unused, unexpired) without
+	// consuming, so callers can check e.g. password policy first.
+	PeekAuthToken(kind, tokenHash string, now time.Time) (AuthToken, error)
+	// InvalidateAuthTokens marks every unused token of kind for the
+	// user as used (superseded reset links).
+	InvalidateAuthTokens(userID, kind string, now time.Time) error
+	// UpdateUserPassword replaces only the password hash.
+	UpdateUserPassword(userID, passwordHash string) error
+	// RevokeAllSessions revokes every session of the user except the
+	// one with exceptTokenHash ("" revokes all).
+	RevokeAllSessions(userID, exceptTokenHash string) error
 	UpdateServerSecrets(serverID string, secrets map[string]string) error
 	UpdateNodeCert(nodeID, serial string, expiresAt time.Time) error
+	// UpdateNodeAgentToken replaces the agent credential hash (audit #8:
+	// owner token rotation). Empty hash = revoked: no agent token
+	// authenticates until the owner rotates (new token) or re-joins.
+	// Also marks the node offline.
+	UpdateNodeAgentToken(nodeID, tokenHash string) error
+	// SetNodeHostTools flips the per-node host-tools opt-in (#12).
+	SetNodeHostTools(nodeID string, enabled bool) error
+
+	// Team members/subusers (audit #11). CreateTeamInvite and
+	// AcceptTeamInvite enforce limit atomically (see team.go).
+	CreateTeamInvite(inv TeamInvite, limit int, now time.Time) error
+	ListTeamMembers(ownerID string) []TeamMember
+	ListTeamInvites(ownerID string, now time.Time) []TeamInvite // pending only
+	DeleteTeamInvite(ownerID, inviteID string) error
+	TeamMemberFor(ownerID, userID string) (TeamMember, bool)
+	TeamMemberships(userID string) []TeamMember
+	CountTeamMembers(ownerID string) int
+	UpdateTeamMemberRole(ownerID, memberID, role string) (TeamMember, error)
+	DeleteTeamMember(ownerID, memberID string) error
+	AcceptTeamInvite(tokenHash string, user User, limit int, now time.Time, memberID string) (TeamMember, error)
+	// TeamInviteOwner resolves a pending invite's owner (for plan limit).
+	TeamInviteOwner(tokenHash string) (string, bool)
 
 	// Aggregates for the admin overview.
 	Counts() (users, nodesTotal, nodesOnline, servers int)
@@ -304,52 +367,58 @@ func SeedPlans() []Plan {
 // MemoryStore is a concurrency-safe in-memory Store. Data is lost on
 // restart; that is acceptable for Phase 0 and replaced by Postgres later.
 type MemoryStore struct {
-	mu              sync.RWMutex
-	plans           []Plan
-	usersByID       map[string]User
-	userIDByMail    map[string]string
-	sessions        map[string]Session // by token hash
-	nodesByID       map[string]Node
-	nodeIDByHash    map[string]string    // agent token hash -> node ID
-	joinTokens      map[string]JoinToken // by token hash
-	templates       []Template
-	serversByID     map[string]Server
-	domainsByID     map[string]Domain
-	audit           []AuditEntry
-	backupsByID     map[string]Backup
-	backupSchedByID map[string]BackupSchedule
-	storageByOwner  map[string]StorageSettings
-	metrics         []Metric
-	alertSetByOwner map[string]AlertSettings
-	alerts          []Alert
-	cronByID        map[string]CronJob
-	cronRuns        []CronRun
-	subsByID        map[string]Subscription
-	invoicesByID    map[string]Invoice
-	paymentsByID    map[string]Payment
-	webhooks        []WebhookEvent
-	announceByID    map[string]Announcement
-	ticketsByID     map[string]Ticket
-	ticketReplies   []TicketReply
-	settings        map[string]string
-	authTokens      map[string]AuthToken // by token hash
-	invoiceSeq      int64
+	mu               sync.RWMutex
+	plans            []Plan
+	usersByID        map[string]User
+	userIDByMail     map[string]string
+	sessions         map[string]Session // by token hash
+	nodesByID        map[string]Node
+	nodeIDByHash     map[string]string    // agent token hash -> node ID
+	joinTokens       map[string]JoinToken // by token hash
+	templates        []Template
+	serversByID      map[string]Server
+	domainsByID      map[string]Domain
+	audit            []AuditEntry
+	backupsByID      map[string]Backup
+	backupSchedByID  map[string]BackupSchedule
+	storageByOwner   map[string]StorageSettings
+	metrics          []Metric
+	alertSetByOwner  map[string]AlertSettings
+	alerts           []Alert
+	cronByID         map[string]CronJob
+	cronRuns         []CronRun
+	subsByID         map[string]Subscription
+	invoicesByID     map[string]Invoice
+	paymentsByID     map[string]Payment
+	webhooks         []WebhookEvent
+	announceByID     map[string]Announcement
+	ticketsByID      map[string]Ticket
+	ticketReplies    []TicketReply
+	settings         map[string]string
+	authTokens       map[string]AuthToken // by token hash
+	billingReminders map[string]bool      // dunning dedupe keys sent
+	teamMembersByID  map[string]TeamMember
+	deploymentsByID  map[string]Deployment
+	teamInvitesByID  map[string]TeamInvite
+	invoiceSeq       int64
 }
 
 // NewMemoryStore returns an empty store with the freemium plans seeded.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		plans:        SeedPlans(),
-		usersByID:    make(map[string]User),
-		userIDByMail: make(map[string]string),
-		sessions:     make(map[string]Session),
-		nodesByID:    make(map[string]Node),
-		nodeIDByHash: make(map[string]string),
-		joinTokens:   make(map[string]JoinToken),
-		templates:    SeedTemplates(),
-		serversByID:  make(map[string]Server),
-		domainsByID:  make(map[string]Domain),
-		authTokens:   make(map[string]AuthToken),
+		plans:           SeedPlans(),
+		usersByID:       make(map[string]User),
+		userIDByMail:    make(map[string]string),
+		sessions:        make(map[string]Session),
+		nodesByID:       make(map[string]Node),
+		nodeIDByHash:    make(map[string]string),
+		joinTokens:      make(map[string]JoinToken),
+		templates:       SeedTemplates(),
+		serversByID:     make(map[string]Server),
+		domainsByID:     make(map[string]Domain),
+		authTokens:      make(map[string]AuthToken),
+		teamMembersByID: make(map[string]TeamMember),
+		teamInvitesByID: make(map[string]TeamInvite),
 	}
 }
 
@@ -478,6 +547,9 @@ func (s *MemoryStore) CreateNode(n Node) error {
 }
 
 func (s *MemoryStore) NodeByAgentTokenHash(hash string) (Node, bool) {
+	if hash == "" {
+		return Node{}, false // revoked nodes store an empty hash
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	id, ok := s.nodeIDByHash[hash]
@@ -536,6 +608,50 @@ func (s *MemoryStore) ConsumeJoinToken(tokenHash string, now time.Time) (JoinTok
 	return t, nil
 }
 
+// RegisterNodeFromJoinToken: see Store interface. One lock covers
+// token validation, limit check, token consumption and node creation.
+func (s *MemoryStore) RegisterNodeFromJoinToken(tokenHash string, now time.Time, node Node) (JoinToken, Plan, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.joinTokens[tokenHash]
+	if !ok || t.UsedAt != nil || !now.Before(t.ExpiresAt) {
+		return JoinToken{}, Plan{}, ErrInvalidJoinToken
+	}
+	owner, ok := s.usersByID[t.OwnerID]
+	if !ok {
+		return JoinToken{}, Plan{}, ErrInvalidJoinToken
+	}
+	plan := Plan{Slug: "free", Name: "Free", NodeLimit: 1}
+	for _, p := range s.plans {
+		if p.Slug == owner.PlanSlug {
+			plan = p
+			break
+		}
+	}
+	if owner.Suspended() {
+		return t, plan, ErrAccountSuspended
+	}
+	count := 0
+	for _, n := range s.nodesByID {
+		if n.OwnerID == t.OwnerID {
+			count++
+		}
+	}
+	if count >= plan.NodeLimit {
+		return t, plan, ErrPlanLimitExceeded
+	}
+	used := now
+	t.UsedAt = &used
+	s.joinTokens[tokenHash] = t
+	node.OwnerID = t.OwnerID
+	node.Name = t.NodeName
+	s.nodesByID[node.ID] = node
+	if node.AgentTokenHash != "" {
+		s.nodeIDByHash[node.AgentTokenHash] = node.ID
+	}
+	return t, plan, nil
+}
+
 func (s *MemoryStore) Counts() (users, nodesTotal, nodesOnline, servers int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -575,6 +691,26 @@ func (s *MemoryStore) UpdateNodePublicIP(nodeID, ip string) error {
 	if ip != "" {
 		n.PublicIP = ip
 		s.nodesByID[nodeID] = n
+	}
+	return nil
+}
+
+// UpdateNodeAgentToken: see Store interface.
+func (s *MemoryStore) UpdateNodeAgentToken(nodeID, tokenHash string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodesByID[nodeID]
+	if !ok {
+		return ErrNotFound
+	}
+	if n.AgentTokenHash != "" {
+		delete(s.nodeIDByHash, n.AgentTokenHash)
+	}
+	n.AgentTokenHash = tokenHash
+	n.Status = NodeStatusOffline
+	s.nodesByID[nodeID] = n
+	if tokenHash != "" {
+		s.nodeIDByHash[tokenHash] = nodeID
 	}
 	return nil
 }

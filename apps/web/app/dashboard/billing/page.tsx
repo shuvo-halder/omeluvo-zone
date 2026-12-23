@@ -75,7 +75,13 @@ export default function BillingPage() {
         `Billed to: ${d.receipt.billed_name} <${d.receipt.billed_to}>`,
         `Seller: ${d.receipt.seller}`,
         `Plan: ${d.invoice.plan_slug}`,
-        `Amount: ${formatMoney(d.invoice.amount_minor, d.invoice.currency)}`,
+        d.invoice.tax_minor
+          ? `Subtotal: ${formatMoney(d.invoice.subtotal_minor ?? d.invoice.amount_minor - d.invoice.tax_minor, d.invoice.currency)}`
+          : "",
+        d.invoice.tax_minor
+          ? `VAT (${d.invoice.tax_rate_percent ?? 0}%): ${formatMoney(d.invoice.tax_minor, d.invoice.currency)}`
+          : "",
+        `Total: ${formatMoney(d.invoice.amount_minor, d.invoice.currency)}`,
         `Status: ${d.invoice.status}`,
         d.invoice.paid_at ? `Paid: ${formatDateTime(d.invoice.paid_at)}` : "",
         "Prices are draft/unapproved until launch pricing is confirmed.",
