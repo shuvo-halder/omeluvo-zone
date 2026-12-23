@@ -532,9 +532,13 @@ func (m *Manager) powerStack(ctx context.Context, spec ServerSpec, action string
 	}
 	var firstErr error
 	anyFound := false
+	missing := ""
 	for _, svc := range svcs {
 		id, _, err := m.docker.Inspect(ctx, serviceContainer(spec.ID, svc.Name))
 		if err != nil {
+			if missing == "" {
+				missing = svc.Name
+			}
 			continue
 		}
 		anyFound = true
@@ -554,6 +558,12 @@ func (m *Manager) powerStack(ctx context.Context, spec ServerSpec, action string
 	}
 	if !anyFound {
 		return fmt.Errorf("no containers found for app")
+	}
+	if missing != "" && (action == "start" || action == "restart") {
+		// Partial stack (e.g. create failed midway on disk-full): a plain
+		// error makes Handle recreate the whole stack from spec, keeping
+		// volumes. A degraded readiness error here would strand the app.
+		return fmt.Errorf("service %s container missing", missing)
 	}
 	if firstErr == nil && (action == "start" || action == "restart") {
 		// Readiness gate before reporting online (audit #13).

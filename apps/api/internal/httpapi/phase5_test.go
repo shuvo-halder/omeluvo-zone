@@ -62,8 +62,14 @@ func TestInstallScriptServedWithPanelURL(t *testing.T) {
 	if !strings.Contains(body, "https://zone.example.com") {
 		t.Fatal("panel URL not templated into install script")
 	}
-	if strings.Contains(body, "__OZ_PANEL_URL__") {
-		t.Fatal("placeholder left in served install script")
+	// Exactly one placeholder must remain: the literal comparison that
+	// detects an untemplated script. Replacing it too made the served
+	// script reject its own panel URL (found in real-VPS acceptance).
+	if strings.Count(body, "__OZ_PANEL_URL__") != 1 {
+		t.Fatal("served install script must keep exactly the placeholder comparison")
+	}
+	if strings.Contains(body, `= "https://zone.example.com"`) {
+		t.Fatal("panel URL templated into placeholder comparison")
 	}
 	if !strings.Contains(body, "zone-agent.service") {
 		t.Fatal("systemd unit missing from install script")
