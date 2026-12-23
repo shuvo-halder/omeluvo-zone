@@ -1304,3 +1304,19 @@ tbody tr:hover td{background:rgba(8,123,255,.06)}
   .card{padding:1.1rem}
   .toast-stack{left:1rem;right:1rem;max-width:none}
 }
+
+/* admin polish */
+.admin-toolbar{display:flex;gap:.6rem;flex-wrap:wrap;align-items:center;margin-bottom:.9rem}
+.admin-toolbar input[type="search"]{flex:1 1 220px;max-width:360px}
+.admin-toolbar select{width:auto}
+.admin-count{margin-left:auto}
+.rev-bars{display:flex;align-items:flex-end;gap:3px;height:110px;padding-top:.5rem}
+.rev-bar{flex:1;min-width:4px;background:linear-gradient(180deg,#00d4ff,#087bff);border-radius:3px 3px 0 0;min-height:2px}
+.rev-bar-usd{background:linear-gradient(180deg,#2ee6a8,#0aa873)}
+.drawer-backdrop{position:fixed;inset:0;background:rgba(2,6,16,.6);z-index:60}
+.drawer{position:fixed;top:0;right:0;height:100dvh;width:min(520px,94vw);overflow-y:auto;background:#081226;border-left:1px solid rgba(120,170,255,.25);z-index:61;padding:1.2rem;box-shadow:-18px 0 50px rgba(0,0,0,.5)}
+.drawer h2{margin-top:0}
+.kv-grid{display:grid;grid-template-columns:auto 1fr;gap:.35rem .9rem;font-size:.92rem}
+.kv-grid dt{color:var(--muted,#9db1d4)}
+.kv-grid dd{margin:0;word-break:break-all}
+@media (max-width:640px){.admin-count{margin-left:0}}

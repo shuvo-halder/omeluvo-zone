@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -55,7 +56,58 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			openTickets++
 		}
 	}
+	// Revenue last 30 days (paid payments), plan distribution, node
+	// health and failed payments for the admin overview widgets.
+	now := time.Now().UTC()
+	since := now.AddDate(0, 0, -29)
+	dayKey := func(t time.Time) string { return t.UTC().Format("2006-01-02") }
+	daily := map[string]map[string]int64{}
+	rev30 := map[string]int64{"BDT": 0, "USD": 0}
+	failed30 := 0
+	for _, pay := range s.store.ListAllPayments() {
+		if pay.CreatedAt.Before(since) {
+			continue
+		}
+		if pay.Status == "failed" {
+			failed30++
+		}
+		if pay.Status != "paid" && pay.Status != "partially_refunded" {
+			continue
+		}
+		rev30[pay.Currency] += pay.AmountMinor
+		k := dayKey(pay.CreatedAt)
+		if daily[k] == nil {
+			daily[k] = map[string]int64{"BDT": 0, "USD": 0}
+		}
+		daily[k][pay.Currency] += pay.AmountMinor
+	}
+	series := make([]map[string]any, 0, 30)
+	for i := 0; i < 30; i++ {
+		d := since.AddDate(0, 0, i)
+		k := dayKey(d)
+		row := map[string]any{"date": k, "BDT": int64(0), "USD": int64(0)}
+		if v, ok := daily[k]; ok {
+			row["BDT"], row["USD"] = v["BDT"], v["USD"]
+		}
+		series = append(series, row)
+	}
+	planDist := map[string]int{}
+	for _, u := range s.store.ListUsers() {
+		planDist[u.PlanSlug]++
+	}
+	nodesOffline, agentsOutdated := 0, 0
+	for _, n := range s.store.ListAllNodes() {
+		if !s.hub.AgentOnline(n.ID) {
+			nodesOffline++
+		}
+		if agentUpdateAvailable(n.AgentVersion, s.cfg.AgentLatestVersion) {
+			agentsOutdated++
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"revenue_30d_minor": rev30, "revenue_daily_30d": series,
+		"plan_distribution": planDist, "failed_payments_30d": failed30,
+		"nodes_offline": nodesOffline, "agents_outdated": agentsOutdated,
 		"users": users, "nodes_total": nodesTotal, "nodes_online": nodesOnline,
 		"vps_total": nodesTotal, "vps_online": nodesOnline,
 		"servers": servers, "apps": servers,
@@ -123,8 +175,30 @@ func (s *Server) handleAdminUserDetail(w http.ResponseWriter, r *http.Request) {
 	for _, inv := range invoices {
 		invOut = append(invOut, invoiceJSON(inv))
 	}
+	tickets := s.store.ListTicketsByUser(user.ID)
+	ticketOut := make([]map[string]any, 0, len(tickets))
+	for _, t := range tickets {
+		ticketOut = append(ticketOut, ticketJSON(s, t, false))
+	}
+	activity := make([]map[string]any, 0)
+	for _, e := range s.store.AuditEntries() {
+		if e.ActorID != user.ID {
+			continue
+		}
+		activity = append(activity, map[string]any{
+			"id": e.ID, "action": e.Action, "detail": e.Detail,
+			"created_at": e.CreatedAt.UTC().Format(time.RFC3339),
+		})
+	}
+	if len(activity) > 30 {
+		activity = activity[len(activity)-30:]
+	}
+	for i, j := 0, len(activity)-1; i < j; i, j = i+1, j-1 {
+		activity[i], activity[j] = activity[j], activity[i]
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user": adminUserJSON(s, user), "vps": nodeOut, "apps": appOut, "invoices": invOut,
+		"tickets": ticketOut, "activity": activity,
 	})
 }
 
@@ -225,6 +299,41 @@ func (s *Server) handleAdminUnsuspendUser(w http.ResponseWriter, r *http.Request
 }
 
 // --- VPS / apps oversight ------------------------------------------------------
+
+// handleAdminUserResetLink mints a single-use password reset link for
+// a user and returns it to the admin (for support cases where email is
+// broken). Audited; the link itself is never logged.
+func (s *Server) handleAdminUserResetLink(w http.ResponseWriter, r *http.Request) {
+	admin, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	user, ok := s.store.UserByID(r.PathValue("id"))
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "User not found.")
+		return
+	}
+	now := time.Now().UTC()
+	_ = s.store.InvalidateAuthTokens(user.ID, passwordResetKind, now)
+	token, err := auth.GenerateToken()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Could not create reset link.")
+		return
+	}
+	if err := s.store.CreateAuthToken(store.AuthToken{
+		ID: auth.NewID(), UserID: user.ID, Kind: passwordResetKind,
+		TokenHash: auth.HashToken(token), ExpiresAt: now.Add(passwordResetTTL),
+		CreatedAt: now,
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Could not create reset link.")
+		return
+	}
+	s.audit(admin.ID, "admin.user_reset_link", user.Email)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"reset_link": s.cfg.PanelPublicURL + "/reset-password?token=" + url.QueryEscape(token),
+		"expires_at": now.Add(passwordResetTTL).UTC().Format(time.RFC3339),
+	})
+}
 
 func (s *Server) handleAdminVPS(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
@@ -887,6 +996,12 @@ func (s *Server) adminSettingsView() map[string]any {
 		"site_name":           siteName,
 		"announcement_banner": banner,
 		"app_env":             s.cfg.AppEnv,
+		"system": map[string]any{
+			"version": Version, "uptime_seconds": int(time.Since(s.startedAt).Seconds()),
+			"database": map[bool]string{true: "ok", false: "error"}[s.store.Ping() == nil],
+			"mtls_issuance": s.ca != nil, "smtp_configured": s.smtpConfigured(),
+			"agent_latest_version": s.cfg.AgentLatestVersion,
+		},
 		"gateways":            s.gateways.Statuses(),
 		"gateway_config_masked": map[string]any{
 			"stripe_secret_key":       maskSecret(s.cfg.StripeSecretKey),

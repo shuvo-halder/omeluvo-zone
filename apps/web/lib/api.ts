@@ -351,6 +351,12 @@ export interface AdminOverview {
   suspended_users?: number;
   open_tickets?: number;
   gateways?: GatewayStatus[];
+  revenue_30d_minor?: Record<string, number>;
+  revenue_daily_30d?: Array<{ date: string; BDT: number; USD: number }>;
+  plan_distribution?: Record<string, number>;
+  failed_payments_30d?: number;
+  nodes_offline?: number;
+  agents_outdated?: number;
 }
 
 export interface AdminUser {
@@ -1011,8 +1017,10 @@ export function closeTicket(id: string): Promise<{ ticket: Ticket }> {
 export function adminUserDetail(id: string): Promise<{
   user: AdminUser;
   vps: PanelNode[];
-  apps: Array<Record<string, unknown>>;
+  apps: Array<Record<string, any>>;
   invoices: Invoice[];
+  tickets: Ticket[];
+  activity: Array<{ id: string; action: string; detail: string; created_at: string }>;
 }> {
   return apiFetch(`/api/v1/admin/users/${id}`);
 }
@@ -1033,6 +1041,14 @@ export function adminSuspendUser(id: string, reason: string): Promise<{ user: Ad
 
 export function adminUnsuspendUser(id: string): Promise<{ user: AdminUser }> {
   return apiFetch(`/api/v1/admin/users/${id}/unsuspend`, { method: "POST", body: {} });
+}
+
+export function adminUserResetLink(id: string): Promise<{ reset_link: string; expires_at: string }> {
+  return apiFetch(`/api/v1/admin/users/${id}/reset-link`, { method: "POST", body: {} });
+}
+
+export function adminWebhooks(): Promise<{ webhooks: Array<Record<string, any>> }> {
+  return apiFetch("/api/v1/admin/webhooks");
 }
 
 export function adminVps(): Promise<{ vps: Array<Record<string, any>> }> {

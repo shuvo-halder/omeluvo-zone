@@ -11,6 +11,7 @@ import {
   type AdminSMTPSettings,
 } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
+import { SkeletonRows, useConfirm, useToast } from "@/components/ui";
 
 const SMTP_PRESETS = [
   { label: "Gmail", host: "smtp.gmail.com", port: 587 },
@@ -20,6 +21,8 @@ const SMTP_PRESETS = [
 
 function SMTPSection() {
   const { user } = useAuth();
+  const toast = useToast();
+  const confirm = useConfirm();
   const [smtp, setSmtp] = useState<AdminSMTPSettings | null>(null);
   const [host, setHost] = useState("");
   const [port, setPort] = useState("587");
@@ -94,7 +97,7 @@ function SMTPSection() {
               password: password || undefined,
             });
             apply(saved);
-            setNotice("SMTP settings saved. Send a test email to verify.");
+            setNotice("SMTP settings saved. Send a test email to verify."); toast("SMTP settings saved.");
           } catch (err) {
             setError(err instanceof ApiError ? err.message : "Save failed.");
           } finally { setBusy(false); }
@@ -124,6 +127,8 @@ function SMTPSection() {
             className="btn btn-danger btn-sm"
             disabled={busy}
             onClick={async () => {
+              if (!(await confirm({ title: "Remove SMTP settings?", danger: true, confirmLabel: "Remove",
+                message: "Panel SMTP settings will be deleted; server env (if any) takes over." }))) return;
               setBusy(true); setError(null); setNotice(null);
               try {
                 apply(await adminClearSMTP());
@@ -156,7 +161,7 @@ function SMTPSection() {
           setBusy(true); setError(null); setNotice(null);
           try {
             const r = await adminTestEmail(testTo.trim());
-            setNotice(`Test email sent to ${r.to ?? testTo.trim()}. Check the inbox (and spam folder).`);
+            setNotice(`Test email sent to ${r.to ?? testTo.trim()}. Check the inbox (and spam folder).`); toast("Test email sent.");
           } catch (err) {
             setError(err instanceof ApiError ? err.message : "Test email failed.");
           } finally { setBusy(false); }
@@ -169,6 +174,7 @@ function SMTPSection() {
 }
 
 export default function AdminSettingsPage() {
+  const toast = useToast();
   const [settings, setSettings] = useState<Record<string, any> | null>(null);
   const [siteName, setSiteName] = useState("");
   const [banner, setBanner] = useState("");
@@ -192,7 +198,7 @@ export default function AdminSettingsPage() {
           e.preventDefault();
           try {
             setSettings(await adminUpdateSettings({ site_name: siteName, announcement_banner: banner }));
-            setNotice("Settings saved.");
+            setNotice("Settings saved."); toast("Settings saved.");
           } catch (err) { setError(err instanceof ApiError ? err.message : "Save failed."); }
         }}>
           <p><label>Site name<br /><input value={siteName} onChange={(e) => setSiteName(e.target.value)} /></label></p>
@@ -202,18 +208,49 @@ export default function AdminSettingsPage() {
         </form>
       </section>
       <SMTPSection />
-      {settings ? (
+      {settings === null ? <section className="card" style={{ marginTop: "1.25rem" }}><SkeletonRows /></section> : (
+        <>
         <section className="card" style={{ marginTop: "1.25rem" }}>
-          <h2>Gateways (env-configured, masked)</h2>
-          <pre style={{ overflowX: "auto" }}>{JSON.stringify({
-            app_env: settings.app_env,
-            gateways: settings.gateways,
-            gateway_config_masked: settings.gateway_config_masked,
-            webhook_urls: settings.webhook_urls,
-          }, null, 2)}</pre>
+          <h2>System</h2>
+          <dl className="kv-grid">
+            <dt>Panel version</dt><dd className="mono">{settings.system?.version ?? "—"}</dd>
+            <dt>Environment</dt><dd>{settings.app_env}</dd>
+            <dt>API uptime</dt><dd>{settings.system ? `${Math.floor(settings.system.uptime_seconds / 3600)}h ${Math.floor((settings.system.uptime_seconds % 3600) / 60)}m` : "—"}</dd>
+            <dt>Database</dt><dd><span className={settings.system?.database === "ok" ? "badge badge-online" : "badge badge-error"}>{settings.system?.database ?? "unknown"}</span></dd>
+            <dt>Agent mTLS</dt><dd><span className={settings.system?.mtls_issuance ? "badge badge-online" : "badge badge-muted"}>{settings.system?.mtls_issuance ? "on" : "off"}</span></dd>
+            <dt>SMTP</dt><dd><span className={settings.system?.smtp_configured ? "badge badge-online" : "badge badge-error"}>{settings.system?.smtp_configured ? "configured" : "not configured"}</span></dd>
+            <dt>Latest agent</dt><dd className="mono">{settings.system?.agent_latest_version || "not set (AGENT_LATEST_VERSION)"}</dd>
+          </dl>
+        </section>
+        <section className="card" style={{ marginTop: "1.25rem" }}>
+          <h2>Payment gateways (env-configured)</h2>
+          <div className="table-wrap"><table>
+            <thead><tr><th>Gateway</th><th>Currency</th><th>Status</th></tr></thead>
+            <tbody>{(settings.gateways ?? []).map((g: any) => (
+              <tr key={g.name}><td>{g.name}</td><td>{g.currency || "BDT/USD"}</td>
+                <td><span className={g.configured ? "badge badge-online" : "badge badge-muted"}>{g.configured ? "configured" : "not configured"}</span></td></tr>
+            ))}</tbody>
+          </table></div>
+          <h3>Masked credentials</h3>
+          <dl className="kv-grid">
+            {Object.entries(settings.gateway_config_masked ?? {}).map(([k, v]) => (
+              <span key={k} style={{ display: "contents" }}>
+                <dt className="mono">{k}</dt><dd className="mono">{String(v) || "—"}</dd>
+              </span>
+            ))}
+          </dl>
+          <h3>Webhook URLs (register these)</h3>
+          <dl className="kv-grid">
+            {Object.entries(settings.webhook_urls ?? {}).map(([k, v]) => (
+              <span key={k} style={{ display: "contents" }}>
+                <dt className="mono">{k}</dt><dd className="mono small">{String(v)}</dd>
+              </span>
+            ))}
+          </dl>
           <p className="small muted">Setup steps: docs/PHASE4.md in the repo.</p>
         </section>
-      ) : null}
+        </>
+      )}
     </>
   );
 }
