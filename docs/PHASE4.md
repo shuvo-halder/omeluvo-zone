@@ -97,8 +97,8 @@ blocked (`403 account_suspended`).
 Stripe does not officially support Bangladesh-based merchants for payouts
 as of writing; verify current eligibility before relying on it. If Stripe
 is not available, use **Paddle or Lemon Squeezy** (merchant-of-record,
-payouts to BD) behind the same gateway interface — the adapter is the only
-new code needed. If Stripe works:
+payouts to BD) — both adapters are implemented behind the same gateway
+interface (below). If Stripe works:
 1. Create account, get `STRIPE_SECRET_KEY` (`sk_live_…` / `sk_test_…`).
 2. Add webhook endpoint `POST {API_PUBLIC_URL}/api/v1/webhooks/stripe`
    with events `checkout.session.completed`,
@@ -107,6 +107,41 @@ new code needed. If Stripe works:
    `payment_intent.payment_failed`; put the signing secret in
    `STRIPE_WEBHOOK_SECRET`.
 
+### Lemon Squeezy (USD, merchant of record)
+1. Create a store; create one product per paid plan (Pro, Team) and note
+   each variant id. Variant price is overridden per checkout with
+   `custom_price` = invoice total, so the charged amount always equals
+   the invoice (incl. VAT if `VAT_RATE` is set).
+2. API key: Settings → API. Set `LEMONSQUEEZY_API_KEY`,
+   `LEMONSQUEEZY_STORE_ID`, `LEMONSQUEEZY_VARIANT_PRO`,
+   `LEMONSQUEEZY_VARIANT_TEAM`.
+3. Webhook: Settings → Webhooks → add
+   `POST {API_PUBLIC_URL}/api/v1/webhooks/lemonsqueezy` with events
+   `order_created`, `order_refunded`, `subscription_payment_success`;
+   put the signing secret in `LEMONSQUEEZY_WEBHOOK_SECRET`.
+4. Test mode: use a test-mode store/API key first and run a test
+   checkout end to end before switching keys.
+
+### Paddle Billing v2 (USD, merchant of record)
+1. Create products/prices for Pro and Team. **Price amounts must equal
+   the invoice totals tax-inclusive** (Paddle adds tax per its own
+   settings; the panel's strict amount check rejects a grand total
+   that differs from the invoice — audit `billing.amount_mismatch`).
+   If you use `VAT_RATE`, keep that in mind when pricing.
+2. Set a **default payment link** in Paddle (Checkout settings) — the
+   hosted checkout URL on API-created transactions depends on it.
+3. API key: Developer tools → Authentication. Set `PADDLE_API_KEY`,
+   `PADDLE_PRICE_PRO`, `PADDLE_PRICE_TEAM`, and `PADDLE_ENV=sandbox`
+   while testing, `production` when live (sandbox keys only work
+   against `sandbox-api.paddle.com`; the adapter picks the base from
+   `PADDLE_ENV`, unknown values fall back to sandbox).
+4. Webhook destination: Developer tools → Notifications → add
+   `POST {API_PUBLIC_URL}/api/v1/webhooks/paddle` with events
+   `transaction.completed`, `transaction.paid`,
+   `transaction.payment_failed`, `transaction.canceled`,
+   `adjustment.created`, `adjustment.updated`; put the destination
+   secret in `PADDLE_WEBHOOK_SECRET`.
+
 ### Manual
 Set `MANUAL_PAYMENT_INSTRUCTIONS` (bank/bKash/Nagad personal numbers etc.).
 Customers see it at checkout with their invoice number as reference; you
@@ -114,7 +149,8 @@ confirm in Admin → Payments → Mark paid.
 
 ### Env vars
 See `.env.example`: `APP_ENV`, `API_PUBLIC_URL`, `BILLING_MOCK_ENABLED`,
-`STRIPE_*`, `BKASH_*`, `NAGAD_*`, `MANUAL_PAYMENT_INSTRUCTIONS`. Gateway
+`STRIPE_*`, `LEMONSQUEEZY_*`, `PADDLE_*`, `BKASH_*`, `NAGAD_*`,
+`MANUAL_PAYMENT_INSTRUCTIONS`. Gateway
 secrets are never shown in the admin UI (masked status only).
 
 ## Verification evidence
@@ -138,13 +174,18 @@ secrets are never shown in the admin UI (masked status only).
 
 ## Honest gaps
 
-- **No real gateway has moved money.** Stripe/bKash/Nagad are verified
-  against fakes/fixtures only; merchant accounts, sandbox credentials and
-  Stripe BD eligibility are owner tasks (above).
+- **No real gateway has moved money.** Stripe/bKash/Nagad/Lemon
+  Squeezy/Paddle are verified against fakes/fixtures only — the Lemon
+  Squeezy and Paddle adapters are **untested against their real
+  sandbox/production APIs**; merchant accounts, sandbox credentials and
+  Stripe BD eligibility are owner tasks (above). Expect small shape
+  fixes on first sandbox checkout/webhook for each.
 - Nagad adapter follows the documented shape but is unverified against
   Nagad sandbox; expect small fixes once credentials exist.
 - Refunds (audit #9): admin refund calls the gateway API for Stripe
-  (`POST /v1/refunds` on the captured payment_intent/charge) and bKash
+  (`POST /v1/refunds` on the captured payment_intent/charge), Lemon
+  Squeezy (`POST /v1/orders/{id}/refund`), Paddle (refund adjustment),
+  and bKash
   (tokenized refund endpoint with paymentID+trxID — implemented from
   the documented shape, **unverified against the real bKash sandbox**).
   Nagad/manual/mock and payments recorded before the refund reference

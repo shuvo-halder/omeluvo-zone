@@ -51,6 +51,21 @@ type Config struct {
 	NagadPublicKeyPEM         string
 	NagadPrivateKeyPEM        string
 	ManualPaymentInstructions string
+	// Merchant-of-record fallback (Stripe may be unavailable from
+	// Bangladesh): Lemon Squeezy + Paddle Billing v2. Config-gated
+	// like every gateway; variant/price ids are per plan slug.
+	LemonSqueezyAPIKey        string
+	LemonSqueezyStoreID       string
+	LemonSqueezyVariantPro    string
+	LemonSqueezyVariantTeam   string
+	LemonSqueezyWebhookSecret string
+	LemonSqueezyAPIBase       string
+	PaddleAPIKey              string
+	PaddlePricePro            string
+	PaddlePriceTeam           string
+	PaddleWebhookSecret       string
+	PaddleEnv                 string // sandbox | production
+	PaddleAPIBase             string // derived from PaddleEnv unless overridden
 	// VATRatePercent is VAT_RATE: VAT percent added on top of plan
 	// prices at invoice creation (audit #9). Default 0 = no VAT.
 	// Existing invoices are never repriced.
@@ -121,6 +136,18 @@ func Load() Config {
 		NagadPublicKeyPEM:         pemEnv("NAGAD_PUBLIC_KEY_PEM"),
 		NagadPrivateKeyPEM:        pemEnv("NAGAD_PRIVATE_KEY_PEM"),
 		ManualPaymentInstructions: strings.TrimSpace(os.Getenv("MANUAL_PAYMENT_INSTRUCTIONS")),
+		LemonSqueezyAPIKey:        strings.TrimSpace(os.Getenv("LEMONSQUEEZY_API_KEY")),
+		LemonSqueezyStoreID:       strings.TrimSpace(os.Getenv("LEMONSQUEEZY_STORE_ID")),
+		LemonSqueezyVariantPro:    strings.TrimSpace(os.Getenv("LEMONSQUEEZY_VARIANT_PRO")),
+		LemonSqueezyVariantTeam:   strings.TrimSpace(os.Getenv("LEMONSQUEEZY_VARIANT_TEAM")),
+		LemonSqueezyWebhookSecret: strings.TrimSpace(os.Getenv("LEMONSQUEEZY_WEBHOOK_SECRET")),
+		LemonSqueezyAPIBase:       strings.TrimRight(envOr("LEMONSQUEEZY_API_BASE", "https://api.lemonsqueezy.com"), "/"),
+		PaddleAPIKey:              strings.TrimSpace(os.Getenv("PADDLE_API_KEY")),
+		PaddlePricePro:            strings.TrimSpace(os.Getenv("PADDLE_PRICE_PRO")),
+		PaddlePriceTeam:           strings.TrimSpace(os.Getenv("PADDLE_PRICE_TEAM")),
+		PaddleWebhookSecret:       strings.TrimSpace(os.Getenv("PADDLE_WEBHOOK_SECRET")),
+		PaddleEnv:                 strings.ToLower(envOr("PADDLE_ENV", "sandbox")),
+		PaddleAPIBase:             strings.TrimRight(os.Getenv("PADDLE_API_BASE"), "/"),
 		VATRatePercent:            envFloatOr("VAT_RATE", 0),
 		AgentCACertPEM:            pemEnv("AGENT_CA_CERT_PEM"),
 		AgentCAKeyPEM:             pemEnv("AGENT_CA_KEY_PEM"),
@@ -244,4 +271,18 @@ func ParseTrustedProxies(raw string) ([]netip.Prefix, error) {
 		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
 	}
 	return out, nil
+}
+
+// PaddleBaseURL resolves the Paddle Billing API base: explicit
+// PADDLE_API_BASE override (tests), else sandbox/production by
+// PADDLE_ENV. Unknown env values fall back to sandbox (never charge
+// real money on a typo).
+func (c Config) PaddleBaseURL() string {
+	if c.PaddleAPIBase != "" {
+		return c.PaddleAPIBase
+	}
+	if c.PaddleEnv == "production" {
+		return "https://api.paddle.com"
+	}
+	return "https://sandbox-api.paddle.com"
 }

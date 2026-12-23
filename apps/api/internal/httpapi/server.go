@@ -220,6 +220,8 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	s.mux.HandleFunc("GET /api/v1/billing/bkash/callback", s.handleBkashCallback)
 	s.mux.HandleFunc("GET /api/v1/billing/nagad/callback", s.handleNagadCallback)
 	s.mux.HandleFunc("POST /api/v1/webhooks/stripe", s.handleStripeWebhook)
+	s.mux.HandleFunc("POST /api/v1/webhooks/lemonsqueezy", s.handleLemonSqueezyWebhook)
+	s.mux.HandleFunc("POST /api/v1/webhooks/paddle", s.handlePaddleWebhook)
 	s.mux.HandleFunc("GET /api/v1/announcements", s.handleAnnouncements)
 	s.mux.HandleFunc("GET /api/v1/tickets", s.handleListTickets)
 	s.mux.HandleFunc("POST /api/v1/tickets", s.handleCreateTicket)

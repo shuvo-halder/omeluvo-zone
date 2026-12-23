@@ -819,3 +819,247 @@ func (s *Server) downgradeToFree(sub store.Subscription, user store.User, now ti
 	s.audit(user.ID, "billing.downgraded_to_free", status)
 	s.emitWebhook(user.ID, "subscription.changed", map[string]any{"plan": "free", "status": status})
 }
+
+// --- Lemon Squeezy + Paddle webhooks (merchant-of-record fallback) -------
+//
+// Same money rules as Stripe: signature verified on the raw body,
+// event recorded for replay dedupe, strict amount+currency check in
+// verifyAndApply before any grant. Refund events go through the same
+// applyRefund bookkeeping as admin gateway refunds.
+
+func (s *Server) recordGatewayEvent(w http.ResponseWriter, gateway, eventID, eventType string, body []byte) bool {
+	now := time.Now().UTC()
+	inserted, err := s.store.RecordWebhookEvent(store.WebhookEvent{
+		ID: auth.NewID(), Gateway: gateway, EventID: eventID, EventType: eventType,
+		Payload: string(body), ProcessedAt: &now, CreatedAt: now,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Could not record webhook.")
+		return false
+	}
+	if !inserted {
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "duplicate": true})
+		return false
+	}
+	return true
+}
+
+// findGatewayPayment locates a payment by gateway txn id, else by the
+// invoice id round-tripped in checkout custom_data. statuses filters
+// the invoice fallback (empty = any).
+func (s *Server) findGatewayPayment(gateway, txnID, invoiceID string, statuses ...string) (store.Payment, bool) {
+	if txnID != "" {
+		if payment, ok := s.store.PaymentByGatewayTxn(gateway, txnID); ok {
+			return payment, true
+		}
+	}
+	if invoiceID == "" {
+		return store.Payment{}, false
+	}
+	for _, p := range s.store.ListPaymentsByInvoice(invoiceID) {
+		if p.Gateway != gateway {
+			continue
+		}
+		if len(statuses) == 0 {
+			return p, true
+		}
+		for _, status := range statuses {
+			if p.Status == status {
+				return p, true
+			}
+		}
+	}
+	return store.Payment{}, false
+}
+
+// applyWebhookRefund records a gateway-reported refund of delta minor
+// units (already deduped by event id / cumulative totals by caller).
+func (s *Server) applyWebhookRefund(payment store.Payment, delta int64, refundRef string, body []byte) {
+	if delta <= 0 || (payment.Status != "paid" && payment.Status != "partially_refunded") {
+		return
+	}
+	if remainder := payment.AmountMinor - payment.RefundAmountMinor; delta > remainder {
+		delta = remainder
+	}
+	if delta <= 0 {
+		return
+	}
+	payment.RefundStatus = "gateway_refunded"
+	if refundRef != "" {
+		payment.RefundGatewayRef = refundRef
+	}
+	payment.RawPayload = string(body)
+	s.applyRefund(&payment, delta, "", time.Now().UTC())
+	s.audit(payment.UserID, "billing."+payment.Gateway+"_refund_webhook",
+		fmt.Sprintf("%s amount=%d %s refund_ref=%s", payment.ID, delta, payment.Currency, refundRef))
+}
+
+func (s *Server) handleLemonSqueezyWebhook(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", "Could not read webhook body.")
+		return
+	}
+	if err := billing.VerifyLemonSqueezySignature(body, r.Header.Get("X-Signature"),
+		s.cfg.LemonSqueezyWebhookSecret); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_signature", "Webhook signature verification failed.")
+		return
+	}
+	var event struct {
+		Meta struct {
+			EventName  string            `json:"event_name"`
+			CustomData map[string]string `json:"custom_data"`
+		} `json:"meta"`
+		Data struct {
+			ID         string `json:"id"`
+			Type       string `json:"type"`
+			Attributes struct {
+				Status         string `json:"status"`
+				Total          int64  `json:"total"`
+				Currency       string `json:"currency"`
+				RefundedAmount int64  `json:"refunded_amount"`
+				OrderID        int64  `json:"order_id"`
+			} `json:"attributes"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &event); err != nil || event.Meta.EventName == "" || event.Data.ID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_event", "Webhook event is malformed.")
+		return
+	}
+	// Lemon Squeezy sends no event id: dedupe on event+object+state,
+	// including refunded_amount so partial-refund updates still apply.
+	eventID := fmt.Sprintf("%s:%s:%s:%d:%d", event.Meta.EventName, event.Data.ID,
+		event.Data.Attributes.Status, event.Data.Attributes.Total,
+		event.Data.Attributes.RefundedAmount)
+	if !s.recordGatewayEvent(w, "lemonsqueezy", eventID, event.Meta.EventName, body) {
+		return
+	}
+	attrs := event.Data.Attributes
+	invoiceID := event.Meta.CustomData["invoice_id"]
+	switch event.Meta.EventName {
+	case "order_created", "subscription_payment_success":
+		if attrs.Status != "paid" {
+			if attrs.Status == "failed" {
+				if payment, ok := s.findGatewayPayment("lemonsqueezy", "", invoiceID, "pending"); ok {
+					s.failPayment(payment, string(body))
+				}
+			} else {
+				s.logger.Printf("lemonsqueezy webhook %s: status %q, no grant", eventID, attrs.Status)
+			}
+			break
+		}
+		payment, ok := s.findGatewayPayment("lemonsqueezy", "", invoiceID, "pending")
+		if !ok {
+			s.logger.Printf("lemonsqueezy webhook %s: no matching pending payment (invoice %s)", eventID, invoiceID)
+			break
+		}
+		// Refund reference: the order id (subscription invoices carry
+		// their order_id; orders are their own id).
+		paymentRef := event.Data.ID
+		if attrs.OrderID != 0 {
+			paymentRef = fmt.Sprintf("%d", attrs.OrderID)
+		}
+		s.verifyAndApply(payment, billing.VerifyResult{
+			Paid: true, AmountMinor: attrs.Total, Currency: strings.ToUpper(attrs.Currency),
+			GatewayTxnID: event.Data.ID, GatewayPaymentRef: paymentRef, Raw: string(body),
+		})
+	case "order_refunded":
+		payment, ok := s.findGatewayPayment("lemonsqueezy", "", invoiceID, "paid", "partially_refunded")
+		if !ok {
+			s.logger.Printf("lemonsqueezy webhook %s: no matching paid payment (invoice %s)", eventID, invoiceID)
+			break
+		}
+		// refunded_amount is cumulative: apply only the new delta.
+		total := attrs.RefundedAmount
+		if total == 0 {
+			total = attrs.Total
+		}
+		s.applyWebhookRefund(payment, total-payment.RefundAmountMinor, event.Data.ID, body)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"received": true})
+}
+
+func (s *Server) handlePaddleWebhook(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", "Could not read webhook body.")
+		return
+	}
+	if err := billing.VerifyPaddleSignature(body, r.Header.Get("Paddle-Signature"),
+		s.cfg.PaddleWebhookSecret, time.Now()); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_signature", "Webhook signature verification failed.")
+		return
+	}
+	var event struct {
+		EventID   string `json:"event_id"`
+		EventType string `json:"event_type"`
+		Data      struct {
+			ID            string            `json:"id"`
+			Status        string            `json:"status"`
+			Action        string            `json:"action"`
+			TransactionID string            `json:"transaction_id"`
+			CurrencyCode  string            `json:"currency_code"`
+			CustomData    map[string]string `json:"custom_data"`
+			Details       struct {
+				Totals struct {
+					GrandTotal string `json:"grand_total"`
+				} `json:"totals"`
+			} `json:"details"`
+			Totals struct {
+				Total string `json:"total"`
+			} `json:"totals"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &event); err != nil || event.EventID == "" || event.EventType == "" {
+		writeError(w, http.StatusBadRequest, "invalid_event", "Webhook event is malformed.")
+		return
+	}
+	if !s.recordGatewayEvent(w, "paddle", event.EventID, event.EventType, body) {
+		return
+	}
+	data := event.Data
+	invoiceID := data.CustomData["invoice_id"]
+	switch event.EventType {
+	case "transaction.completed", "transaction.paid":
+		if data.Status != "completed" && data.Status != "paid" {
+			s.logger.Printf("paddle webhook %s: status %q, no grant", event.EventID, data.Status)
+			break
+		}
+		payment, ok := s.findGatewayPayment("paddle", data.ID, invoiceID, "pending")
+		if !ok {
+			s.logger.Printf("paddle webhook %s: no matching pending payment (txn %s)", event.EventID, data.ID)
+			break
+		}
+		amount, err := billing.ParseMinorAmount(data.Details.Totals.GrandTotal)
+		if err != nil {
+			amount = 0 // strict check in verifyAndApply rejects + audits
+		}
+		s.verifyAndApply(payment, billing.VerifyResult{
+			Paid: true, AmountMinor: amount, Currency: strings.ToUpper(data.CurrencyCode),
+			GatewayTxnID: data.ID, GatewayPaymentRef: data.ID, Raw: string(body),
+		})
+	case "transaction.payment_failed", "transaction.canceled":
+		if payment, ok := s.findGatewayPayment("paddle", data.ID, invoiceID, "pending"); ok {
+			s.failPayment(payment, string(body))
+		}
+	case "adjustment.created", "adjustment.updated":
+		if data.Action != "refund" || data.Status != "approved" {
+			break
+		}
+		payment, ok := s.findGatewayPayment("paddle", data.TransactionID, invoiceID, "paid", "partially_refunded")
+		if !ok {
+			s.logger.Printf("paddle webhook %s: no matching paid payment (txn %s)", event.EventID, data.TransactionID)
+			break
+		}
+		if payment.RefundGatewayRef == data.ID {
+			break // same adjustment already recorded (created+updated)
+		}
+		amount, err := billing.ParseMinorAmount(data.Totals.Total)
+		if err != nil || amount <= 0 {
+			s.logger.Printf("paddle webhook %s: bad refund total %q", event.EventID, data.Totals.Total)
+			break
+		}
+		s.applyWebhookRefund(payment, amount, data.ID, body)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"received": true})
+}

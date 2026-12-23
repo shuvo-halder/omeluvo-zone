@@ -11,6 +11,7 @@ import {
 
 const GATEWAY_LABELS: Record<string, string> = {
   bkash: "bKash (BDT)", nagad: "Nagad (BDT)", stripe: "Card via Stripe (USD)",
+  lemonsqueezy: "Card via Lemon Squeezy (USD)", paddle: "Card via Paddle (USD)",
   manual: "Manual / bank transfer", mock: "Mock checkout (dev/test only)",
 };
 
@@ -151,9 +152,9 @@ export default function BillingPage() {
             <label>
               Payment method{" "}
               <select value={gateway} onChange={(e) => setGateway(e.target.value)}>
-                {data.gateways.map((g) => (
-                  <option key={g.name} value={g.name} disabled={!g.configured}>
-                    {GATEWAY_LABELS[g.name] ?? g.name}{g.configured ? "" : " — not configured yet"}
+                {data.gateways.filter((g) => g.configured).map((g) => (
+                  <option key={g.name} value={g.name}>
+                    {GATEWAY_LABELS[g.name] ?? g.name}
                   </option>
                 ))}
               </select>
@@ -182,8 +183,8 @@ export default function BillingPage() {
               </table>
             </div>
             <p className="small muted">
-              bKash/Nagad charge in BDT, Stripe in USD. Gateways marked “not configured” need merchant
-              credentials from the platform owner; manual payment always works.
+              bKash/Nagad charge in BDT; Stripe, Lemon Squeezy and Paddle charge in USD. Only
+              configured gateways are listed; manual payment always works.
             </p>
           </section>
 

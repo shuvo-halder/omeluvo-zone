@@ -98,7 +98,7 @@ type Refunder interface {
 
 // Gateway is the adapter contract.
 type Gateway interface {
-	Name() string     // stripe | bkash | nagad | manual | mock
+	Name() string     // stripe | lemonsqueezy | paddle | bkash | nagad | manual | mock
 	Currency() string // USD | BDT (manual: either, reported as "")
 	Configured() bool
 	CreateCheckout(ctx context.Context, req CheckoutRequest) (CheckoutResult, error)
@@ -121,6 +121,8 @@ func NewRegistry(cfg config.Config, httpClient *http.Client) *Registry {
 	r := &Registry{byName: map[string]Gateway{}}
 	for _, g := range []Gateway{
 		&Stripe{cfg: cfg, http: httpClient},
+		&LemonSqueezy{cfg: cfg, http: httpClient},
+		&Paddle{cfg: cfg, http: httpClient},
 		&Bkash{cfg: cfg, http: httpClient},
 		&Nagad{cfg: cfg, http: httpClient},
 		&Manual{cfg: cfg},

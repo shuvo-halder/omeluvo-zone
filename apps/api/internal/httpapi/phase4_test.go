@@ -26,7 +26,8 @@ func phase4Server(t *testing.T) (*Server, *store.MemoryStore, http.Handler) {
 		JoinTokenTTL: 30 * time.Minute, PanelPublicURL: "http://localhost:3000",
 		APIPublicURL: "http://localhost:8080", AppEnv: "test",
 		BillingMockEnabled: true, StripeWebhookSecret: "whsec_test",
-		StripeSecretKey: "sk_test_x",
+		StripeSecretKey:           "sk_test_x",
+		LemonSqueezyWebhookSecret: "ls_whsec", PaddleWebhookSecret: "pdl_whsec",
 	}
 	st := store.NewMemoryStore()
 	srv := New(cfg, st, log.New(io.Discard, "", 0))
