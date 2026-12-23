@@ -3,6 +3,8 @@
 import Link from "next/link";
 import { useState, type FormEvent } from "react";
 import { BrandMark } from "@/components/PanelShell";
+import { AuthArt } from "@/components/AuthArt";
+import { AuthFooter, AuthNav } from "@/components/PublicPage";
 import { ApiError, forgotPassword } from "@/lib/api";
 
 export default function ForgotPasswordPage() {
@@ -32,7 +34,8 @@ export default function ForgotPasswordPage() {
 
   return (
     <main className="auth-page">
-      <BrandMark />
+      <AuthNav />
+      <AuthArt />
       <section className="card auth-card">
         <h1>Forgot your password?</h1>
         <p className="muted">
@@ -79,6 +82,7 @@ export default function ForgotPasswordPage() {
           Remembered it? <Link href="/login">Log in</Link>
         </p>
       </section>
+    <AuthFooter />
     </main>
   );
 }

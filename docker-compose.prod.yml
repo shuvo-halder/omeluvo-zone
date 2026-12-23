@@ -85,8 +85,12 @@ services:
     # source IP is always the pinned trusted one. Postgres is
     # reached via `backend`.
     networks:
-      - proxy
-      - backend
+      proxy:
+        # Pinned too: unpinned, the API can grab Caddy's 172.28.0.2
+        # first and Caddy then fails with "Address already in use"
+        # (found on the first real-VPS deploy, 2026-12-23).
+        ipv4_address: 172.28.0.3
+      backend:
     depends_on:
       postgres:
         condition: service_healthy

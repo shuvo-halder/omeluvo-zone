@@ -4,6 +4,8 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { BrandMark } from "@/components/PanelShell";
+import { AuthArt } from "@/components/AuthArt";
+import { AuthFooter, AuthNav } from "@/components/PublicPage";
 import { ApiError, login } from "@/lib/api";
 
 export default function LoginPage() {
@@ -44,7 +46,8 @@ export default function LoginPage() {
 
   return (
     <main className="auth-page">
-      <BrandMark />
+      <AuthNav />
+      <AuthArt />
       <section className="card auth-card">
         <h1>Welcome back</h1>
         <p className="muted">Log in to manage your VPS and apps.</p>
@@ -119,6 +122,7 @@ export default function LoginPage() {
           New to Omeluvo Zone? <Link href="/register">Create an account</Link>
         </p>
       </section>
+    <AuthFooter />
     </main>
   );
 }

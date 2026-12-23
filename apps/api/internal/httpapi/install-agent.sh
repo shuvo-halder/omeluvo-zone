@@ -23,7 +23,7 @@
 #   --purge            With --uninstall: delete /var/lib/omeluvo-zone too
 #   --dry-run          Print what would happen; change nothing
 #
-# Supported: Ubuntu 22.04 / 24.04, Debian 12 (amd64 + arm64).
+# Supported: Ubuntu 22.04 / 24.04, Debian 12, RHEL/Rocky/AlmaLinux/CentOS 9 (amd64 + arm64).
 set -euo pipefail
 
 PANEL_URL="${PANEL_URL:-__OZ_PANEL_URL__}"
@@ -96,13 +96,15 @@ if [ -r /etc/os-release ]; then
   OS_ID="${ID:-unknown}"; OS_VERSION="${VERSION_ID:-unknown}"
   OS_CODENAME="${VERSION_CODENAME:-}"
 fi
+OS_FAMILY="deb"
 case "$OS_ID:$OS_VERSION" in
   ubuntu:22.04|ubuntu:24.04|debian:12) ;;
+  rhel:9*|rocky:9*|almalinux:9*|centos:9*) OS_FAMILY="rhel" ;;
   *)
     if [ "$DRY_RUN" = "1" ]; then
-      log "warning: $OS_ID $OS_VERSION is not in the supported list (Ubuntu 22.04/24.04, Debian 12) — dry-run continues"
+      log "warning: $OS_ID $OS_VERSION is not in the supported list (Ubuntu 22.04/24.04, Debian 12, RHEL-family 9) — dry-run continues"
     else
-      echo "error: unsupported OS $OS_ID $OS_VERSION; supported: Ubuntu 22.04/24.04, Debian 12" >&2
+      echo "error: unsupported OS $OS_ID $OS_VERSION; supported: Ubuntu 22.04/24.04, Debian 12, RHEL/Rocky/AlmaLinux/CentOS 9" >&2
       exit 1
     fi
     ;;
@@ -132,6 +134,19 @@ if command -v docker >/dev/null 2>&1; then
   log "Docker already installed: $(docker --version 2>/dev/null || echo present)"
 elif [ "$SKIP_DOCKER" = "1" ]; then
   log "Docker missing but --skip-docker given; apps will fail until Docker is installed"
+elif [ "$OS_FAMILY" = "rhel" ]; then
+  log "installing Docker from the official Docker CE dnf repository"
+  # Docker publishes a RHEL repo and a CentOS repo; Rocky/Alma/CentOS
+  # use the CentOS one (same EL9 packages).
+  DOCKER_REPO="rhel"; [ "$OS_ID" != "rhel" ] && DOCKER_REPO="centos"
+  run dnf -y install dnf-plugins-core
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "[dry-run] dnf config-manager --add-repo https://download.docker.com/linux/$DOCKER_REPO/docker-ce.repo"
+  else
+    dnf config-manager --add-repo "https://download.docker.com/linux/$DOCKER_REPO/docker-ce.repo"
+  fi
+  run dnf -y install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  run systemctl enable --now docker
 else
   log "installing Docker from the official Docker apt repository"
   run apt-get update
@@ -149,6 +164,16 @@ else
   run apt-get update
   run apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
   run systemctl enable --now docker
+fi
+
+# firewalld (RHEL family): Docker manages its own chains for published
+# app ports, but 80/443 for the domain reverse proxy (Caddy container)
+# must be allowed explicitly. Runs even when Docker was pre-installed.
+if [ "$OS_FAMILY" = "rhel" ] && command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+  log "firewalld running: opening 80/443 for app domains"
+  run firewall-cmd --permanent --add-service=http
+  run firewall-cmd --permanent --add-service=https
+  run firewall-cmd --reload
 fi
 
 # --- agent binary ------------------------------------------------------------
@@ -215,6 +240,11 @@ WantedBy=multi-user.target
 UNIT
 fi
 
+# SELinux (RHEL family, enforcing): label the binary + unit so systemd
+# can execute them; no-op elsewhere.
+if command -v restorecon >/dev/null 2>&1; then
+  run restorecon -v "$BIN_PATH" "$UNIT_PATH" || true
+fi
 run systemctl daemon-reload
 run systemctl enable zone-agent
 run systemctl restart zone-agent
