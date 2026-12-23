@@ -3,11 +3,13 @@ import { useCallback, useEffect, useState } from "react";
 import {
   ApiError, adminCreatePlan, adminPlans, adminUpdatePlan, type Plan,
 } from "@/lib/api";
+import { SkeletonCards, useToast } from "@/components/ui";
 
 type Draft = Record<string, string>;
 
 export default function AdminPlansPage() {
-  const [plans, setPlans] = useState<Plan[]>([]);
+  const toast = useToast();
+  const [plans, setPlans] = useState<Plan[] | null>(null);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -40,7 +42,7 @@ export default function AdminPlansPage() {
         price_bdt_paisa: Math.round(Number(d.price_bdt) * 100),
         is_active: d.is_active === "true",
       });
-      setNotice(`Plan ${slug} saved.`);
+      setNotice(`Plan ${slug} saved.`); toast(`Plan ${slug} saved.`);
       await load();
     } catch (e) { setError(e instanceof ApiError ? e.message : "Save failed."); }
   }
@@ -50,7 +52,7 @@ export default function AdminPlansPage() {
       <div className="page-head"><h1>Plans</h1><p>Limits and draft prices. Edits survive restarts.</p></div>
       {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
       {notice ? <div className="alert alert-success" role="status">{notice}</div> : null}
-      {plans.map((p) => {
+      {plans === null ? <SkeletonCards count={3} /> : plans.map((p) => {
         const d = drafts[p.slug] ?? ({} as Draft);
         const set = (k: string, v: string) => setDrafts((prev) => ({ ...prev, [p.slug]: { ...prev[p.slug], [k]: v } }));
         return (
@@ -88,7 +90,7 @@ export default function AdminPlansPage() {
               price_bdt_paisa: Math.round(Number(form.get("price_bdt")) * 100),
               is_active: true,
             });
-            setNotice("Plan created."); await load();
+            setNotice("Plan created."); toast("Plan created."); await load();
           } catch (err) { setError(err instanceof ApiError ? err.message : "Create failed."); }
         }}>
           <p>

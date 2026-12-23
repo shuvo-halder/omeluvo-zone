@@ -237,6 +237,7 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/plan", s.handleAdminSetUserPlan)
 	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/suspend", s.handleAdminSuspendUser)
 	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/unsuspend", s.handleAdminUnsuspendUser)
+	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/reset-link", s.handleAdminUserResetLink)
 	s.mux.HandleFunc("GET /api/v1/admin/vps", s.handleAdminVPS)
 	s.mux.HandleFunc("GET /api/v1/admin/apps", s.handleAdminApps)
 	s.mux.HandleFunc("GET /api/v1/admin/plans", s.handleAdminPlans)

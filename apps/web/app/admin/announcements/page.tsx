@@ -5,9 +5,12 @@ import {
   adminDeleteAnnouncement, adminUpdateAnnouncement, formatDateTime,
   type Announcement,
 } from "@/lib/api";
+import { EmptyState, SkeletonRows, useConfirm, useToast } from "@/components/ui";
 
 export default function AdminAnnouncementsPage() {
-  const [list, setList] = useState<Announcement[]>([]);
+  const toast = useToast();
+  const confirm = useConfirm();
+  const [list, setList] = useState<Announcement[] | null>(null);
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [kind, setKind] = useState("announcement");
@@ -27,7 +30,7 @@ export default function AdminAnnouncementsPage() {
           e.preventDefault();
           try {
             await adminCreateAnnouncement({ title, body, active: true, kind, status: kind === "announcement" ? "" : status });
-            setTitle(""); setBody(""); await load();
+            setTitle(""); setBody(""); await load(); toast("Announcement published.");
           } catch (err) { setError(err instanceof ApiError ? err.message : "Create failed."); }
         }}>
           <p><input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Title" required style={{ width: "100%" }} /></p>
@@ -53,15 +56,26 @@ export default function AdminAnnouncementsPage() {
           </p>
           <button type="submit" className="btn btn-primary btn-sm">Publish</button>
         </form>
+        {title || body ? (
+          <div style={{ marginTop: "1rem" }}>
+            <p className="small muted">Preview (customer panel / status page)</p>
+            <div className="alert alert-info" role="note">
+              <strong>{title || "Title"}</strong>{body ? <> — {body}</> : null}
+              {kind !== "announcement" ? <> <span className="badge badge-pending">{kind} · {status}</span></> : null}
+            </div>
+          </div>
+        ) : null}
       </section>
       <section className="card" style={{ marginTop: "1.25rem" }}>
-        {list.length === 0 ? <p className="muted">No announcements.</p> : (
+        {list === null ? <SkeletonRows />
+          : list.length === 0 ? <EmptyState title="No announcements" body="Publish one above; incidents also appear on the public status page." />
+          : (
           <div className="table-wrap"><table>
             <thead><tr><th>Title</th><th>Body</th><th>Kind</th><th>Active</th><th>Created</th><th>Actions</th></tr></thead>
             <tbody>{list.map((a) => (
               <tr key={a.id}><td>{a.title}</td><td>{a.body}</td>
                 <td><span className="badge">{a.kind ?? "announcement"}{a.status ? ` · ${a.status}` : ""}</span></td>
-                <td><span className="badge">{a.active ? "yes" : "no"}</span></td>
+                <td><span className={a.active ? "badge badge-online" : "badge badge-muted"}>{a.active ? "yes" : "no"}</span></td>
                 <td>{formatDateTime(a.created_at)}</td>
                 <td style={{ whiteSpace: "nowrap" }}>
                   {(a.kind === "incident" || a.kind === "maintenance") ? (
@@ -80,7 +94,10 @@ export default function AdminAnnouncementsPage() {
                     await load();
                   }}>{a.active ? "Deactivate" : "Activate"}</button>{" "}
                   <button type="button" className="btn btn-danger btn-sm" onClick={async () => {
-                    await adminDeleteAnnouncement(a.id); await load();
+                    if (!(await confirm({ title: "Delete announcement?", danger: true, confirmLabel: "Delete",
+                      message: `"${a.title}" will be removed permanently.` }))) return;
+                    try { await adminDeleteAnnouncement(a.id); await load(); toast("Announcement deleted."); }
+                    catch (e) { toast(e instanceof ApiError ? e.message : "Delete failed.", "error"); }
                   }}>Delete</button>
                 </td></tr>))}
             </tbody></table></div>)}
