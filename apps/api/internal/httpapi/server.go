@@ -106,6 +106,19 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	s.mux.HandleFunc("PUT /api/v1/team/members/{id}", s.handleUpdateTeamMember)
 	s.mux.HandleFunc("DELETE /api/v1/team/members/{id}", s.handleDeleteTeamMember)
 
+	// Developer API keys + outbound webhooks (session-only management;
+	// API keys are blocked from these routes in authenticateAPIKey).
+	s.mux.HandleFunc("POST /api/v1/api-keys", s.handleCreateAPIKey)
+	s.mux.HandleFunc("GET /api/v1/api-keys", s.handleListAPIKeys)
+	s.mux.HandleFunc("DELETE /api/v1/api-keys/{id}", s.handleRevokeAPIKey)
+	s.mux.HandleFunc("POST /api/v1/webhooks", s.handleCreateWebhook)
+	s.mux.HandleFunc("GET /api/v1/webhooks", s.handleListWebhooks)
+	s.mux.HandleFunc("PUT /api/v1/webhooks/{id}", s.handleUpdateWebhook)
+	s.mux.HandleFunc("DELETE /api/v1/webhooks/{id}", s.handleDeleteWebhook)
+	s.mux.HandleFunc("POST /api/v1/webhooks/{id}/test", s.handleTestWebhook)
+	s.mux.HandleFunc("POST /api/v1/webhooks/{id}/rotate-secret", s.handleRotateWebhookSecret)
+	s.mux.HandleFunc("GET /api/v1/webhooks/{id}/deliveries", s.handleListWebhookDeliveries)
+
 	s.mux.HandleFunc("POST /api/v1/ws-ticket", s.handleWSTicket)
 	s.mux.HandleFunc("GET /api/v1/me", s.handleMe)
 	s.mux.HandleFunc("GET /api/v1/plans", s.handlePlans)
@@ -383,6 +396,9 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (store.Use
 	if token == "" {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required.")
 		return store.User{}, false
+	}
+	if strings.HasPrefix(token, apiKeyPrefix) {
+		return s.authenticateAPIKey(w, r, token)
 	}
 	sess, ok := s.store.SessionByTokenHash(auth.HashToken(token))
 	if !ok || sess.Revoked || !time.Now().UTC().Before(sess.ExpiresAt) {

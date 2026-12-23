@@ -1769,3 +1769,92 @@ export function fetchAppServices(id: string): Promise<{
 }> {
   return apiFetch(`/api/v1/apps/${id}/services`);
 }
+
+/* ------------------------------------------------------------------ */
+/* Developer API keys + webhooks                                       */
+/* ------------------------------------------------------------------ */
+
+export interface ApiKeyInfo {
+  id: string;
+  name: string;
+  prefix: string;
+  scopes: "read" | "write";
+  created_at: string;
+  last_used_at?: string;
+  expires_at?: string;
+  revoked: boolean;
+  key?: string; // only on create
+}
+
+export function listApiKeys(): Promise<{ api_keys: ApiKeyInfo[] }> {
+  return apiFetch("/api/v1/api-keys");
+}
+
+export function createApiKey(input: {
+  name: string;
+  scopes: "read" | "write";
+  expires_in?: string;
+}): Promise<{ api_key: ApiKeyInfo }> {
+  return apiFetch("/api/v1/api-keys", { method: "POST", body: input });
+}
+
+export function revokeApiKey(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/v1/api-keys/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export interface WebhookInfo {
+  id: string;
+  url: string;
+  events: string[];
+  enabled: boolean;
+  created_at: string;
+  secret?: string; // only on create / rotate
+}
+
+export interface WebhookDeliveryInfo {
+  id: string;
+  webhook_id: string;
+  event: string;
+  status: string;
+  response_code: number;
+  attempts: number;
+  error: string;
+  created_at: string;
+  next_retry_at?: string;
+}
+
+export function listWebhooks(): Promise<{ webhooks: WebhookInfo[]; events: string[] }> {
+  return apiFetch("/api/v1/webhooks");
+}
+
+export function createWebhook(input: {
+  url: string;
+  events: string[];
+}): Promise<{ webhook: WebhookInfo }> {
+  return apiFetch("/api/v1/webhooks", { method: "POST", body: input });
+}
+
+export function updateWebhook(
+  id: string,
+  input: { url?: string; events?: string[]; enabled?: boolean },
+): Promise<{ webhook: WebhookInfo }> {
+  return apiFetch(`/api/v1/webhooks/${encodeURIComponent(id)}`, { method: "PUT", body: input });
+}
+
+export function deleteWebhook(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/v1/webhooks/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export function testWebhook(id: string): Promise<{ delivery: WebhookDeliveryInfo }> {
+  return apiFetch(`/api/v1/webhooks/${encodeURIComponent(id)}/test`, { method: "POST" });
+}
+
+export function rotateWebhookSecret(id: string): Promise<{ webhook: WebhookInfo }> {
+  return apiFetch(`/api/v1/webhooks/${encodeURIComponent(id)}/rotate-secret`, { method: "POST" });
+}
+
+export function listWebhookDeliveries(
+  id: string,
+): Promise<{ deliveries: WebhookDeliveryInfo[] }> {
+  return apiFetch(`/api/v1/webhooks/${encodeURIComponent(id)}/deliveries`);
+}

@@ -327,6 +327,9 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	}
 	s.hub.agents[node.ID] = conn
 	s.hub.mu.Unlock()
+	if node.Status != store.NodeStatusOnline {
+		s.emitWebhook(node.OwnerID, "node.online", map[string]any{"node_id": node.ID, "name": node.Name})
+	}
 	_ = s.store.UpdateNodeHeartbeat(node.ID, node.AgentVersion, node.Capacity, time.Now().UTC())
 	_ = s.store.UpdateNodePublicIP(node.ID, s.clientIP(r))
 	s.logger.Printf("agent connected node=%s name=%s auth=%s", node.ID, node.Name, authMode)
@@ -334,11 +337,15 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	go s.syncProxy(node.ID, "")
 	defer func() {
 		s.hub.mu.Lock()
-		if s.hub.agents[node.ID] == conn {
+		wasCurrent := s.hub.agents[node.ID] == conn
+		if wasCurrent {
 			delete(s.hub.agents, node.ID)
 		}
 		s.hub.mu.Unlock()
-		_ = s.store.SetNodeStatus(node.ID, store.NodeStatusOffline)
+		if wasCurrent {
+			_ = s.store.SetNodeStatus(node.ID, store.NodeStatusOffline)
+			s.emitWebhook(node.OwnerID, "node.offline", map[string]any{"node_id": node.ID, "name": node.Name})
+		}
 		_ = ws.Close()
 		s.logger.Printf("agent disconnected node=%s", node.ID)
 	}()
@@ -437,6 +444,10 @@ func (s *Server) handleAgentMessage(node store.Node, msg AgentMessage) {
 				srv.Status == store.ServerStatusOnline {
 				go s.fireAlert(srv.OwnerID, node.ID, srv.ID, "app_down",
 					"App "+srv.Name+" went "+msg.Status+".", false)
+				s.emitWebhook(srv.OwnerID, "app.offline", map[string]any{"app_id": srv.ID, "name": srv.Name, "node_id": node.ID, "status": msg.Status})
+			}
+			if msg.Status == store.ServerStatusOnline && srv.Status != store.ServerStatusOnline {
+				s.emitWebhook(srv.OwnerID, "app.online", map[string]any{"app_id": srv.ID, "name": srv.Name, "node_id": node.ID})
 			}
 			if msg.Status != "" {
 				_ = s.store.UpdateServerState(msg.ServerID, msg.Status, msg.ContainerID)

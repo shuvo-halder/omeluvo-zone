@@ -219,6 +219,7 @@ func (s *Server) runBackup(b store.Backup, retention int) {
 	if !ok {
 		b.Status, b.Error = "failed", "app no longer exists"
 		_ = s.store.UpdateBackup(b)
+		s.emitBackupWebhook(b)
 		return
 	}
 	payload := map[string]any{"backup_id": b.ID, "storage": b.Storage}
@@ -227,6 +228,7 @@ func (s *Server) runBackup(b store.Backup, retention int) {
 		if err != nil {
 			b.Status, b.Error = "failed", err.Error()
 			_ = s.store.UpdateBackup(b)
+			s.emitBackupWebhook(b)
 			return
 		}
 		payload["s3"] = s3
@@ -254,6 +256,7 @@ func (s *Server) runBackup(b store.Backup, retention int) {
 		b.Status, b.Path, b.SizeBytes, b.CompletedAt = "completed", res.Path, res.SizeBytes, &now
 	}
 	_ = s.store.UpdateBackup(b)
+	s.emitBackupWebhook(b)
 	if b.Status == "completed" && retention > 0 {
 		s.pruneBackups(srv, retention)
 	}
@@ -952,11 +955,13 @@ func (s *Server) schedulerTick(now time.Time) {
 		go s.runCronJob(job)
 	}
 	s.billingTick(now)
+	s.webhookRetryTick(now)
 	s.store.PruneMetrics(now.Add(-7 * 24 * time.Hour))
 	for _, node := range s.store.ListAllNodes() {
 		if node.Status == store.NodeStatusOnline && node.LastHeartbeatAt != nil &&
 			now.Sub(*node.LastHeartbeatAt) > 3*time.Minute && !s.hub.AgentOnline(node.ID) {
 			_ = s.store.SetNodeStatus(node.ID, store.NodeStatusOffline)
+			s.emitWebhook(node.OwnerID, "node.offline", map[string]any{"node_id": node.ID, "name": node.Name})
 			go s.fireAlert(node.OwnerID, node.ID, "", "vps_offline",
 				fmt.Sprintf("VPS %s went offline (no heartbeat for 3+ minutes).", node.Name), false)
 		}
