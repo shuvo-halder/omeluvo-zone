@@ -182,6 +182,13 @@ func (h *Hub) AgentOnline(nodeID string) bool {
 	return ok
 }
 
+// OnlineCount reports how many agents are currently connected.
+func (h *Hub) OnlineCount() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.agents)
+}
+
 // DisconnectAgent drops a node's live agent connection (token
 // rotation/revocation, audit #8). True when a connection was dropped.
 // The agent's reconnect attempt then fails auth with the old token.

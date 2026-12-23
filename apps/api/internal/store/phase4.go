@@ -96,6 +96,8 @@ type Announcement struct {
 	ID        string
 	Title     string
 	Body      string
+	Kind      string // announcement|incident|maintenance (0013)
+	Status    string // incident: investigating|identified|monitoring|resolved
 	Active    bool
 	StartsAt  *time.Time
 	EndsAt    *time.Time
@@ -459,6 +461,9 @@ func (s *MemoryStore) CreateAnnouncement(v Announcement) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.phase4Init()
+	if v.Kind == "" {
+		v.Kind = "announcement"
+	}
 	s.announceByID[v.ID] = v
 	return nil
 }

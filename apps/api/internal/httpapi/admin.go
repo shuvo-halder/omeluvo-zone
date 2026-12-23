@@ -662,9 +662,41 @@ func refundJSON(payment store.Payment, manualReason string) map[string]any {
 type announcementRequest struct {
 	Title    string  `json:"title"`
 	Body     string  `json:"body"`
+	Kind     string  `json:"kind"`   // announcement|incident|maintenance
+	Status   string  `json:"status"` // incident lifecycle, see validIncidentStatus
 	Active   *bool   `json:"active"`
 	StartsAt *string `json:"starts_at"`
 	EndsAt   *string `json:"ends_at"`
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
+
+// validAnnouncementKindStatus normalizes kind/status; ok=false on bad input.
+func validAnnouncementKindStatus(kind, status string) (string, string, bool) {
+	kind = strings.TrimSpace(kind)
+	if kind == "" {
+		kind = "announcement"
+	}
+	if kind != "announcement" && kind != "incident" && kind != "maintenance" {
+		return "", "", false
+	}
+	status = strings.TrimSpace(status)
+	if kind == "announcement" {
+		return kind, "", true
+	}
+	if status == "" {
+		status = "investigating"
+	}
+	switch status {
+	case "investigating", "identified", "monitoring", "resolved":
+		return kind, status, true
+	}
+	return "", "", false
 }
 
 func parseOptionalTime(v *string) (*time.Time, bool) {
@@ -715,9 +747,15 @@ func (s *Server) handleAdminCreateAnnouncement(w http.ResponseWriter, r *http.Re
 	if req.Active != nil {
 		active = *req.Active
 	}
+	kind, status, ok := validAnnouncementKindStatus(req.Kind, req.Status)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "validation_error", "kind must be announcement|incident|maintenance and status investigating|identified|monitoring|resolved.")
+		return
+	}
 	now := time.Now().UTC()
 	a := store.Announcement{
 		ID: auth.NewID(), Title: title, Body: strings.TrimSpace(req.Body),
+		Kind: kind, Status: status,
 		Active: active, StartsAt: starts, EndsAt: ends, CreatedAt: now, UpdatedAt: now,
 	}
 	if err := s.store.CreateAnnouncement(a); err != nil {
@@ -754,6 +792,15 @@ func (s *Server) handleAdminUpdateAnnouncement(w http.ResponseWriter, r *http.Re
 		existing.Title = strings.TrimSpace(req.Title)
 	}
 	existing.Body = strings.TrimSpace(req.Body)
+	if strings.TrimSpace(req.Kind) != "" || strings.TrimSpace(req.Status) != "" {
+		kind, status, ok := validAnnouncementKindStatus(
+			firstNonEmpty(req.Kind, existing.Kind), firstNonEmpty(req.Status, existing.Status))
+		if !ok {
+			writeError(w, http.StatusBadRequest, "validation_error", "kind must be announcement|incident|maintenance and status investigating|identified|monitoring|resolved.")
+			return
+		}
+		existing.Kind, existing.Status = kind, status
+	}
 	if req.Active != nil {
 		existing.Active = *req.Active
 	}

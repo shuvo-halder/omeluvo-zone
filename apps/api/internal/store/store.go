@@ -293,6 +293,10 @@ type Store interface {
 	UpdateAnnouncement(v Announcement) error
 	DeleteAnnouncement(id string) error
 	ListAnnouncements(activeOnly bool, now time.Time) []Announcement
+	// Public status page history (migration 0013).
+	RecordStatusCheck(c StatusCheck) error
+	ListStatusChecks(since time.Time) []StatusCheck
+	PruneStatusChecks(before time.Time)
 	CreateTicket(v Ticket) error
 	TicketByID(id string) (Ticket, bool)
 	ListTicketsByUser(userID string) []Ticket
@@ -419,6 +423,7 @@ type MemoryStore struct {
 	apiKeysByID      map[string]APIKey
 	webhooksByID     map[string]Webhook
 	deliveriesByID   map[string]WebhookDelivery
+	statusChecks     []StatusCheck
 	teamInvitesByID  map[string]TeamInvite
 	invoiceSeq       int64
 }

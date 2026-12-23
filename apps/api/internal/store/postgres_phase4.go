@@ -475,12 +475,12 @@ func (s *PostgresStore) ListWebhookEvents(limit int) []WebhookEvent {
 
 // --- Announcements -----------------------------------------------------------
 
-const announcementCols = `id::text,title,body,is_active,starts_at,ends_at,created_at,updated_at`
+const announcementCols = `id::text,title,body,kind,status,is_active,starts_at,ends_at,created_at,updated_at`
 
 func scanAnnouncement(row interface{ Scan(...any) error }) (Announcement, error) {
 	var v Announcement
 	var starts, ends sql.NullTime
-	err := row.Scan(&v.ID, &v.Title, &v.Body, &v.Active, &starts, &ends, &v.CreatedAt, &v.UpdatedAt)
+	err := row.Scan(&v.ID, &v.Title, &v.Body, &v.Kind, &v.Status, &v.Active, &starts, &ends, &v.CreatedAt, &v.UpdatedAt)
 	if starts.Valid {
 		v.StartsAt = &starts.Time
 	}
@@ -491,16 +491,22 @@ func scanAnnouncement(row interface{ Scan(...any) error }) (Announcement, error)
 }
 
 func (s *PostgresStore) CreateAnnouncement(v Announcement) error {
-	_, err := s.db.Exec(`INSERT INTO announcements(id,title,body,is_active,starts_at,ends_at,created_at,updated_at)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
-		v.ID, v.Title, v.Body, v.Active, v.StartsAt, v.EndsAt, v.CreatedAt, v.UpdatedAt)
+	if v.Kind == "" {
+		v.Kind = "announcement"
+	}
+	_, err := s.db.Exec(`INSERT INTO announcements(id,title,body,kind,status,is_active,starts_at,ends_at,created_at,updated_at)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+		v.ID, v.Title, v.Body, v.Kind, v.Status, v.Active, v.StartsAt, v.EndsAt, v.CreatedAt, v.UpdatedAt)
 	return err
 }
 
 func (s *PostgresStore) UpdateAnnouncement(v Announcement) error {
-	res, err := s.db.Exec(`UPDATE announcements SET title=$2,body=$3,is_active=$4,starts_at=$5,
-		ends_at=$6,updated_at=$7 WHERE id=$1`,
-		v.ID, v.Title, v.Body, v.Active, v.StartsAt, v.EndsAt, v.UpdatedAt)
+	if v.Kind == "" {
+		v.Kind = "announcement"
+	}
+	res, err := s.db.Exec(`UPDATE announcements SET title=$2,body=$3,kind=$4,status=$5,is_active=$6,starts_at=$7,
+		ends_at=$8,updated_at=$9 WHERE id=$1`,
+		v.ID, v.Title, v.Body, v.Kind, v.Status, v.Active, v.StartsAt, v.EndsAt, v.UpdatedAt)
 	if err != nil {
 		return err
 	}

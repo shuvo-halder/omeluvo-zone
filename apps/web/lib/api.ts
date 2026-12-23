@@ -892,6 +892,8 @@ export interface Announcement {
   id: string;
   title: string;
   body: string;
+  kind?: string;
+  status?: string;
   active: boolean;
   starts_at?: string | null;
   ends_at?: string | null;
@@ -1857,4 +1859,36 @@ export function listWebhookDeliveries(
   id: string,
 ): Promise<{ deliveries: WebhookDeliveryInfo[] }> {
   return apiFetch(`/api/v1/webhooks/${encodeURIComponent(id)}/deliveries`);
+}
+
+/* Public status page (no auth). */
+export interface StatusDay {
+  date: string;
+  uptime_pct: number | null;
+  worst_status: string;
+}
+export interface StatusIncident {
+  id: string;
+  title: string;
+  body: string;
+  kind: string;
+  status: string;
+  starts_at?: string | null;
+  ends_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+export interface PublicStatus {
+  status: string;
+  checked_at: string;
+  components: { panel_api: string; database: string; agent_channel: string };
+  uptime_24h_pct: number | null;
+  uptime_30d_pct: number | null;
+  history: StatusDay[];
+  incidents: StatusIncident[];
+}
+export async function publicStatus(): Promise<PublicStatus> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/status`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`status ${res.status}`);
+  return (await res.json()) as PublicStatus;
 }

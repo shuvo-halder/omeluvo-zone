@@ -705,6 +705,7 @@ func (s *Server) handleGetInvoice(w http.ResponseWriter, r *http.Request) {
 func announcementJSON(v store.Announcement) map[string]any {
 	return map[string]any{
 		"id": v.ID, "title": v.Title, "body": v.Body, "active": v.Active,
+		"kind": v.Kind, "status": v.Status,
 		"starts_at": tsPtr(v.StartsAt), "ends_at": tsPtr(v.EndsAt),
 		"created_at": v.CreatedAt.UTC().Format(time.RFC3339),
 	}
