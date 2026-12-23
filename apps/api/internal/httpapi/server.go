@@ -175,6 +175,7 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 		s.mux.HandleFunc("GET "+prefix+"/{id}/host", s.handleHostStatus)
 		s.mux.HandleFunc("PUT "+prefix+"/{id}/host", s.handleHostToggle)
 		s.mux.HandleFunc("POST "+prefix+"/{id}/host/exec", s.handleHostExec)
+		s.mux.HandleFunc("GET "+prefix+"/{id}/host/terminal", s.handleHostTerminalWS)
 		s.mux.HandleFunc("GET "+prefix+"/{id}/host/firewall", s.handleHostFirewallList)
 		s.mux.HandleFunc("POST "+prefix+"/{id}/host/firewall/rules", s.handleHostFirewallAdd)
 		s.mux.HandleFunc("DELETE "+prefix+"/{id}/host/firewall/rules", s.handleHostFirewallRemove)

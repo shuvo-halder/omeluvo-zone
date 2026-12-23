@@ -64,3 +64,14 @@ Domain: zone.omeluvo.online (DNS A record pre-existing).
 - S3 backup storage, payment gateways (merchant accounts, issue #22).
 - Install script downloading the agent from GitHub Releases
   (needs release tag, issue #21).
+
+## VPS console (host PTY) — added after acceptance
+
+Full interactive root shell per VPS: Dashboard -> My VPS -> Host tools
+(owner enables opt-in) -> VPS Console -> Connect console. Agent spawns
+a login shell on a real PTY (`host_terminal_*` actions, stdlib-only
+/dev/ptmx ioctls); panel gates owner/admin + opt-in + single-use
+`host-terminal` WS ticket, audits `host.console.start/stop`, 30-minute
+session cap, max 4 concurrent sessions per agent. Verified by agent
+PTY test (echo marker, /dev/pts, winsize/resize) and API fake-agent
+WS round-trip test; real-VPS check still to do after deploy.

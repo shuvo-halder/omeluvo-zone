@@ -139,6 +139,9 @@ was verified with fakes because the build VM has no Docker daemon.
       redirects.
 - [ ] File manager: upload/edit/download a file in the WordPress volume.
 - [ ] Web terminal opens into the WordPress container.
+- [ ] VPS Console: enable Host tools on the VPS page (owner), Connect
+      console → root shell prompt; `top`/`vim` work, resize works,
+      Disconnect closes the session. Member/viewer cannot open it.
 - [ ] Manual backup → delete a file → restore → file is back.
 - [ ] Scheduled backup + retention behave; S3 backup to a real bucket
       if you offer it.

@@ -36,8 +36,9 @@ const wsTicketTTL = 60 * time.Second
 
 // Browser socket purposes a ticket can be bound to.
 const (
-	wsPurposeConsole  = "console"
-	wsPurposeTerminal = "terminal"
+	wsPurposeConsole      = "console"
+	wsPurposeTerminal     = "terminal"
+	wsPurposeHostTerminal = "host-terminal" // server_id field carries the node ID
 )
 
 type wsTicket struct {
@@ -48,7 +49,9 @@ type wsTicket struct {
 }
 
 // handleWSTicket issues a single-use browser WebSocket ticket.
-// Body: {"purpose":"console"|"terminal","server_id":"..."}.
+// Body: {"purpose":"console"|"terminal"|"host-terminal","server_id":"..."}.
+// For host-terminal, server_id is the VPS node ID and the gates are the
+// host-tools ones: owner/admin + per-node opt-in enabled.
 func (s *Server) handleWSTicket(w http.ResponseWriter, r *http.Request) {
 	user, ok := s.authenticate(w, r)
 	if !ok {
@@ -61,9 +64,14 @@ func (s *Server) handleWSTicket(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if req.Purpose != wsPurposeConsole && req.Purpose != wsPurposeTerminal {
+	if req.Purpose != wsPurposeConsole && req.Purpose != wsPurposeTerminal &&
+		req.Purpose != wsPurposeHostTerminal {
 		writeError(w, http.StatusBadRequest, "validation_error",
-			"purpose must be \"console\" or \"terminal\".")
+			"purpose must be \"console\", \"terminal\" or \"host-terminal\".")
+		return
+	}
+	if req.Purpose == wsPurposeHostTerminal {
+		s.issueHostTerminalTicket(w, user, strings.TrimSpace(req.ServerID))
 		return
 	}
 	srv, ok := s.store.ServerByID(strings.TrimSpace(req.ServerID))
@@ -227,4 +235,58 @@ func (s *Server) authenticateBrowserWS(w http.ResponseWriter, r *http.Request, p
 		return store.User{}, false
 	}
 	return user, true
+}
+
+// issueHostTerminalTicket binds a ticket to (user, host-terminal, node)
+// after the host-tools gates: node visible (else 404), owner/admin,
+// opt-in enabled (else 403 host_tools_disabled).
+func (s *Server) issueHostTerminalTicket(w http.ResponseWriter, user store.User, nodeID string) {
+	node, ok := s.store.NodeByID(nodeID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "VPS not found.")
+		return
+	}
+	role, related := s.teamRole(user, node.OwnerID)
+	if !related {
+		writeError(w, http.StatusNotFound, "not_found", "VPS not found.")
+		return
+	}
+	if !requireRole(w, role, store.TeamRoleAdmin) {
+		return
+	}
+	if !node.HostToolsEnabled {
+		writeError(w, http.StatusForbidden, "host_tools_disabled",
+			"Host tools are not enabled for this VPS. The owner can enable them on the VPS page.")
+		return
+	}
+	raw, err := auth.GenerateToken()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Could not issue ticket.")
+		return
+	}
+	now := time.Now().UTC()
+	s.wsTicketsMu.Lock()
+	if s.wsTickets == nil {
+		s.wsTickets = map[string]wsTicket{}
+	}
+	for hash, t := range s.wsTickets {
+		if !now.Before(t.expiresAt) {
+			delete(s.wsTickets, hash)
+		}
+	}
+	s.wsTickets[auth.HashToken(raw)] = wsTicket{
+		userID:    user.ID,
+		purpose:   wsPurposeHostTerminal,
+		serverID:  node.ID,
+		expiresAt: now.Add(wsTicketTTL),
+	}
+	s.wsTicketsMu.Unlock()
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"ticket":             raw,
+		"purpose":            wsPurposeHostTerminal,
+		"server_id":          node.ID,
+		"node_id":            node.ID,
+		"expires_in_seconds": int(wsTicketTTL.Seconds()),
+		"expires_at":         now.Add(wsTicketTTL).Format(time.RFC3339),
+	})
 }

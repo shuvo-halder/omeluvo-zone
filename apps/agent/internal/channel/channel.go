@@ -134,6 +134,7 @@ type Manager struct {
 	mu            sync.Mutex
 	logStops      map[string]context.CancelFunc
 	terminals     map[string]*termSession
+	hostTerminals map[string]*hostTermSession
 	backupDirPath string           // test override; env OZ_BACKUP_DIR otherwise
 	hostTools     *hosttools.Tools // audit #12; lazy default, test override
 	// Audit #13 readiness/deploy test overrides (zero = defaults).
@@ -508,6 +509,14 @@ func (m *Manager) Handle(ctx context.Context, cmd Command) {
 		m.handleTerminalClose(cmd)
 	case "host_exec":
 		m.handleHostExec(ctx, cmd)
+	case "host_terminal_start":
+		m.handleHostTerminalStart(cmd)
+	case "host_terminal_input":
+		m.handleHostTerminalInput(cmd)
+	case "host_terminal_resize":
+		m.handleHostTerminalResize(cmd)
+	case "host_terminal_close":
+		m.handleHostTerminalClose(cmd)
 	case "host_firewall_list", "host_firewall_add", "host_firewall_remove":
 		m.handleHostFirewall(ctx, cmd)
 	case "host_ssh_keys_list", "host_ssh_key_add", "host_ssh_key_remove":

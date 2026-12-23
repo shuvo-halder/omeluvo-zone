@@ -179,3 +179,166 @@ func TestHostToolsGatesAndFakeAgent(t *testing.T) {
 		t.Fatalf("admin exec after disable: %d", code)
 	}
 }
+
+// VPS console (host PTY): ticket gates mirror host tools, and a browser
+// socket round-trips through a fake agent (start/input/data/close).
+func TestHostTerminalGatesAndFakeAgent(t *testing.T) {
+	f := newTeamFixture(t)
+	_ = f.st.UpdateUserPlan(f.ownerID, "team")
+	ownerToken := login(t, f.h, "owner@example.com")
+	memberToken, _ := f.inviteAndAccept(t, ownerToken, "cmember@example.com", "member")
+	adminToken, _ := f.inviteAndAccept(t, ownerToken, "cadmin@example.com", "admin")
+
+	ticket := func(token string) (int, map[string]any) {
+		return doJSON(t, f.h, "POST", "/api/v1/ws-ticket", token,
+			map[string]any{"purpose": "host-terminal", "server_id": f.nodeID})
+	}
+	// Opt-in off: owner refused with host_tools_disabled.
+	code, body := ticket(ownerToken)
+	if code != http.StatusForbidden {
+		t.Fatalf("ticket while disabled: %d %v", code, body)
+	}
+	if e, _ := body["error"].(map[string]any); e["code"] != "host_tools_disabled" {
+		t.Fatalf("disabled code: %v", body)
+	}
+	// Enable, then member is refused (admin+ only).
+	code, _ = doJSON(t, f.h, "PUT", "/api/v1/vps/"+f.nodeID+"/host", ownerToken,
+		map[string]any{"enabled": true})
+	if code != 200 {
+		t.Fatalf("enable host tools: %d", code)
+	}
+	if code, _ = ticket(memberToken); code != http.StatusForbidden {
+		t.Fatalf("member ticket: %d", code)
+	}
+	// Unknown node: 404, no existence leak.
+	code, _ = doJSON(t, f.h, "POST", "/api/v1/ws-ticket", ownerToken,
+		map[string]any{"purpose": "host-terminal", "server_id": "no-such-node"})
+	if code != http.StatusNotFound {
+		t.Fatalf("unknown node ticket: %d", code)
+	}
+	// Direct WS without ticket: 401.
+	ts := httptest.NewServer(f.h)
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+	if _, resp, err := websocket.DefaultDialer.Dial(
+		wsBase+"/api/v1/vps/"+f.nodeID+"/host/terminal", nil); err == nil ||
+		resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("no-ticket dial: err=%v resp=%v", err, resp)
+	}
+
+	// Fake agent.
+	code, body = doJSON(t, f.h, "POST", "/api/v1/vps/"+f.nodeID+"/agent-token/rotate", ownerToken, nil)
+	if code != 200 {
+		t.Fatalf("rotate: %d %v", code, body)
+	}
+	agentToken, _ := body["agent_token"].(string)
+	agentWS, _, err := websocket.DefaultDialer.Dial(wsBase+"/api/v1/agent/ws",
+		http.Header{"Authorization": {"Bearer " + agentToken}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agentWS.Close()
+	var mu sync.Mutex
+	var actions []string
+	go func() {
+		for {
+			var cmd AgentCommand
+			if err := agentWS.ReadJSON(&cmd); err != nil {
+				return
+			}
+			mu.Lock()
+			actions = append(actions, cmd.Action)
+			mu.Unlock()
+			if cmd.Action == "host_terminal_start" {
+				var p struct {
+					SessionID string `json:"session_id"`
+				}
+				_ = json.Unmarshal(cmd.Payload, &p)
+				okTrue := true
+				_ = agentWS.WriteJSON(AgentMessage{Type: "event", Event: "command_result",
+					CommandID: cmd.CommandID, OK: &okTrue, Data: json.RawMessage(`{"ok":true,"pty":true}`)})
+				_ = agentWS.WriteJSON(AgentMessage{Type: "event", Event: "terminal_data",
+					SessionID: p.SessionID, DataB64: "cm9vdEB2cHM6IyA="}) // root@vps:#
+			}
+			if cmd.CommandID != "" && cmd.Action != "host_terminal_start" {
+				okTrue := true
+				_ = agentWS.WriteJSON(AgentMessage{Type: "event", Event: "command_result",
+					CommandID: cmd.CommandID, OK: &okTrue, Data: json.RawMessage(`{"ok":true}`)})
+			}
+		}
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for !f.srv.hub.AgentOnline(f.nodeID) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !f.srv.hub.AgentOnline(f.nodeID) {
+		t.Fatal("fake agent never online")
+	}
+
+	// Admin ticket + browser socket round trip.
+	code, body = ticket(adminToken)
+	if code != http.StatusCreated {
+		t.Fatalf("admin ticket: %d %v", code, body)
+	}
+	rawTicket, _ := body["ticket"].(string)
+	browserWS, _, err := websocket.DefaultDialer.Dial(
+		wsBase+"/api/v1/vps/"+f.nodeID+"/host/terminal?ticket="+rawTicket, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer browserWS.Close()
+	_ = browserWS.SetReadDeadline(time.Now().Add(5 * time.Second))
+	seen := map[string]bool{}
+	for !(seen["terminal_ready"] && seen["terminal_data"]) {
+		var msg AgentMessage
+		if err := browserWS.ReadJSON(&msg); err != nil {
+			t.Fatalf("browser read: %v (seen %v)", err, seen)
+		}
+		seen[msg.Event] = true
+		if msg.Event == "terminal_data" && msg.DataB64 != "cm9vdEB2cHM6IyA=" {
+			t.Fatalf("terminal_data payload: %q", msg.DataB64)
+		}
+	}
+	// Keystrokes forward to the agent as host_terminal_input.
+	if err := browserWS.WriteJSON(map[string]any{"type": "input", "data": "aWQK"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := browserWS.WriteJSON(map[string]any{"type": "close"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		joined := strings.Join(actions, ",")
+		mu.Unlock()
+		if strings.Contains(joined, "host_terminal_input") &&
+			strings.Contains(joined, "host_terminal_close") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	joined := strings.Join(actions, ",")
+	mu.Unlock()
+	for _, want := range []string{"host_terminal_start", "host_terminal_input", "host_terminal_close"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("agent actions %q missing %s", joined, want)
+		}
+	}
+	// Audit start/stop recorded.
+	auditSeen := map[string]bool{}
+	for _, e := range f.st.AuditEntries() {
+		auditSeen[e.Action] = true
+	}
+	for _, want := range []string{"host.console.start", "host.console.stop"} {
+		if !auditSeen[want] {
+			t.Fatalf("missing audit %s", want)
+		}
+	}
+	// Ticket is single-use: replay refused.
+	if _, resp, err := websocket.DefaultDialer.Dial(
+		wsBase+"/api/v1/vps/"+f.nodeID+"/host/terminal?ticket="+rawTicket, nil); err == nil ||
+		resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("ticket replay: err=%v resp=%v", err, resp)
+	}
+}

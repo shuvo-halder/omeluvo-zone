@@ -7,9 +7,12 @@ package channel
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"time"
 
+	"github.com/omeluvo-zone/agent/internal/hostterm"
 	"github.com/omeluvo-zone/agent/internal/hosttools"
 )
 
@@ -62,5 +65,124 @@ func (m *Manager) handleHostSSHKeys(cmd Command) {
 	case "host_ssh_key_remove":
 		err := m.host().SSHKeyRemove(req.Fingerprint)
 		m.resultData(cmd, map[string]any{"ok": err == nil}, err)
+	}
+}
+
+// --- host PTY console (full VPS shell) -------------------------------------
+//
+// Same wire shape as the container terminal: terminalPayload in,
+// terminal_data / terminal_closed events out (ServerID empty; the panel
+// routes by session ID). Sessions cap at 30 minutes like the container
+// terminal; the panel additionally gates on host-tools opt-in.
+
+const (
+	hostTermMaxSessions = 4
+	hostTermTimeout     = 30 * time.Minute
+)
+
+type hostTermSession struct {
+	sess *hostterm.Session
+}
+
+func (m *Manager) handleHostTerminalStart(cmd Command) {
+	var p terminalPayload
+	if err := json.Unmarshal(cmd.Payload, &p); err != nil || p.SessionID == "" {
+		m.resultData(cmd, nil, fmt.Errorf("session_id required"))
+		return
+	}
+	m.mu.Lock()
+	if m.hostTerminals == nil {
+		m.hostTerminals = map[string]*hostTermSession{}
+	}
+	full := len(m.hostTerminals) >= hostTermMaxSessions
+	m.mu.Unlock()
+	if full {
+		m.resultData(cmd, nil, fmt.Errorf("too many console sessions open (max %d)", hostTermMaxSessions))
+		return
+	}
+	cols, rows := p.Cols, p.Rows
+	if cols <= 0 {
+		cols = 120
+	}
+	if rows <= 0 {
+		rows = 32
+	}
+	sess, err := hostterm.Start(cols, rows)
+	if err != nil {
+		m.resultData(cmd, nil, err)
+		return
+	}
+	hs := &hostTermSession{sess: sess}
+	m.mu.Lock()
+	m.hostTerminals[p.SessionID] = hs
+	m.mu.Unlock()
+	m.logger.Info("host console session started", "session", p.SessionID)
+	go func() {
+		timer := time.AfterFunc(hostTermTimeout, func() { sess.Close() })
+		defer timer.Stop()
+		buf := make([]byte, 8192)
+		for {
+			n, rerr := sess.Master.Read(buf)
+			if n > 0 {
+				m.emit(Message{Type: "event", Event: "terminal_data",
+					SessionID: p.SessionID, DataB64: base64.StdEncoding.EncodeToString(buf[:n])})
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		m.mu.Lock()
+		delete(m.hostTerminals, p.SessionID)
+		m.mu.Unlock()
+		sess.Close()
+		m.emit(Message{Type: "event", Event: "terminal_closed", SessionID: p.SessionID})
+		m.logger.Info("host console session closed", "session", p.SessionID)
+	}()
+	m.resultData(cmd, map[string]any{"ok": true, "session_id": p.SessionID, "pty": true}, nil)
+}
+
+func (m *Manager) hostTermLookup(sessionID string) *hostTermSession {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hostTerminals[sessionID]
+}
+
+func (m *Manager) handleHostTerminalInput(cmd Command) {
+	var p terminalPayload
+	if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+		return
+	}
+	hs := m.hostTermLookup(p.SessionID)
+	if hs == nil {
+		return
+	}
+	data, err := base64.StdEncoding.DecodeString(p.Data)
+	if err != nil {
+		data = []byte(p.Data)
+	}
+	_, _ = hs.sess.Master.Write(data)
+}
+
+func (m *Manager) handleHostTerminalResize(cmd Command) {
+	var p terminalPayload
+	if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+		return
+	}
+	if hs := m.hostTermLookup(p.SessionID); hs != nil {
+		_ = hostterm.Resize(hs.sess.Master, p.Cols, p.Rows)
+	}
+}
+
+func (m *Manager) handleHostTerminalClose(cmd Command) {
+	var p terminalPayload
+	if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+		return
+	}
+	m.mu.Lock()
+	hs := m.hostTerminals[p.SessionID]
+	delete(m.hostTerminals, p.SessionID)
+	m.mu.Unlock()
+	if hs != nil {
+		hs.sess.Close()
 	}
 }

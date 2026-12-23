@@ -146,16 +146,16 @@ func (m *Manager) waitServiceReady(ctx context.Context, spec ServerSpec, svc Ser
 // --- per-service status -----------------------------------------------------
 
 type serviceStatus struct {
-	Name          string  `json:"name"`
-	Image         string  `json:"image"`
-	Main          bool    `json:"main"`
-	ContainerID   string  `json:"container_id,omitempty"`
-	Status        string  `json:"status"` // running|exited|missing|...
-	Health        string  `json:"health,omitempty"`
-	Ready         bool    `json:"ready"`
-	ContainerPort int     `json:"container_port,omitempty"`
+	Name          string   `json:"name"`
+	Image         string   `json:"image"`
+	Main          bool     `json:"main"`
+	ContainerID   string   `json:"container_id,omitempty"`
+	Status        string   `json:"status"` // running|exited|missing|...
+	Health        string   `json:"health,omitempty"`
+	Ready         bool     `json:"ready"`
+	ContainerPort int      `json:"container_port,omitempty"`
 	DependsOn     []string `json:"depends_on,omitempty"`
-	Stats         *Stats  `json:"stats,omitempty"`
+	Stats         *Stats   `json:"stats,omitempty"`
 }
 
 func (m *Manager) handleServiceStatus(ctx context.Context, cmd Command) {
