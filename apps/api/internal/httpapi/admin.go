@@ -108,7 +108,7 @@ func (s *Server) handleAdminUserDetail(w http.ResponseWriter, r *http.Request) {
 	nodes := s.store.ListNodesByOwner(user.ID)
 	nodeOut := make([]nodeJSON, 0, len(nodes))
 	for _, n := range nodes {
-		nodeOut = append(nodeOut, toNodeJSON(n))
+		nodeOut = append(nodeOut, s.nodeJSONFor(n))
 	}
 	servers := s.store.ListServersByOwner(user.ID)
 	appOut := make([]map[string]any, 0, len(servers))
@@ -235,7 +235,7 @@ func (s *Server) handleAdminVPS(w http.ResponseWriter, r *http.Request) {
 	for _, n := range nodes {
 		owner, _ := s.store.UserByID(n.OwnerID)
 		out = append(out, map[string]any{
-			"node": toNodeJSON(n), "owner_email": owner.Email, "owner_id": n.OwnerID,
+			"node": s.nodeJSONFor(n), "owner_email": owner.Email, "owner_id": n.OwnerID,
 			"app_count":    len(s.store.ListServersByNode(n.ID)),
 			"agent_online": s.hub.AgentOnline(n.ID),
 		})

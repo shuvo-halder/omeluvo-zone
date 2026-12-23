@@ -133,6 +133,33 @@ git tag v0.6.0 && git push origin v0.6.0   # release.yml builds + publishes
 - [ ] `curl -sSL https://zone.omeluvo.online/install-agent.sh | head`
       shows the script with the real panel URL templated in.
 
+### Agent auto-update
+
+After publishing a release, set `AGENT_LATEST_VERSION=vX.Y.Z` in
+`.env.production` and restart the API. Nodes running an older agent
+then show **agent update available**; the owner (My VPS → **Update
+agent**) or platform admin (Admin → VPS & Apps) triggers the update.
+The panel derives the asset URL by node arch
+(`zone-agent-linux-amd64`/`arm64`) and fetches the checksum from the
+release `sha256sums.txt`; the agent downloads over https, verifies
+the SHA-256 (mismatch = refused, current binary untouched), keeps the
+old binary as `/usr/local/bin/zone-agent.bak`, swaps atomically and
+exits — systemd `Restart=always` starts the new binary, which
+reconnects and reports the new version. Apps keep running throughout.
+Progress/failures land in the API log + audit (`agent.update_status`).
+
+- Manual rollback on the VPS: `systemctl stop zone-agent && mv
+  /usr/local/bin/zone-agent.bak /usr/local/bin/zone-agent &&
+  systemctl start zone-agent`.
+- Agents installed before this feature have a unit whose
+  `ProtectSystem=full` mounts `/usr` read-only, so the swap fails
+  with a clear error. Fix once per VPS (or re-run the install
+  script): add `/usr/local/bin` to `ReadWritePaths=` in
+  `/etc/systemd/system/zone-agent.service`, then
+  `systemctl daemon-reload && systemctl restart zone-agent`.
+- No release published yet = the panel returns a clear
+  `release_unavailable` error and nothing is sent to the agent.
+
 ## 5. Panel database backups
 
 ```bash

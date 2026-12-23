@@ -96,6 +96,9 @@ export interface PanelNode {
   os: string | null;
   arch: string | null;
   agent_version: string | null;
+  /** Panel-known latest agent release; update flag compares versions. */
+  latest_agent_version?: string;
+  agent_update_available?: boolean;
   capacity: NodeCapacity | null;
   last_heartbeat_at: string | null;
   created_at: string;
@@ -584,6 +587,33 @@ export function revokeAgentToken(
     method: "POST",
     body: {},
   });
+}
+
+export interface AgentUpdateResponse {
+  ok: boolean;
+  node_id: string;
+  version: string;
+  download_url: string;
+  current_agent_version: string;
+  message: string;
+}
+
+/** Ask the VPS agent to self-update to the panel's latest release
+ *  (owner/team-admin). The agent verifies the checksum, swaps the
+ *  binary and restarts; apps keep running. */
+export function updateAgent(nodeId: string): Promise<AgentUpdateResponse> {
+  return apiFetch<AgentUpdateResponse>(`/api/v1/vps/${nodeId}/agent-update`, {
+    method: "POST",
+    body: {},
+  });
+}
+
+/** Platform-admin variant: update any customer's agent. */
+export function adminUpdateAgent(nodeId: string): Promise<AgentUpdateResponse> {
+  return apiFetch<AgentUpdateResponse>(
+    `/api/v1/admin/nodes/${nodeId}/agent-update`,
+    { method: "POST", body: {} },
+  );
 }
 
 export function createJoinToken(name: string): Promise<JoinTokenResponse> {

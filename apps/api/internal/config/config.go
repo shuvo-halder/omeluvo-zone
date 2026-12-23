@@ -56,10 +56,15 @@ type Config struct {
 	// Existing invoices are never repriced.
 	VATRatePercent float64
 	// Phase 5 hardening.
-	AgentCACertPEM         string // AGENT_CA_CERT_PEM: panel CA for agent mTLS issuance
-	AgentCAKeyPEM          string // AGENT_CA_KEY_PEM (ECDSA)
-	AgentCACertFile        string // AGENT_CA_CERT file alternative
-	AgentCAKeyFile         string // AGENT_CA_KEY file alternative
+	AgentCACertPEM  string // AGENT_CA_CERT_PEM: panel CA for agent mTLS issuance
+	AgentCAKeyPEM   string // AGENT_CA_KEY_PEM (ECDSA)
+	AgentCACertFile string // AGENT_CA_CERT file alternative
+	AgentCAKeyFile  string // AGENT_CA_KEY file alternative
+	// Agent auto-update: latest known agent release (e.g. "v0.7.0");
+	// empty = unknown, no update nag. Release assets + sha256sums.txt
+	// are fetched from AgentReleaseBaseURL/<version>/…
+	AgentLatestVersion     string // AGENT_LATEST_VERSION
+	AgentReleaseBaseURL    string // AGENT_RELEASE_BASE_URL
 	RateLimitAuthPerMinute int    // RATE_LIMIT_AUTH_PER_MINUTE (default 30)
 	RateLimitAPIPerMinute  int    // RATE_LIMIT_API_PER_MINUTE (default 600)
 	// TrustedProxies is TRUSTED_PROXIES: comma-separated IPs/CIDRs of
@@ -121,6 +126,8 @@ func Load() Config {
 		AgentCAKeyPEM:             pemEnv("AGENT_CA_KEY_PEM"),
 		AgentCACertFile:           strings.TrimSpace(os.Getenv("AGENT_CA_CERT")),
 		AgentCAKeyFile:            strings.TrimSpace(os.Getenv("AGENT_CA_KEY")),
+		AgentLatestVersion:        strings.TrimSpace(os.Getenv("AGENT_LATEST_VERSION")),
+		AgentReleaseBaseURL:       strings.TrimRight(envOr("AGENT_RELEASE_BASE_URL", "https://github.com/shuvo-halder/omeluvo-zone/releases/download"), "/"),
 		RateLimitAuthPerMinute:    envIntOr("RATE_LIMIT_AUTH_PER_MINUTE", 30),
 		RateLimitAPIPerMinute:     envIntOr("RATE_LIMIT_API_PER_MINUTE", 600),
 		TrustedProxies:            strings.TrimSpace(os.Getenv("TRUSTED_PROXIES")),
