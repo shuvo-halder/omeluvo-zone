@@ -72,9 +72,11 @@ type Server struct {
 	// PublicPort exposes the main service on Port (host). Databases default
 	// to private (Port 0); web apps get a host port as proxy-less fallback.
 	PublicPort bool
-	// Git deploy config (audit #13; node-app template). Public repos
-	// only in v1 — no git token is stored anywhere.
+	// Git deploy config (audit #13; node-app template). Private GitHub
+	// repos use GitTokenEnc: a fine-grained PAT, AES-256-GCM encrypted
+	// at rest, never returned by the API.
 	GitRepoURL      string
+	GitTokenEnc     string
 	GitBranch       string
 	GitBuildCommand string
 	GitStartCommand string
@@ -457,6 +459,7 @@ func (s *MemoryStore) UpdateServerGit(srv Server) error {
 	existing.GitBuildCommand = srv.GitBuildCommand
 	existing.GitStartCommand = srv.GitStartCommand
 	existing.GitPort = srv.GitPort
+	existing.GitTokenEnc = srv.GitTokenEnc
 	existing.Stack = srv.Stack
 	existing.Env = srv.Env
 	existing.UpdatedAt = time.Now().UTC()

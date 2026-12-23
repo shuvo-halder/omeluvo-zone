@@ -220,3 +220,18 @@ was verified with fakes because the build VM has no Docker daemon.
       you launch with.
 
 Only after this gate passes is the panel ready for beta customers.
+
+## Private GitHub repo deploys
+
+Node.js git-deploy apps can clone private GitHub repositories with a
+per-app fine-grained personal access token:
+
+1. GitHub → Settings → Developer settings → Fine-grained tokens →
+   Generate: repository access = only the app repo, permission
+   **Contents: Read-only**.
+2. In the panel, paste it in the Git deploy form (create) or the app
+   page Git deploy section (replace/remove later). It is stored
+   AES-256-GCM encrypted, never shown again, and sent to the agent
+   only for clone (credential-helper env var, not in the URL/logs).
+3. Rotate by replacing the token in the panel, then revoke the old
+   one on GitHub. Redeploys reuse the saved token.

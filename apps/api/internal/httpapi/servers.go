@@ -24,6 +24,9 @@ type gitConfigJSON struct {
 	BuildCommand string `json:"build_command"`
 	StartCommand string `json:"start_command"`
 	Port         int    `json:"port"`
+	// TokenSet reports a saved GitHub token; the token itself is
+	// write-only and never returned.
+	TokenSet bool `json:"token_set"`
 }
 
 type serviceJSON struct {
@@ -109,7 +112,8 @@ func (s *Server) toServerJSON(srv store.Server) serverJSON {
 	}
 	if srv.GitRepoURL != "" {
 		out.Git = &gitConfigJSON{RepoURL: srv.GitRepoURL, Branch: srv.GitBranch,
-			BuildCommand: srv.GitBuildCommand, StartCommand: srv.GitStartCommand, Port: srv.GitPort}
+			BuildCommand: srv.GitBuildCommand, StartCommand: srv.GitStartCommand, Port: srv.GitPort,
+			TokenSet: srv.GitTokenEnc != ""}
 	}
 	for _, svc := range srv.Stack.Services {
 		out.Services = append(out.Services, serviceJSON{Name: svc.Name, Image: svc.Image,
@@ -322,7 +326,7 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 	if tpl.Slug == "node-app" && customImage == "" {
 		if req.Git == nil {
 			writeError(w, http.StatusBadRequest, "validation_error",
-				"Node.js apps deploy from git: provide git.repo_url (public https repo), branch, build/start commands and port.")
+				"Node.js apps deploy from git: provide git.repo_url (https repo), branch, build/start commands and port. Private GitHub repos also need git.github_token.")
 			return
 		}
 		validated, errMsg := validateGitConfig(*req.Git)
@@ -430,6 +434,14 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 	if gitCfg != nil {
 		srv.GitRepoURL, srv.GitBranch = gitCfg.RepoURL, gitCfg.Branch
 		srv.GitBuildCommand, srv.GitStartCommand, srv.GitPort = gitCfg.BuildCommand, gitCfg.StartCommand, gitCfg.Port
+		if gitCfg.GitHubToken != "" {
+			enc, err := s.encryptSecret(gitCfg.GitHubToken)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "internal_error", "Could not store GitHub token.")
+				return
+			}
+			srv.GitTokenEnc = enc
+		}
 	}
 	// Atomic count+create in the store: the early limit check above is
 	// for a fast, clear error; this one cannot be raced by concurrent

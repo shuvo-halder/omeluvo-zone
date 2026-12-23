@@ -83,6 +83,8 @@ func paymentJSON(v store.Payment) map[string]any {
 		"gateway_txn_id": v.GatewayTxnID, "reference": v.Reference,
 		"refund_status": v.RefundStatus, "refund_gateway_ref": v.RefundGatewayRef,
 		"refund_amount_minor": v.RefundAmountMinor, "refunded_at": tsPtr(v.RefundedAt),
+		"dispute_status": v.DisputeStatus, "dispute_ref": v.DisputeRef,
+		"disputed_at": tsPtr(v.DisputedAt),
 		"created_at": v.CreatedAt.UTC().Format(time.RFC3339),
 	}
 }
@@ -490,6 +492,15 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 				Currency       string            `json:"currency"`
 				PaymentIntent  string            `json:"payment_intent"`
 				Metadata       map[string]string `json:"metadata"`
+				// charge.refunded / refund.* / charge.dispute.*
+				AmountRefunded int64  `json:"amount_refunded"`
+				Charge         string `json:"charge"`
+				Reason         string `json:"reason"`
+				Refunds        struct {
+					Data []struct {
+						ID string `json:"id"`
+					} `json:"data"`
+				} `json:"refunds"`
 			} `json:"object"`
 		} `json:"data"`
 	}
@@ -569,6 +580,72 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		s.logger.Printf("stripe webhook %s: %s not paid (payment_status=%q), no grant",
 			event.ID, event.Type, obj.PaymentStatus)
+	case event.Type == "charge.refunded":
+		// Dashboard/API refund: amount_refunded is cumulative on the
+		// charge, so apply only the delta over what we already booked
+		// (admin-initiated refunds also fire this — delta prevents
+		// double counting). Event-id dedupe above handles replays.
+		payment, ok := s.findStripePayment(obj.PaymentIntent, obj.ID)
+		if !ok {
+			s.logger.Printf("stripe webhook %s: refund for unknown charge %s", event.ID, obj.ID)
+			break
+		}
+		if !strings.EqualFold(obj.Currency, payment.Currency) {
+			s.audit(payment.UserID, "billing.stripe_refund_mismatch",
+				fmt.Sprintf("event=%s charge=%s currency=%s payment_currency=%s",
+					event.ID, obj.ID, obj.Currency, payment.Currency))
+			break
+		}
+		refundRef := obj.ID
+		if len(obj.Refunds.Data) > 0 {
+			refundRef = obj.Refunds.Data[0].ID
+		}
+		s.applyWebhookRefund(payment, obj.AmountRefunded-payment.RefundAmountMinor, refundRef, body)
+	case event.Type == "refund.created" || event.Type == "refund.updated":
+		// Per-refund object: amount is this refund only. charge.refunded
+		// fires for the same refund; whichever lands second is a no-op
+		// (same refund ref here, zero cumulative delta there).
+		if obj.Status != "succeeded" {
+			break
+		}
+		payment, ok := s.findStripePayment(obj.PaymentIntent, obj.Charge)
+		if !ok {
+			s.logger.Printf("stripe webhook %s: refund %s for unknown charge %s", event.ID, obj.ID, obj.Charge)
+			break
+		}
+		if payment.RefundGatewayRef == obj.ID {
+			break
+		}
+		if !strings.EqualFold(obj.Currency, payment.Currency) {
+			s.audit(payment.UserID, "billing.stripe_refund_mismatch",
+				fmt.Sprintf("event=%s refund=%s currency=%s payment_currency=%s",
+					event.ID, obj.ID, obj.Currency, payment.Currency))
+			break
+		}
+		s.applyWebhookRefund(payment, obj.Amount, obj.ID, body)
+	case event.Type == "charge.dispute.created" || event.Type == "charge.dispute.updated" ||
+		event.Type == "charge.dispute.closed":
+		payment, ok := s.findStripePayment(obj.PaymentIntent, obj.Charge)
+		if !ok {
+			s.logger.Printf("stripe webhook %s: dispute %s for unknown charge %s", event.ID, obj.ID, obj.Charge)
+			break
+		}
+		now := time.Now().UTC()
+		payment.DisputeRef = obj.ID
+		if event.Type == "charge.dispute.closed" {
+			payment.DisputeStatus = "dispute_closed:" + obj.Status
+		} else {
+			payment.DisputeStatus = "disputed"
+			if payment.DisputedAt == nil {
+				payment.DisputedAt = &now
+			}
+		}
+		payment.RawPayload = string(body)
+		payment.UpdatedAt = now
+		_ = s.store.UpdatePayment(payment)
+		s.audit(payment.UserID, "billing.stripe_dispute",
+			fmt.Sprintf("%s event=%s dispute=%s charge=%s amount=%d %s reason=%s status=%s",
+				payment.ID, event.Type, obj.ID, obj.Charge, obj.Amount, obj.Currency, obj.Reason, obj.Status))
 	case event.Type == "checkout.session.expired" ||
 		event.Type == "checkout.session.async_payment_failed" ||
 		event.Type == "invoice.payment_failed" ||
@@ -578,6 +655,20 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"received": true})
+}
+
+// findStripePayment locates a payment by payment_intent / charge ref
+// (refund + dispute webhooks carry those, not the checkout session id).
+func (s *Server) findStripePayment(refs ...string) (store.Payment, bool) {
+	for _, ref := range refs {
+		if ref == "" {
+			continue
+		}
+		if payment, ok := s.store.PaymentByGatewayRef("stripe", ref); ok {
+			return payment, true
+		}
+	}
+	return store.Payment{}, false
 }
 
 // --- cancel / downgrade ------------------------------------------------------

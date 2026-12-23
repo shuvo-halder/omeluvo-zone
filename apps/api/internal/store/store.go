@@ -278,6 +278,7 @@ type Store interface {
 	PaymentByID(id string) (Payment, bool)
 	PaymentByIdempotencyKey(key string) (Payment, bool)
 	PaymentByGatewayTxn(gateway, txnID string) (Payment, bool)
+	PaymentByGatewayRef(gateway, ref string) (Payment, bool)
 	ListPaymentsByUser(userID string) []Payment
 	ListPaymentsByInvoice(invoiceID string) []Payment
 	ListAllPayments() []Payment

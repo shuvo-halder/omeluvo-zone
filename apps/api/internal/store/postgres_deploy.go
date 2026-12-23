@@ -57,9 +57,9 @@ func (s *PostgresStore) UpdateServerGit(srv Server) error {
 	envJSON, _ := json.Marshal(srv.Env)
 	stackJSON, _ := json.Marshal(srv.Stack)
 	res, err := s.db.Exec(`UPDATE servers SET git_repo_url=$2,git_branch=$3,git_build_command=$4,
-		git_start_command=$5,git_port=$6,stack=$7,env=$8,updated_at=now() WHERE id=$1`,
+		git_start_command=$5,git_port=$6,stack=$7,env=$8,git_token_enc=$9,updated_at=now() WHERE id=$1`,
 		srv.ID, srv.GitRepoURL, srv.GitBranch, srv.GitBuildCommand,
-		srv.GitStartCommand, srv.GitPort, stackJSON, envJSON)
+		srv.GitStartCommand, srv.GitPort, stackJSON, envJSON, srv.GitTokenEnc)
 	if err != nil {
 		return err
 	}

@@ -86,6 +86,7 @@ export default function AppsPage() {
   const [gitBuild, setGitBuild] = useState("");
   const [gitStart, setGitStart] = useState("npm start");
   const [gitPort, setGitPort] = useState(3000);
+  const [gitToken, setGitToken] = useState("");
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<ApiError | null>(null);
   const [created, setCreated] = useState<CreateAppResponse | null>(null);
@@ -181,6 +182,7 @@ export default function AppsPage() {
           build_command: gitBuild.trim(),
           start_command: gitStart.trim(),
           port: gitPort,
+          ...(gitToken.trim() ? { github_token: gitToken.trim() } : {}),
         };
       }
       const env: Record<string, string> = {};
@@ -468,10 +470,10 @@ export default function AppsPage() {
                 <fieldset className="env-fieldset">
                   <legend>Git deploy</legend>
                   <p className="field-hint">
-                    Your public git repository is cloned on your VPS and
-                    built with Docker (a Dockerfile in the repo is used if
+                    Your git repository is cloned on your VPS and built
+                    with Docker (a Dockerfile in the repo is used if
                     present, otherwise one is generated for Node 20).
-                    Private repositories are not supported yet.
+                    Private GitHub repositories need a token below.
                   </p>
                   <div className="form-grid">
                     <div className="field">
@@ -501,6 +503,18 @@ export default function AppsPage() {
                       <input id="git-port" className="input mono" type="number" min={1} max={65535}
                         value={gitPort} onChange={(e) => setGitPort(Number(e.target.value))} />
                       <p className="field-hint">Your app must listen on $PORT.</p>
+                    </div>
+                    <div className="field">
+                      <label htmlFor="git-token">GitHub token (private repo only)</label>
+                      <input id="git-token" className="input mono" type="password"
+                        autoComplete="off" value={gitToken}
+                        onChange={(e) => setGitToken(e.target.value)}
+                        placeholder="github_pat_…" />
+                      <p className="field-hint">
+                        Fine-grained personal access token with Contents:
+                        read on this repository. Stored encrypted, never
+                        shown again. Leave empty for public repos.
+                      </p>
                     </div>
                   </div>
                 </fieldset>

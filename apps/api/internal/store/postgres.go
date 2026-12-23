@@ -562,7 +562,7 @@ func (s *PostgresStore) TemplateByID(id string) (Template, bool) {
 const serverCols = `sv.id::text,sv.owner_id::text,sv.node_id::text,sv.template_id::text,t.slug,
 	sv.name,sv.status,sv.container_id,sv.memory_mb,sv.cpu_limit,sv.disk_mb,
 	COALESCE(sv.allocation_port,0),sv.allocation_protocol,sv.env,sv.created_at,sv.updated_at,sv.stack,sv.secrets,sv.public_port,
-	sv.git_repo_url,sv.git_branch,sv.git_build_command,sv.git_start_command,sv.git_port,sv.status_reason`
+	sv.git_repo_url,sv.git_branch,sv.git_build_command,sv.git_start_command,sv.git_port,sv.status_reason,sv.git_token_enc`
 const serverJoin = `FROM servers sv JOIN templates t ON t.id=sv.template_id`
 
 func scanServer(row interface{ Scan(...any) error }) (Server, error) {
@@ -573,7 +573,7 @@ func scanServer(row interface{ Scan(...any) error }) (Server, error) {
 		&srv.Port, &srv.Protocol, &envJSON, &srv.CreatedAt, &srv.UpdatedAt,
 		&stackJSON, &secretsJSON, &srv.PublicPort,
 		&srv.GitRepoURL, &srv.GitBranch, &srv.GitBuildCommand, &srv.GitStartCommand,
-		&srv.GitPort, &srv.StatusReason)
+		&srv.GitPort, &srv.StatusReason, &srv.GitTokenEnc)
 	if err == nil {
 		srv.Env = map[string]string{}
 		_ = json.Unmarshal(envJSON, &srv.Env)
@@ -631,13 +631,13 @@ func insertServerTx(tx *sql.Tx, srv Server) error {
 	secretsJSON, _ := json.Marshal(srv.Secrets)
 	if _, err := tx.Exec(`INSERT INTO servers(id,owner_id,node_id,template_id,name,status,cpu_limit,
 		memory_mb,disk_mb,container_id,env,allocation_port,allocation_protocol,created_at,updated_at,
-		stack,secrets,public_port,git_repo_url,git_branch,git_build_command,git_start_command,git_port,status_reason)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULLIF($12,0),$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)`,
+		stack,secrets,public_port,git_repo_url,git_branch,git_build_command,git_start_command,git_port,status_reason,git_token_enc)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULLIF($12,0),$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)`,
 		srv.ID, srv.OwnerID, srv.NodeID, srv.TemplateID, srv.Name, srv.Status, srv.CPULimit,
 		srv.MemoryMB, srv.DiskMB, srv.ContainerID, envJSON, srv.Port, srv.Protocol,
 		srv.CreatedAt, srv.UpdatedAt, stackJSON, secretsJSON, srv.PublicPort,
 		srv.GitRepoURL, srv.GitBranch, srv.GitBuildCommand, srv.GitStartCommand,
-		srv.GitPort, srv.StatusReason); err != nil {
+		srv.GitPort, srv.StatusReason, srv.GitTokenEnc); err != nil {
 		return err
 	}
 	if srv.Port > 0 {

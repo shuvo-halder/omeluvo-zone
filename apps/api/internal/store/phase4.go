@@ -78,6 +78,11 @@ type Payment struct {
 	RefundGatewayRef  string
 	RefundAmountMinor int64
 	RefundedAt        *time.Time
+	// Dispute tracking (Stripe charge.dispute.* webhooks):
+	// DisputeStatus is "" | disputed | dispute_closed:<status>.
+	DisputeStatus string
+	DisputeRef    string
+	DisputedAt    *time.Time
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
 }
@@ -379,6 +384,21 @@ func (s *MemoryStore) PaymentByGatewayTxn(gateway, txnID string) (Payment, bool)
 	defer s.mu.RUnlock()
 	for _, v := range s.paymentsByID {
 		if txnID != "" && v.Gateway == gateway && v.GatewayTxnID == txnID {
+			return v, true
+		}
+	}
+	return Payment{}, false
+}
+
+// PaymentByGatewayRef matches the gateway payment reference (Stripe
+// payment_intent/charge) or the gateway txn id — refund/dispute
+// webhooks reference the charge/intent, not the checkout session.
+func (s *MemoryStore) PaymentByGatewayRef(gateway, ref string) (Payment, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, v := range s.paymentsByID {
+		if ref != "" && v.Gateway == gateway &&
+			(v.GatewayPaymentRef == ref || v.GatewayTxnID == ref) {
 			return v, true
 		}
 	}

@@ -35,6 +35,9 @@ const MaxExecTimeout = 120 * time.Second
 // Runner executes one external command. Implementations must honour ctx.
 type Runner interface {
 	Run(ctx context.Context, name string, args ...string) (output string, exitCode int, err error)
+	// RunEnv is Run with extra environment variables (KEY=value).
+	// Secrets travel this way, never in argv (visible in ps).
+	RunEnv(ctx context.Context, env []string, name string, args ...string) (output string, exitCode int, err error)
 	LookPath(name string) (string, error)
 }
 
@@ -44,7 +47,14 @@ type ExecRunner struct{}
 func (ExecRunner) LookPath(name string) (string, error) { return exec.LookPath(name) }
 
 func (ExecRunner) Run(ctx context.Context, name string, args ...string) (string, int, error) {
+	return ExecRunner{}.RunEnv(ctx, nil, name, args...)
+}
+
+func (ExecRunner) RunEnv(ctx context.Context, env []string, name string, args ...string) (string, int, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	var buf cappedBuffer
 	buf.cap = OutputCap
 	cmd.Stdout = &buf

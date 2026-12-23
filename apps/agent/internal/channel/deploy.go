@@ -186,6 +186,10 @@ func (m *Manager) handleServiceStatus(ctx context.Context, cmd Command) {
 
 type gitDeployRequest struct {
 	RepoURL      string `json:"repo_url"`
+	// GitHubToken (private repos): passed to git via a credential
+	// helper reading OZ_GIT_TOKEN from the environment — never in
+	// the clone URL, argv, or logs.
+	GitHubToken  string `json:"github_token,omitempty"`
 	Branch       string `json:"branch"`
 	BuildCommand string `json:"build_command"`
 	StartCommand string `json:"start_command"`
@@ -336,6 +340,27 @@ func (m *Manager) handleGitDeploy(ctx context.Context, cmd Command) {
 	m.resultData(cmd, data, nil)
 }
 
+// gitCloneArgs builds the clone argv + env. With a token, git gets a
+// credential helper that echoes x-access-token / $OZ_GIT_TOKEN; the
+// token value itself is only in the child environment.
+func gitCloneArgs(req gitDeployRequest, branch, cloneDir string) (args, env []string) {
+	env = []string{"GIT_TERMINAL_PROMPT=0"}
+	if req.GitHubToken != "" {
+		args = append(args, "-c",
+			`credential.helper=!f() { echo username=x-access-token; echo "password=$OZ_GIT_TOKEN"; }; f`)
+		env = append(env, "OZ_GIT_TOKEN="+req.GitHubToken)
+	}
+	args = append(args, "clone", "--depth", "1", "--branch", branch, "--", req.RepoURL, cloneDir)
+	return args, env
+}
+
+func redactGitToken(s, token string) string {
+	if token == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, token, "***")
+}
+
 func (m *Manager) gitDeploy(ctx context.Context, req gitDeployRequest, log *deployLog) (string, error) {
 	runner := m.gitRunner()
 	if _, err := runner.LookPath("git"); err != nil {
@@ -358,18 +383,24 @@ func (m *Manager) gitDeploy(ctx context.Context, req gitDeployRequest, log *depl
 	cloneCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	log.add(fmt.Sprintf("cloning %s (branch %s)", req.RepoURL, branch))
-	out, exit, err := runner.Run(cloneCtx, "git", "clone", "--depth", "1",
-		"--branch", branch, "--", req.RepoURL, cloneDir)
+	cloneArgs, cloneEnv := gitCloneArgs(req, branch, cloneDir)
+	out, exit, err := runner.RunEnv(cloneCtx, cloneEnv, "git", cloneArgs...)
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		if line != "" {
-			log.add(line)
+			log.add(redactGitToken(line, req.GitHubToken))
 		}
 	}
 	if err != nil {
-		return "", fmt.Errorf("git clone: %w", err)
+		return "", fmt.Errorf("git clone: %s", redactGitToken(err.Error(), req.GitHubToken))
 	}
 	if exit != 0 {
-		return "", fmt.Errorf("git clone failed (exit %d) — public repository and branch %q required in v1", exit, branch)
+		hint := "check the repository URL and branch"
+		if req.GitHubToken != "" {
+			hint = "check the GitHub token (fine-grained PAT with Contents: read on this repo) and branch"
+		} else {
+			hint = "public repository required, or save a GitHub token for a private repo; also check branch"
+		}
+		return "", fmt.Errorf("git clone failed (exit %d) — %s %q", exit, hint, branch)
 	}
 	commitOut, _, _ := runner.Run(ctx, "git", "-C", cloneDir, "rev-parse", "HEAD")
 	commit := strings.TrimSpace(commitOut)
