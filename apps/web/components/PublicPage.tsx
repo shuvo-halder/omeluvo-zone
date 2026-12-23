@@ -48,7 +48,7 @@ export function SiteFooter() {
         </div>
         <div><h4>Panel</h4><Link href="/#panel">Live console</Link><Link href="/#panel">Performance</Link><Link href="/#panel">File manager</Link><Link href="/templates">Templates</Link></div>
         <div><h4>Product</h4><Link href="/#features">Features</Link><Link href="/#security">Security</Link><Link href="/pricing">Pricing</Link><Link href="/faq">FAQ</Link><Link href="/docs">Docs</Link></div>
-        <div><h4>Zone</h4><Link href="/terms">Terms</Link><Link href="/privacy">Privacy</Link><Link href="/refund">Refunds</Link><Link href="/login">Log in</Link></div>
+        <div><h4>Zone</h4><Link href="/status">Status</Link><Link href="/terms">Terms</Link><Link href="/privacy">Privacy</Link><Link href="/refund">Refunds</Link><Link href="/login">Log in</Link></div>
       </div>
       <div className="site-foot-bottom">
         <span>© 2026 Omeluvo Zone. Built for zone.omeluvo.online.</span>

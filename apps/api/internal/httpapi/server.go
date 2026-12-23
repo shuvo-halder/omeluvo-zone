@@ -50,6 +50,8 @@ type Server struct {
 	// mailer sends one email; nil = SMTP config / dev log (dunning,
 	// audit #9). Tests inject a fake.
 	mailer func(to, subject, body string) error
+	// lastStatusCheck throttles the 5-minute status self-check.
+	lastStatusCheck time.Time
 }
 
 // New builds a Server with all routes registered.
@@ -79,6 +81,7 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	}
 
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/status", s.handlePublicStatus)
 	s.mux.HandleFunc("GET /install-agent.sh", s.handleInstallAgentScript)
 
 	s.mux.HandleFunc("POST /api/v1/auth/register", s.handleRegister)
