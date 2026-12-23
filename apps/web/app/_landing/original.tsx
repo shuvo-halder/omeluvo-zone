@@ -166,7 +166,7 @@ export function OriginalLanding() {
       }
       /* pixel train crossing the zone */
       (function(){
-        var trackY=H-38, span=W+340;
+        var trackY=variant==="hero"?Math.round(H*0.84):H-38, span=W+340;
         var tx2=reduced?W*0.55:(((t*0.045)%span)-300);
         ctx.fillStyle="rgba(120,170,255,.4)";ctx.fillRect(0,trackY+11,W,2);
         for(var tie=0;tie<W;tie+=12)ctx.fillRect(tie,trackY+13,6,2);
@@ -877,44 +877,6 @@ export function OriginalLanding() {
       },{threshold:0.4});
       cio.observe(el);
     });
-
-    /* pixel cursor follower + sparkle trail (desktop only) */
-    if(!reduced&&window.matchMedia("(hover: hover) and (pointer: fine)").matches){
-      var fx=document.createElement("canvas");fx.id="cursorFx";fx.setAttribute("aria-hidden","true");
-      document.querySelector(".ozl").appendChild(fx);
-      var fctx=fx.getContext("2d");
-      function sizeFx(){fx.width=window.innerWidth;fx.height=window.innerHeight}
-      sizeFx();window.addEventListener("resize",sizeFx);
-      var mx=-100,my=-100,px3=-100,py3=-100,sparks=[];
-      window.addEventListener("pointermove",function(e){
-        mx=e.clientX;my=e.clientY;
-        if(Math.random()<0.55)sparks.push({x:mx+(Math.random()-0.5)*14,y:my+(Math.random()-0.5)*14,life:1,
-          c:Math.random()<0.3?"#ffc24d":"#00d4ff",s:2+Math.random()*3});
-        if(sparks.length>70)sparks.splice(0,sparks.length-70);
-      },{passive:true});
-      var sprite=[".XX.","XOOX","XXXX","X..X"];
-      (function fxLoop(t){
-        fctx.clearRect(0,0,fx.width,fx.height);
-        px3+=(mx-px3)*0.14;py3+=(my-py3)*0.14;
-        var bob=Math.sin(t*0.008)*3;
-        sprite.forEach(function(row,ry){
-          for(var rx=0;rx<row.length;rx++){
-            if(row[rx]===".")continue;
-            fctx.fillStyle=row[rx]==="O"?"#eef4ff":"#00d4ff";
-            fctx.fillRect(Math.round(px3+18+rx*4),Math.round(py3+16+bob+ry*4),4,4);
-          }
-        });
-        sparks=sparks.filter(function(sp){return sp.life>0});
-        sparks.forEach(function(sp){
-          sp.life-=0.03;sp.y-=0.5;
-          fctx.globalAlpha=Math.max(0,sp.life);
-          fctx.fillStyle=sp.c;
-          fctx.fillRect(Math.round(sp.x),Math.round(sp.y),sp.s,sp.s);
-        });
-        fctx.globalAlpha=1;
-        requestAnimationFrame(fxLoop);
-      })(0);
-    }
 
   }, []);
   return (

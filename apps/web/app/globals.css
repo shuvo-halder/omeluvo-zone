@@ -1243,3 +1243,6 @@ a:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid #00
 .status-incident header{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center}
 .status-incident p{color:#9db1d4;line-height:1.65;margin:10px 0}
 .status-incident small{color:#64799e;font-family:"JetBrains Mono",monospace}
+
+/* pixel cursor follower (site-wide) */
+#cursorFx{position:fixed;inset:0;z-index:9999;pointer-events:none}

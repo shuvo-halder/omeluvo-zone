@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import "./globals.css";
 import { LanguageProvider } from "@/lib/i18n";
+import PixelCursor from "@/components/PixelCursor";
 import "@xterm/xterm/css/xterm.css";
 
 export const metadata: Metadata = {
@@ -30,7 +31,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
         <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700;800&family=Silkscreen:wght@400;700&family=Noto+Sans+Bengali:wght@400;500;600;700&display=swap" rel="stylesheet" />
       </head>
-      <body><LanguageProvider>{children}</LanguageProvider></body>
+      <body><LanguageProvider><PixelCursor />{children}</LanguageProvider></body>
     </html>
   );
 }
