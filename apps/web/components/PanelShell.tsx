@@ -12,6 +12,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, type ReactNode } from "react";
 import { useAuth } from "@/lib/auth-context";
+import { LanguageToggle, useT } from "@/lib/i18n";
 
 export interface NavItem {
   href: string;
@@ -50,6 +51,7 @@ export default function PanelShell({
   children,
 }: PanelShellProps) {
   const { status, user, plan, signOut } = useAuth();
+  const { t } = useT();
   const router = useRouter();
   const pathname = usePathname();
 
@@ -63,7 +65,7 @@ export default function PanelShell({
     return (
       <div className="shell-loading" role="status">
         <span className="spinner" aria-hidden="true" />
-        Loading your panel…
+        {t("shell.loading")}
       </div>
     );
   }
@@ -73,7 +75,7 @@ export default function PanelShell({
     return (
       <div className="shell-loading" role="status">
         <span className="spinner" aria-hidden="true" />
-        Redirecting to login…
+        {t("shell.redirecting")}
       </div>
     );
   }
@@ -121,25 +123,25 @@ export default function PanelShell({
           <div className="topbar-user">
             <span className="topbar-email">{user.email}</span>
             {plan ? (
-              <span className="badge badge-plan">{plan.name} plan</span>
+              <span className="badge badge-plan">{t("shell.plan", { name: plan.name })}</span>
             ) : null}
             {isAdmin ? <span className="badge badge-admin">admin</span> : null}
           </div>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={handleLogout}>
-            Log out
-          </button>
+          <div className="topbar-actions">
+            <LanguageToggle />
+            <button type="button" className="btn btn-ghost btn-sm" onClick={handleLogout}>
+              {t("shell.logout")}
+            </button>
+          </div>
         </header>
 
         <main className="content">
           {requireAdmin && !isAdmin ? (
             <section className="card empty-state">
-              <h1>Admin access required</h1>
-              <p>
-                Your account ({user.email}) does not have admin access, so this
-                area is off limits.
-              </p>
+              <h1>{t("shell.adminRequired")}</h1>
+              <p>{t("shell.adminRequiredBody", { email: user.email })}</p>
               <Link href="/dashboard" className="btn btn-primary">
-                Back to dashboard
+                {t("shell.backToDashboard")}
               </Link>
             </section>
           ) : (

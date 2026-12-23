@@ -14,6 +14,7 @@ import {
   type FormEvent,
 } from "react";
 import { useAuth } from "@/lib/auth-context";
+import { useT } from "@/lib/i18n";
 import HostToolsPanel from "@/components/HostToolsPanel";
 import {
   ApiError,
@@ -50,6 +51,7 @@ function capacitySummary(node: PanelNode): string {
 }
 
 export default function VpsPage() {
+  const { t } = useT();
   const { usage, refresh } = useAuth();
   const [vpsList, setVpsList] = useState<PanelNode[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -212,7 +214,7 @@ export default function VpsPage() {
   return (
     <>
       <div className="page-head">
-        <h1>My VPS</h1>
+        <h1>{t("vps.title")}</h1>
         <p>
           Your own servers running the Omeluvo Zone agent — deploy apps onto
           them from the <Link href="/dashboard/apps">app store</Link>.
@@ -223,7 +225,7 @@ export default function VpsPage() {
       </div>
 
       <section className="card">
-        <h2>Add a VPS</h2>
+        <h2>{t("vps.add")}</h2>
         <p className="muted">
           Name your server, generate a one-time join token, then run the
           install command on that VPS. The agent connects back and the VPS
@@ -258,7 +260,7 @@ export default function VpsPage() {
             />
           </div>
           <button type="submit" className="btn btn-primary" disabled={creating}>
-            {creating ? "Generating…" : "Generate install command"}
+            {creating ? t("common.loading") : t("vps.generateToken")}
           </button>
         </form>
 
@@ -272,13 +274,13 @@ export default function VpsPage() {
             </div>
             <div className="code-block">
               <div className="code-block-head">
-                <span className="mono">Install command</span>
+                <span className="mono">{t("vps.installCommand")}</span>
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
                   onClick={handleCopy}
                 >
-                  {copied ? "Copied ✓" : "Copy"}
+                  {copied ? `${t("vps.copied")} ✓` : t("vps.copy")}
                 </button>
               </div>
               <pre>{joinResult.install_command}</pre>
@@ -314,7 +316,7 @@ export default function VpsPage() {
         </p>
       ) : vpsList.length === 0 ? (
         <section className="card empty-state" style={{ marginTop: "1.25rem" }}>
-          <h2>No VPS connected yet</h2>
+          <h2>{t("vps.none")}</h2>
           <p>
             Generate an install command above and run it on your VPS or
             dedicated server to connect your first machine.

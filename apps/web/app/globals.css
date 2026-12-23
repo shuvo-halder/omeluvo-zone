@@ -19,7 +19,7 @@
   --radius: 14px;
   --radius-sm: 9px;
   --sidebar-width: 248px;
-  --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-sans: "Inter", "Noto Sans Bengali", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-pixel: "Silkscreen", monospace;
   --font-mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
 }
@@ -1170,3 +1170,44 @@ a:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid #00
 .public-legal h2{font-family:'Silkscreen',monospace;font-size:19px;color:#fff;margin:0 0 8px}
 .public-legal p{color:#b9c6de;line-height:1.65;margin:0}
 .public-legal-note{font-family:'JetBrains Mono',monospace;font-size:12.5px;color:#7d8dab;margin-top:34px}
+
+/* Language toggle (EN | বাংলা) */
+.lang-toggle {
+  display: inline-flex;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  overflow: hidden;
+  flex: none;
+}
+.lang-toggle button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  padding: 0.32rem 0.75rem;
+  cursor: pointer;
+}
+.lang-toggle button:hover { color: var(--text); }
+.lang-toggle button.lang-toggle-active {
+  background: var(--blue);
+  color: #fff;
+}
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex: none;
+}
+
+/* Help docs (/docs) */
+.docs-toolbar{display:flex;justify-content:center;margin-bottom:22px}
+.docs-toc{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-bottom:34px}
+.docs-toc a{border:1px solid rgba(120,170,255,.3);border-radius:999px;padding:6px 14px;color:#cfe2ff;font-size:.9rem;background:rgba(10,18,36,.7)}
+.docs-toc a:hover{border-color:rgba(0,212,255,.6);text-decoration:none}
+.docs-guide{border:1px solid rgba(120,170,255,.28);border-radius:14px;background:rgba(10,18,36,.85);padding:22px 26px;margin-bottom:16px;scroll-margin-top:110px}
+.docs-guide h2{font-family:"Silkscreen","Noto Sans Bengali",monospace;font-size:1.25rem;margin:0 0 14px;color:#eef4ff}
+.docs-guide ol{margin:0;padding-left:1.35em;color:#c3d4f2;line-height:1.7;display:flex;flex-direction:column;gap:8px}
+.docs-foot{color:#9db1d4;text-align:center;margin:26px 0 8px}

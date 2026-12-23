@@ -1,5 +1,7 @@
 "use client";
 
+import { useT } from "@/lib/i18n";
+
 import { useCallback, useEffect, useState } from "react";
 import {
   ApiError, closeTicket, createTicket, formatDateTime, replyTicket,
@@ -7,6 +9,7 @@ import {
 } from "@/lib/api";
 
 export default function SupportPage() {
+  const { t } = useT();
   const [list, setList] = useState<Ticket[]>([]);
   const [selected, setSelected] = useState<Ticket | null>(null);
   const [subject, setSubject] = useState("");
@@ -27,10 +30,10 @@ export default function SupportPage() {
 
   return (
     <>
-      <div className="page-head"><h1>Support</h1><p>Open a ticket — Bangla or English, both fine.</p></div>
+      <div className="page-head"><h1>{t("support.title")}</h1><p>{t("support.subtitle")}</p></div>
       {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
       <section className="card">
-        <h2>New ticket</h2>
+        <h2>{t("support.newTicket")}</h2>
         <form onSubmit={async (e) => {
           e.preventDefault();
           try {
@@ -38,23 +41,23 @@ export default function SupportPage() {
             setSubject(""); setBody(""); setSelected(created.ticket); await load();
           } catch (err) { setError(err instanceof ApiError ? err.message : "Could not create ticket."); }
         }}>
-          <p><input value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="Subject" required style={{ width: "100%" }} /></p>
-          <p><textarea value={body} onChange={(e) => setBody(e.target.value)} placeholder="Describe the problem…" required rows={4} style={{ width: "100%" }} /></p>
-          <button type="submit" className="btn btn-primary btn-sm">Open ticket</button>
+          <p><input value={subject} onChange={(e) => setSubject(e.target.value)} placeholder={t("support.subject")} required style={{ width: "100%" }} /></p>
+          <p><textarea value={body} onChange={(e) => setBody(e.target.value)} placeholder={t("support.describe")} required rows={4} style={{ width: "100%" }} /></p>
+          <button type="submit" className="btn btn-primary btn-sm">{t("support.openTicket")}</button>
         </form>
       </section>
       <section className="card" style={{ marginTop: "1.25rem" }}>
-        <h2>Your tickets</h2>
-        {list.length === 0 ? <p className="muted">No tickets yet.</p> : (
+        <h2>{t("support.yourTickets")}</h2>
+        {list.length === 0 ? <p className="muted">{t("support.noTickets")}</p> : (
           <div className="table-wrap"><table>
-            <thead><tr><th>Subject</th><th>Status</th><th>Updated</th><th></th></tr></thead>
+            <thead><tr><th>{t("support.subject")}</th><th>{t("support.status")}</th><th>{t("support.updated")}</th><th></th></tr></thead>
             <tbody>
-              {list.map((t) => (
-                <tr key={t.id}>
-                  <td>{t.subject}</td>
-                  <td><span className="badge">{t.status}</span></td>
-                  <td>{formatDateTime(t.updated_at)}</td>
-                  <td><button type="button" className="btn btn-ghost btn-sm" onClick={() => void open(t.id)}>Open</button></td>
+              {list.map((ticket) => (
+                <tr key={ticket.id}>
+                  <td>{ticket.subject}</td>
+                  <td><span className="badge">{ticket.status}</span></td>
+                  <td>{formatDateTime(ticket.updated_at)}</td>
+                  <td><button type="button" className="btn btn-ghost btn-sm" onClick={() => void open(ticket.id)}>{t("support.open")}</button></td>
                 </tr>
               ))}
             </tbody>
@@ -78,11 +81,11 @@ export default function SupportPage() {
                 setReply(""); await load();
               } catch (err) { setError(err instanceof ApiError ? err.message : "Reply failed."); }
             }}>
-              <p><textarea value={reply} onChange={(e) => setReply(e.target.value)} required rows={3} style={{ width: "100%" }} placeholder="Reply…" /></p>
-              <button type="submit" className="btn btn-primary btn-sm">Send reply</button>{" "}
+              <p><textarea value={reply} onChange={(e) => setReply(e.target.value)} required rows={3} style={{ width: "100%" }} placeholder={t("support.reply")} /></p>
+              <button type="submit" className="btn btn-primary btn-sm">{t("support.sendReply")}</button>{" "}
               <button type="button" className="btn btn-ghost btn-sm" onClick={async () => {
                 setSelected((await closeTicket(selected.id)).ticket); await load();
-              }}>Close ticket</button>
+              }}>{t("support.closeTicket")}</button>
             </form>
           ) : null}
         </section>
