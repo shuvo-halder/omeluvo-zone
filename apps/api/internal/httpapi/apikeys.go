@@ -149,6 +149,7 @@ func apiKeyForbiddenPath(path string) bool {
 		"/api/v1/settings/", "/api/v1/billing/checkout",
 		"/api/v1/billing/cancel", "/api/v1/billing/downgrade",
 		"/api/v1/billing/mock", "/api/v1/nodes/join-token",
+		"/api/v1/activity",
 	} {
 		if strings.HasPrefix(path, prefix) {
 			return true
@@ -168,7 +169,8 @@ func (s *Server) authenticateAPIKey(w http.ResponseWriter, r *http.Request, toke
 		writeError(w, http.StatusUnauthorized, "unauthorized", "API key is invalid, expired or revoked.")
 		return store.User{}, false
 	}
-	if apiKeyForbiddenPath(r.URL.Path) {
+	if apiKeyForbiddenPath(r.URL.Path) ||
+		(r.URL.Path == "/api/v1/me" && r.Method != http.MethodGet) {
 		writeError(w, http.StatusForbidden, "api_key_forbidden",
 			"This endpoint requires a panel session; API keys cannot use it.")
 		return store.User{}, false

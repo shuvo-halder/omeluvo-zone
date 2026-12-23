@@ -1,6 +1,7 @@
 "use client";
 
 import { useT } from "@/lib/i18n";
+import { useConfirm } from "@/components/ui";
 
 /**
  * App detail — status/power, live logs console (WebSocket, same pattern
@@ -61,6 +62,7 @@ interface ConsoleEvent {
 
 export default function AppDetailPage() {
   const { t } = useT();
+  const confirm = useConfirm();
   const params = useParams<{ id: string }>();
   const id = params.id;
   const router = useRouter();
@@ -191,9 +193,11 @@ export default function AppDetailPage() {
 
   async function onDelete() {
     if (
-      !window.confirm(
-        "Delete this app and its data volume? This cannot be undone.",
-      )
+      !(await confirm({
+        message: "Delete this app and its data volume? This cannot be undone.",
+        confirmLabel: "Delete app",
+        danger: true,
+      }))
     ) {
       return;
     }
@@ -236,7 +240,7 @@ export default function AppDetailPage() {
   }
 
   async function onDetachDomain(hostname: string) {
-    if (!window.confirm(`Detach ${hostname} from this app?`)) return;
+    if (!(await confirm({ message: `Detach ${hostname} from this app?`, confirmLabel: "Detach", danger: true }))) return;
     setBusy(`domain-remove-${hostname}`);
     setError(null);
     try {

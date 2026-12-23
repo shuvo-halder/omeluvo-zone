@@ -29,6 +29,7 @@ import {
   type FileEntry,
   type MetricPoint,
 } from "@/lib/api";
+import { useConfirm } from "@/components/ui";
 
 function errText(err: unknown, fallback: string): string {
   return err instanceof ApiError ? err.message : fallback;
@@ -53,6 +54,7 @@ function saveBase64(filename: string, b64: string) {
 /* ---------------- File manager ---------------- */
 
 export function FilesPanel({ appId }: { appId: string }) {
+  const confirm = useConfirm();
   const [volumes, setVolumes] = useState<AppVolume[]>([]);
   const [volume, setVolume] = useState("");
   const [path, setPath] = useState("");
@@ -137,7 +139,7 @@ export function FilesPanel({ appId }: { appId: string }) {
         saveBase64(res.filename, res.data_b64);
         return;
       }
-      if (op === "delete" && !window.confirm(`Delete ${entry.path}?`)) return;
+      if (op === "delete" && !(await confirm({ message: `Delete ${entry.path}?`, confirmLabel: "Delete", danger: true }))) return;
       if (op === "rename") {
         const to = window.prompt("New path", entry.path);
         if (!to || to === entry.path) return;
@@ -361,6 +363,7 @@ export function TerminalPanel({ appId }: { appId: string }) {
 /* ---------------- Backups ---------------- */
 
 export function BackupsPanel({ appId }: { appId: string }) {
+  const confirm = useConfirm();
   const [backups, setBackups] = useState<Backup[]>([]);
   const [schedules, setSchedules] = useState<BackupSchedule[]>([]);
   const [storage, setStorage] = useState("local");
@@ -426,7 +429,7 @@ export function BackupsPanel({ appId }: { appId: string }) {
                 <td className="small">{formatDateTime(b.created_at)}</td>
                 <td>
                   <button type="button" className="btn btn-ghost btn-sm" disabled={busy || b.status !== "completed"}
-                    onClick={() => { if (window.confirm("Restore this backup? Current app data will be replaced.")) void act(() => restoreBackup(appId, b.id)); }}>
+                    onClick={() => { void confirm({ message: "Restore this backup? Current app data will be replaced.", confirmLabel: "Restore", danger: true }).then((ok) => { if (ok) void act(() => restoreBackup(appId, b.id)); }); }}>
                     Restore
                   </button>
                   <button type="button" className="btn btn-ghost btn-sm" disabled={busy || b.status !== "completed"}

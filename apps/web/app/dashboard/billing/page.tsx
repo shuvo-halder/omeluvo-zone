@@ -1,6 +1,7 @@
 "use client";
 
 import { useT } from "@/lib/i18n";
+import { SkeletonCards, StatusBadge } from "@/components/ui";
 
 import { useCallback, useEffect, useState } from "react";
 import {
@@ -95,7 +96,38 @@ export default function BillingPage() {
     }
   }
 
-  if (!data && !error) return <p className="muted" role="status">Loading billing…</p>;
+  async function printInvoice(inv: Invoice) {
+    try {
+      const d = await invoiceDetail(inv.id);
+      const esc = (v: string) => v.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+      const rows: Array<[string, string]> = [
+        ["Invoice", d.invoice.number],
+        ["Billed to", `${d.receipt.billed_name} <${d.receipt.billed_to}>`],
+        ["Seller", d.receipt.seller],
+        ["Plan", d.invoice.plan_slug],
+      ];
+      if (d.invoice.tax_minor) {
+        rows.push(["Subtotal", formatMoney(d.invoice.subtotal_minor ?? d.invoice.amount_minor - d.invoice.tax_minor, d.invoice.currency)]);
+        rows.push([`VAT (${d.invoice.tax_rate_percent ?? 0}%)`, formatMoney(d.invoice.tax_minor, d.invoice.currency)]);
+      }
+      rows.push(["Total", formatMoney(d.invoice.amount_minor, d.invoice.currency)]);
+      rows.push(["Status", d.invoice.status]);
+      if (d.invoice.paid_at) rows.push(["Paid", formatDateTime(d.invoice.paid_at)]);
+      const win = window.open("", "_blank", "width=720,height=900");
+      if (!win) { setError("Popup blocked — allow popups to print the invoice."); return; }
+      win.document.write(`<!doctype html><html><head><title>Invoice ${esc(d.invoice.number)} — Omeluvo Zone</title>
+<style>body{font-family:Inter,system-ui,sans-serif;color:#0b1b33;margin:48px}h1{font-size:22px}table{width:100%;border-collapse:collapse;margin-top:24px}td{padding:10px 8px;border-bottom:1px solid #dbe4f2}td:first-child{color:#5a6f8f;width:180px}.foot{margin-top:28px;color:#5a6f8f;font-size:13px}</style></head>
+<body><h1>Omeluvo Zone — Invoice ${esc(d.invoice.number)}</h1><table>${rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("")}</table>
+<p class="foot">zone.omeluvo.online · Prices are draft/unapproved until launch pricing is confirmed.</p></body></html>`);
+      win.document.close();
+      win.focus();
+      win.print();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not load invoice.");
+    }
+  }
+
+  if (!data && !error) return <SkeletonCards count={2} />;
   const sub = data?.subscription;
   const inGrace = sub?.status === "grace" || sub?.status === "past_due";
 
@@ -198,9 +230,12 @@ export default function BillingPage() {
                     <tr key={inv.id}>
                       <td className="mono">{inv.number}</td><td>{inv.plan_slug}</td>
                       <td>{formatMoney(inv.amount_minor, inv.currency)}</td>
-                      <td><span className="badge">{inv.status}</span></td>
+                      <td><StatusBadge status={inv.status} /></td>
                       <td>{formatDateTime(inv.due_at)}</td><td>{formatDateTime(inv.paid_at)}</td>
-                      <td><button type="button" className="btn btn-ghost btn-sm" onClick={() => void showReceipt(inv)}>Receipt</button></td>
+                      <td><div className="actions-row" style={{ flexWrap: "nowrap" }}>
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => void showReceipt(inv)}>Receipt</button>
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => void printInvoice(inv)}>{t("billing.printInvoice")}</button>
+                      </div></td>
                     </tr>
                   ))}
                 </tbody>
@@ -219,7 +254,7 @@ export default function BillingPage() {
                     <tr key={p.id}>
                       <td>{p.gateway}</td>
                       <td>{formatMoney(p.amount_minor, p.currency)}</td>
-                      <td><span className="badge">{p.status}</span></td>
+                      <td><StatusBadge status={p.status} /></td>
                       <td className="mono small">{p.gateway_txn_id}</td>
                       <td>{formatDateTime(p.created_at)}</td>
                     </tr>

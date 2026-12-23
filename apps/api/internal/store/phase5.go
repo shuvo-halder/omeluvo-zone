@@ -149,3 +149,15 @@ func (s *MemoryStore) RevokeAllSessions(userID, exceptTokenHash string) error {
 	}
 	return nil
 }
+
+func (s *MemoryStore) UpdateUserName(userID, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.usersByID[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	u.Name = name
+	s.usersByID[userID] = u
+	return nil
+}

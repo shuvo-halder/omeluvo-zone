@@ -16,6 +16,7 @@ import {
 import { useAuth } from "@/lib/auth-context";
 import { useT } from "@/lib/i18n";
 import HostToolsPanel from "@/components/HostToolsPanel";
+import { useConfirm } from "@/components/ui";
 import {
   ApiError,
   createJoinToken,
@@ -52,6 +53,7 @@ function capacitySummary(node: PanelNode): string {
 
 export default function VpsPage() {
   const { t } = useT();
+  const confirm = useConfirm();
   const { usage, refresh } = useAuth();
   const [vpsList, setVpsList] = useState<PanelNode[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -131,9 +133,7 @@ export default function VpsPage() {
 
   async function handleRotateToken(node: PanelNode): Promise<void> {
     if (
-      !window.confirm(
-        `Rotate the agent token for ${node.name}? The current token stops working immediately and the agent is disconnected until you put the new token on the VPS.`,
-      )
+      !(await confirm({ message: `Rotate the agent token for ${node.name}? The current token stops working immediately and the agent is disconnected until you put the new token on the VPS.`, danger: true }))
     ) {
       return;
     }
@@ -159,9 +159,7 @@ export default function VpsPage() {
 
   async function handleRevokeToken(node: PanelNode): Promise<void> {
     if (
-      !window.confirm(
-        `Revoke the agent token for ${node.name}? The agent is disconnected and cannot reconnect until you rotate the token or re-join the VPS. Apps keep running.`,
-      )
+      !(await confirm({ message: `Revoke the agent token for ${node.name}? The agent is disconnected and cannot reconnect until you rotate the token or re-join the VPS. Apps keep running.`, danger: true }))
     ) {
       return;
     }
@@ -185,9 +183,7 @@ export default function VpsPage() {
       ? ` to ${node.latest_agent_version}`
       : "";
     if (
-      !window.confirm(
-        `Update the agent on ${node.name}${target}? The agent downloads the new binary, verifies its checksum, restarts and reconnects. Your apps keep running.`,
-      )
+      !(await confirm({ message: `Update the agent on ${node.name}${target}? The agent downloads the new binary, verifies its checksum, restarts and reconnects. Your apps keep running.`, danger: true }))
     ) {
       return;
     }

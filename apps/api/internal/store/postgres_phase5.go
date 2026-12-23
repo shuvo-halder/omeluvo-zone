@@ -165,3 +165,14 @@ func (s *PostgresStore) UpdateNodeAgentToken(nodeID, tokenHash string) error {
 
 // Ping checks the database connection (deep /healthz).
 func (s *PostgresStore) Ping() error { return s.db.Ping() }
+
+func (s *PostgresStore) UpdateUserName(userID, name string) error {
+	res, err := s.db.Exec(`UPDATE users SET name=$2,updated_at=now() WHERE id=$1`, userID, name)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
