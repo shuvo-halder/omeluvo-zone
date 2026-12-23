@@ -104,8 +104,13 @@ interface (below). If Stripe works:
    with events `checkout.session.completed`,
    `checkout.session.async_payment_succeeded`, `invoice.paid`,
    `payment_intent.succeeded`, `checkout.session.expired`,
-   `payment_intent.payment_failed`; put the signing secret in
-   `STRIPE_WEBHOOK_SECRET`.
+   `payment_intent.payment_failed`, `charge.refunded`,
+   `refund.created`, `refund.updated`, `charge.dispute.created`,
+   `charge.dispute.updated`, `charge.dispute.closed`; put the signing
+   secret in `STRIPE_WEBHOOK_SECRET`. Dashboard refunds are booked
+   from `charge.refunded` (cumulative delta, replay-safe); disputes
+   flag the payment (`dispute_status`) for admin follow-up — respond
+   to disputes in the Stripe dashboard, the panel only records them.
 
 ### Lemon Squeezy (USD, merchant of record)
 1. Create a store; create one product per paid plan (Pro, Team) and note

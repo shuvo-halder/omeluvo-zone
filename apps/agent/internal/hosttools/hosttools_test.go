@@ -29,6 +29,10 @@ func (f *fakeRunner) LookPath(name string) (string, error) {
 	return "", errors.New("not found")
 }
 
+func (f *fakeRunner) RunEnv(ctx context.Context, _ []string, name string, args ...string) (string, int, error) {
+	return f.Run(ctx, name, args...)
+}
+
 func (f *fakeRunner) Run(_ context.Context, name string, args ...string) (string, int, error) {
 	call := name + " " + strings.Join(args, " ")
 	f.calls = append(f.calls, call)

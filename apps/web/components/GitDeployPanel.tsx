@@ -13,6 +13,7 @@ import {
   fetchAppServices,
   fetchDeployments,
   redeployApp,
+  updateGitConfig,
   type AppService,
   type Deployment,
   type PanelApp,
@@ -25,6 +26,9 @@ export default function GitDeployPanel({ app }: { app: PanelApp }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [openLog, setOpenLog] = useState<string | null>(null);
+  const [tokenInput, setTokenInput] = useState("");
+  const [tokenSet, setTokenSet] = useState<boolean>(Boolean(app.git?.token_set));
+  const [tokenMsg, setTokenMsg] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -65,6 +69,32 @@ export default function GitDeployPanel({ app }: { app: PanelApp }) {
   }
 
   const canOperate = !app.role || app.role !== "viewer";
+
+  async function onSaveToken(clear: boolean): Promise<void> {
+    if (!app.git) return;
+    setBusy(true);
+    setError(null);
+    setTokenMsg(null);
+    try {
+      const res = await updateGitConfig(app.id, {
+        repo_url: app.git.repo_url,
+        branch: app.git.branch,
+        build_command: app.git.build_command,
+        start_command: app.git.start_command,
+        port: app.git.port,
+        ...(clear
+          ? { clear_github_token: true }
+          : { github_token: tokenInput.trim() }),
+      });
+      setTokenSet(Boolean(res.app.git?.token_set));
+      setTokenInput("");
+      setTokenMsg(clear ? "GitHub token removed." : "GitHub token saved. Redeploy to use it.");
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not save GitHub token.");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   return (
     <section className="card">
@@ -121,9 +151,32 @@ export default function GitDeployPanel({ app }: { app: PanelApp }) {
             {` · port ${app.git.port}`}
           </p>
           <p className="field-hint">
-            Public repositories only. Redeploy clones the latest commit,
-            rebuilds the image, and recreates the app.
+            Redeploy clones the latest commit, rebuilds the image, and
+            recreates the app. Private GitHub repositories use the saved
+            token below.
           </p>
+          <p className="small">
+            GitHub token: <strong>{tokenSet ? "saved" : "not set"}</strong>
+            {tokenSet ? " (encrypted, never shown)" : " — public repo, or add one for a private repo"}
+          </p>
+          {canOperate ? (
+            <div className="actions-row">
+              <input className="input mono" type="password" autoComplete="off"
+                aria-label="GitHub token" placeholder="github_pat_… (fine-grained, Contents: read)"
+                value={tokenInput} onChange={(e) => setTokenInput(e.target.value)} />
+              <button type="button" className="btn" disabled={busy || !tokenInput.trim()}
+                onClick={() => void onSaveToken(false)}>
+                {tokenSet ? "Replace token" : "Save token"}
+              </button>
+              {tokenSet ? (
+                <button type="button" className="btn btn-ghost" disabled={busy}
+                  onClick={() => void onSaveToken(true)}>
+                  Remove token
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+          {tokenMsg ? <p className="field-hint" role="status">{tokenMsg}</p> : null}
           {error ? <p className="form-error" role="alert">{error}</p> : null}
           {canOperate ? (
             <div className="actions-row">

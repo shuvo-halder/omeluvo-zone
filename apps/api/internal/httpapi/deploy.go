@@ -2,10 +2,13 @@ package httpapi
 
 // Node.js git deploy (audit #13).
 //
-// Public repositories only in v1: no git token is accepted or stored,
-// so private repos fail clone with a clear deployment error. Repo URLs
-// are https-only, credential-free, and SSRF-guarded (localhost/private
-// IPs rejected, hostname resolved and every answer checked).
+// Public repos clone anonymously; private GitHub repos use an optional
+// per-app fine-grained PAT (github_token), stored AES-256-GCM encrypted,
+// never returned by the API, decrypted only into the agent git_deploy
+// payload (WSS) where the agent passes it via a credential helper env
+// var — never in the clone URL, argv, or logs. Repo URLs are https-only,
+// credential-free, and SSRF-guarded (localhost/private IPs rejected,
+// hostname resolved and every answer checked).
 //
 // Flow: create/redeploy -> deployment record (running) -> agent
 // git_deploy (clone+build, log streamed to console + stored capped)
@@ -33,6 +36,10 @@ type gitConfigRequest struct {
 	BuildCommand string `json:"build_command"`
 	StartCommand string `json:"start_command"`
 	Port         int    `json:"port"`
+	// GitHubToken is a write-only fine-grained PAT for private repos.
+	// Empty on update keeps the saved token; ClearGitHubToken removes it.
+	GitHubToken      string `json:"github_token,omitempty"`
+	ClearGitHubToken bool   `json:"clear_github_token,omitempty"`
 }
 
 // lookupIP is stubbed in tests.
@@ -49,6 +56,7 @@ func isPublicIP(ip net.IP) bool {
 // validateGitConfig normalizes + validates git deploy config.
 func validateGitConfig(req gitConfigRequest) (gitConfigRequest, string) {
 	req.RepoURL = strings.TrimSpace(req.RepoURL)
+	req.GitHubToken = strings.TrimSpace(req.GitHubToken)
 	req.Branch = strings.TrimSpace(req.Branch)
 	if req.Branch == "" {
 		req.Branch = "main"
@@ -59,14 +67,23 @@ func validateGitConfig(req gitConfigRequest) (gitConfigRequest, string) {
 		req.Port = 3000
 	}
 	if req.RepoURL == "" {
-		return req, "A git repository URL is required for Node.js apps (public https repo)."
+		return req, "A git repository URL is required for Node.js apps (https repo)."
 	}
 	u, err := url.Parse(req.RepoURL)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return req, "Repository URL must be an https URL like https://github.com/owner/repo.git (public repos only in v1)."
+		return req, "Repository URL must be an https URL like https://github.com/owner/repo.git."
 	}
 	if u.User != nil {
-		return req, "Repository URL must not contain credentials; private repositories are not supported yet."
+		return req, "Repository URL must not contain credentials; use the GitHub token field for private repositories."
+	}
+	if req.GitHubToken != "" {
+		if !strings.EqualFold(u.Hostname(), "github.com") {
+			return req, "A GitHub token can only be used with a github.com repository URL."
+		}
+		if len(req.GitHubToken) < 20 || len(req.GitHubToken) > 255 ||
+			strings.ContainsAny(req.GitHubToken, " \t\r\n\x00") {
+			return req, "GitHub token looks invalid (paste the full fine-grained personal access token)."
+		}
 	}
 	host := strings.ToLower(u.Hostname())
 	if host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
@@ -152,11 +169,21 @@ func (s *Server) runDeployment(dep store.Deployment, srv store.Server) {
 		dep.Log = log
 		_ = s.store.UpdateDeployment(dep)
 	}
-	payload, _ := json.Marshal(map[string]any{
+	payloadMap := map[string]any{
 		"repo_url": srv.GitRepoURL, "branch": srv.GitBranch,
 		"build_command": srv.GitBuildCommand, "start_command": srv.GitStartCommand,
 		"port": srv.GitPort, "image": gitImageTag(srv.ID), "deployment_id": dep.ID,
-	})
+	}
+	if srv.GitTokenEnc != "" {
+		token, err := s.decryptSecret(srv.GitTokenEnc)
+		if err != nil || token == "" {
+			finish("failed", "", "", "saved GitHub token could not be decrypted; re-save it in app settings")
+			_ = s.store.SetServerStatus(srv.ID, store.ServerStatusError, "GitHub token decrypt failed")
+			return
+		}
+		payloadMap["github_token"] = token
+	}
+	payload, _ := json.Marshal(payloadMap)
 	msg, delivered, timedOut := s.hub.SendRequest(srv.NodeID, AgentCommand{
 		Action: "git_deploy", Server: s.specFor(srv), Payload: payload,
 	}, 20*time.Minute)
@@ -252,6 +279,23 @@ func (s *Server) handleUpdateGitConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	srv.GitRepoURL, srv.GitBranch = git.RepoURL, git.Branch
 	srv.GitBuildCommand, srv.GitStartCommand, srv.GitPort = git.BuildCommand, git.StartCommand, git.Port
+	if git.ClearGitHubToken {
+		srv.GitTokenEnc = ""
+	} else if git.GitHubToken != "" {
+		enc, err := s.encryptSecret(git.GitHubToken)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "Could not store GitHub token.")
+			return
+		}
+		srv.GitTokenEnc = enc
+	} else if srv.GitTokenEnc != "" {
+		// Keeping a saved token: it may only stay with a github.com repo.
+		if u, err := url.Parse(git.RepoURL); err != nil || !strings.EqualFold(u.Hostname(), "github.com") {
+			writeError(w, http.StatusBadRequest, "validation_error",
+				"A saved GitHub token can only be used with a github.com repository URL; remove the token first.")
+			return
+		}
+	}
 	srv.Stack = gitStack(srv.ID, git)
 	if srv.Env == nil {
 		srv.Env = map[string]string{}
@@ -261,7 +305,8 @@ func (s *Server) handleUpdateGitConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Could not save git config.")
 		return
 	}
-	s.audit(user.ID, "app.git.update", srv.ID+" "+git.RepoURL+"@"+git.Branch)
+	s.audit(user.ID, "app.git.update", srv.ID+" "+git.RepoURL+"@"+git.Branch+
+		fmt.Sprintf(" token_set=%v", srv.GitTokenEnc != ""))
 	app := s.toServerJSONFor(user, srv)
 	writeJSON(w, http.StatusOK, map[string]any{"app": app, "server": app,
 		"note": "Saved. Redeploy to build and run the new config."})

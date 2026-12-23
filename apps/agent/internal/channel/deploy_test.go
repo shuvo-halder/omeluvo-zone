@@ -23,6 +23,7 @@ import (
 // a minimal Node app (no Dockerfile, to exercise generation).
 type fakeGitRunner struct {
 	calls   []string
+	envs    [][]string
 	noGit   bool
 	cloneOK bool
 }
@@ -32,6 +33,11 @@ func (f *fakeGitRunner) LookPath(name string) (string, error) {
 		return "", errors.New("not found")
 	}
 	return "/usr/bin/" + name, nil
+}
+
+func (f *fakeGitRunner) RunEnv(ctx context.Context, env []string, name string, args ...string) (string, int, error) {
+	f.envs = append(f.envs, env)
+	return f.Run(ctx, name, args...)
 }
 
 func (f *fakeGitRunner) Run(_ context.Context, name string, args ...string) (string, int, error) {
@@ -204,5 +210,41 @@ func TestReadinessDegradedAndServiceStatus(t *testing.T) {
 	res = lastResult(t, events, mu)
 	if res.Status != "degraded" || !strings.Contains(res.Error, "readiness timeout") {
 		t.Fatalf("degraded create: %+v", res)
+	}
+}
+
+func TestGitCloneArgsTokenOnlyInEnv(t *testing.T) {
+	token := "github_pat_secretvalue0123456789"
+	args, env := gitCloneArgs(gitDeployRequest{
+		RepoURL: "https://github.com/example/private.git", GitHubToken: token,
+	}, "main", "/tmp/repo")
+	joined := strings.Join(args, " ")
+	if strings.Contains(joined, token) {
+		t.Fatalf("token leaked into clone argv: %s", joined)
+	}
+	if !strings.Contains(joined, "credential.helper") || !strings.Contains(joined, "$OZ_GIT_TOKEN") {
+		t.Fatalf("credential helper missing: %s", joined)
+	}
+	found := false
+	for _, e := range env {
+		if e == "OZ_GIT_TOKEN="+token {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("token env missing: %v", env)
+	}
+	if got := redactGitToken("fatal: https://x-access-token:"+token+"@github.com", token); strings.Contains(got, token) {
+		t.Fatalf("redact failed: %s", got)
+	}
+	// Public clone: no helper, no token env.
+	args, env = gitCloneArgs(gitDeployRequest{RepoURL: "https://github.com/example/app.git"}, "main", "/tmp/repo")
+	if strings.Contains(strings.Join(args, " "), "credential.helper") {
+		t.Fatal("public clone got a credential helper")
+	}
+	for _, e := range env {
+		if strings.HasPrefix(e, "OZ_GIT_TOKEN=") {
+			t.Fatal("public clone got token env")
+		}
 	}
 }

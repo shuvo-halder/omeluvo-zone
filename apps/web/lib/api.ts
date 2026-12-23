@@ -266,6 +266,11 @@ export interface GitConfig {
   build_command: string;
   start_command: string;
   port: number;
+  /** A GitHub token is saved (write-only; never returned). */
+  token_set?: boolean;
+  /** Write-only: fine-grained PAT for private GitHub repos. */
+  github_token?: string;
+  clear_github_token?: boolean;
 }
 
 export interface AppService {

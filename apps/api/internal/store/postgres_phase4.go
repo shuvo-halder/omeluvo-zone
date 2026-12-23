@@ -331,17 +331,21 @@ func (s *PostgresStore) UpdateInvoice(v Invoice) error {
 
 const paymentCols = `id::text,invoice_id::text,user_id::text,gateway,currency,amount_minor,status,
 	COALESCE(gateway_txn_id,''),gateway_payment_ref,idempotency_key,reference,raw_payload::text,
-	refund_status,refund_gateway_ref,refund_amount_minor,refunded_at,created_at,updated_at`
+	refund_status,refund_gateway_ref,refund_amount_minor,refunded_at,created_at,updated_at,
+	dispute_status,dispute_ref,disputed_at`
 
 func scanPayment(row interface{ Scan(...any) error }) (Payment, error) {
 	var v Payment
-	var refundedAt sql.NullTime
+	var refundedAt, disputedAt sql.NullTime
 	err := row.Scan(&v.ID, &v.InvoiceID, &v.UserID, &v.Gateway, &v.Currency, &v.AmountMinor,
 		&v.Status, &v.GatewayTxnID, &v.GatewayPaymentRef, &v.IdempotencyKey, &v.Reference, &v.RawPayload,
 		&v.RefundStatus, &v.RefundGatewayRef, &v.RefundAmountMinor, &refundedAt,
-		&v.CreatedAt, &v.UpdatedAt)
+		&v.CreatedAt, &v.UpdatedAt, &v.DisputeStatus, &v.DisputeRef, &disputedAt)
 	if refundedAt.Valid {
 		v.RefundedAt = &refundedAt.Time
+	}
+	if disputedAt.Valid {
+		v.DisputedAt = &disputedAt.Time
 	}
 	return v, err
 }
@@ -356,11 +360,13 @@ func rawJSON(raw string) []byte {
 func (s *PostgresStore) CreatePayment(v Payment) error {
 	_, err := s.db.Exec(`INSERT INTO payments(id,invoice_id,user_id,gateway,currency,amount_minor,
 		status,gateway_txn_id,gateway_payment_ref,idempotency_key,reference,raw_payload,
-		refund_status,refund_gateway_ref,refund_amount_minor,refunded_at,created_at,updated_at)
-		VALUES($1,$2,$3,$4,$5,$6,$7,NULLIF($8,''),$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
+		refund_status,refund_gateway_ref,refund_amount_minor,refunded_at,created_at,updated_at,
+		dispute_status,dispute_ref,disputed_at)
+		VALUES($1,$2,$3,$4,$5,$6,$7,NULLIF($8,''),$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
 		v.ID, v.InvoiceID, v.UserID, v.Gateway, v.Currency, v.AmountMinor, v.Status,
 		v.GatewayTxnID, v.GatewayPaymentRef, v.IdempotencyKey, v.Reference, rawJSON(v.RawPayload),
-		v.RefundStatus, v.RefundGatewayRef, v.RefundAmountMinor, v.RefundedAt, v.CreatedAt, v.UpdatedAt)
+		v.RefundStatus, v.RefundGatewayRef, v.RefundAmountMinor, v.RefundedAt, v.CreatedAt, v.UpdatedAt,
+		v.DisputeStatus, v.DisputeRef, v.DisputedAt)
 	return err
 }
 
@@ -396,6 +402,20 @@ func (s *PostgresStore) PaymentByGatewayTxn(gateway, txnID string) (Payment, boo
 	return v, true
 }
 
+func (s *PostgresStore) PaymentByGatewayRef(gateway, ref string) (Payment, bool) {
+	if ref == "" {
+		return Payment{}, false
+	}
+	v, err := scanPayment(s.db.QueryRow(`SELECT `+paymentCols+` FROM payments
+		WHERE gateway=$1 AND (gateway_payment_ref=$2 OR gateway_txn_id=$2)
+		ORDER BY created_at DESC LIMIT 1`, gateway, ref))
+	if err != nil {
+		s.logErr("PaymentByGatewayRef", err)
+		return Payment{}, false
+	}
+	return v, true
+}
+
 func (s *PostgresStore) listPayments(where string, args ...any) []Payment {
 	rows, err := s.db.Query(`SELECT `+paymentCols+` FROM payments `+where+` ORDER BY created_at DESC`, args...)
 	if err != nil {
@@ -423,9 +443,11 @@ func (s *PostgresStore) ListAllPayments() []Payment { return s.listPayments(``) 
 func (s *PostgresStore) UpdatePayment(v Payment) error {
 	res, err := s.db.Exec(`UPDATE payments SET status=$2,gateway_txn_id=NULLIF($3,''),
 		gateway_payment_ref=$4,reference=$5,raw_payload=$6,refund_status=$7,refund_gateway_ref=$8,
-		refund_amount_minor=$9,refunded_at=$10,updated_at=$11 WHERE id=$1`,
+		refund_amount_minor=$9,refunded_at=$10,updated_at=$11,
+		dispute_status=$12,dispute_ref=$13,disputed_at=$14 WHERE id=$1`,
 		v.ID, v.Status, v.GatewayTxnID, v.GatewayPaymentRef, v.Reference, rawJSON(v.RawPayload),
-		v.RefundStatus, v.RefundGatewayRef, v.RefundAmountMinor, v.RefundedAt, v.UpdatedAt)
+		v.RefundStatus, v.RefundGatewayRef, v.RefundAmountMinor, v.RefundedAt, v.UpdatedAt,
+		v.DisputeStatus, v.DisputeRef, v.DisputedAt)
 	if err != nil {
 		return err
 	}
