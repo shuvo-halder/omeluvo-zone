@@ -622,3 +622,9 @@
 .ozl .arow:hover .ascii{border-color:transparent;box-shadow:none}
 .ozl .ascii::after{display:none}
 .ozl .ascii pre{padding:6px 0}
+
+/* hero composition fix: scenery sits below copy, no dead gap */
+.ozl .hero{padding:150px 0 175px}
+.ozl .hero::after{height:120px}
+.ozl .panel-section{padding-top:14px}
+.ozl .hero-note{position:relative;z-index:2}
