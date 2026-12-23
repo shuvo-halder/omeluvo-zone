@@ -140,7 +140,7 @@ export function OriginalLanding() {
         ctx.fillRect(Math.floor(cx-cs*0.55),Math.floor(cy+cs*0.15),2,2);
         ctx.fillRect(Math.floor(cx+cs*0.3),Math.floor(cy+cs*0.35),2,2);
       });
-      var groundY=variant==="hero"?Math.round(H*0.86):H;
+      var groundY=H;
       /* stepped pixel mountain layers */
       function ridge(base,amp,seed,color,edge,par){
         ctx.fillStyle=color;
