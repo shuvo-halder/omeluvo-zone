@@ -642,7 +642,7 @@ export function serverStats(
  * fresh ticket for every (re)connect; tickets cannot be reused.
  */
 export async function fetchWsTicket(
-  purpose: "console" | "terminal",
+  purpose: "console" | "terminal" | "host-terminal",
   serverId: string,
 ): Promise<string> {
   const { ticket } = await apiFetch<{ ticket: string }>("/api/v1/ws-ticket", {
@@ -1613,6 +1613,13 @@ export function setHostToolsEnabled(
     method: "PUT",
     body: { enabled },
   });
+}
+
+/** WebSocket URL for the VPS console (host PTY shell, single-use ticket). */
+export async function hostTerminalSocketUrl(nodeId: string): Promise<string> {
+  const base = API_BASE_URL.replace(/^http/, "ws");
+  const ticket = await fetchWsTicket("host-terminal", nodeId);
+  return `${base}/api/v1/vps/${encodeURIComponent(nodeId)}/host/terminal?ticket=${encodeURIComponent(ticket)}`;
 }
 
 export function hostExec(

@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/omeluvo-zone/api/internal/auth"
 	"github.com/omeluvo-zone/api/internal/store"
 )
 
@@ -286,4 +287,98 @@ func (s *Server) handleHostSSHKeyRemove(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeAgentData(w, data, nil)
+}
+
+// handleHostTerminalWS: GET /api/v1/vps/{id}/host/terminal
+// Browser WS <-> agent host PTY session (full VPS shell, root when the
+// agent runs as root). Gates re-checked here even though ticket
+// issuance enforces them: owner/admin, host-tools opt-in, agent online.
+// Output routes back through hub.termSubs by session ID, same as the
+// container terminal. 30-minute session cap, audited start/stop.
+func (s *Server) handleHostTerminalWS(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.authenticateBrowserWS(w, r, wsPurposeHostTerminal, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	node, ok := s.store.NodeByID(r.PathValue("id"))
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "VPS not found.")
+		return
+	}
+	role, related := s.teamRole(user, node.OwnerID)
+	if !related {
+		writeError(w, http.StatusNotFound, "not_found", "VPS not found.")
+		return
+	}
+	if !requireRole(w, role, store.TeamRoleAdmin) {
+		return
+	}
+	if !node.HostToolsEnabled {
+		writeError(w, http.StatusForbidden, "host_tools_disabled",
+			"Host tools are not enabled for this VPS. The owner can enable them on the VPS page.")
+		return
+	}
+	if !s.hub.AgentOnline(node.ID) {
+		writeError(w, http.StatusServiceUnavailable, "agent_offline", "The VPS agent is offline.")
+		return
+	}
+	upgrader := s.browserWSUpgrader()
+	ws, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	sessionID := auth.NewID()
+	sub := &consoleSub{ws: ws}
+	s.hub.mu.Lock()
+	s.hub.termSubs[sessionID] = sub
+	s.hub.mu.Unlock()
+	defer func() {
+		s.hub.mu.Lock()
+		delete(s.hub.termSubs, sessionID)
+		s.hub.mu.Unlock()
+		raw, _ := json.Marshal(map[string]any{"session_id": sessionID})
+		s.hub.SendCommand(node.ID, AgentCommand{Action: "host_terminal_close", Payload: raw})
+		_ = ws.Close()
+		s.audit(user.ID, "host.console.stop", node.ID)
+	}()
+
+	raw, _ := json.Marshal(map[string]any{"session_id": sessionID, "cols": 120, "rows": 32})
+	msg, delivered, timedOut := s.hub.SendRequest(node.ID, AgentCommand{
+		Action: "host_terminal_start", Payload: raw,
+	}, 30*time.Second)
+	if !delivered || timedOut || (msg.OK != nil && !*msg.OK) {
+		sub.send(AgentMessage{Type: "event", Event: "terminal_closed", SessionID: sessionID,
+			Error: "could not start VPS console: " + msg.Error})
+		return
+	}
+	s.audit(user.ID, "host.console.start", node.ID)
+	sub.send(AgentMessage{Type: "event", Event: "terminal_ready", SessionID: sessionID})
+
+	ws.SetReadLimit(1 << 20)
+	_ = ws.SetReadDeadline(time.Now().Add(30 * time.Minute)) // session timeout
+	for {
+		_, data, err := ws.ReadMessage()
+		if err != nil {
+			return
+		}
+		var parsed struct {
+			Type string `json:"type"`
+			Data string `json:"data"` // base64 keystrokes
+			Cols int    `json:"cols"`
+			Rows int    `json:"rows"`
+		}
+		if json.Unmarshal(data, &parsed) != nil {
+			continue
+		}
+		switch parsed.Type {
+		case "input":
+			payload, _ := json.Marshal(map[string]any{"session_id": sessionID, "data": parsed.Data})
+			s.hub.SendCommand(node.ID, AgentCommand{Action: "host_terminal_input", Payload: payload})
+		case "resize":
+			payload, _ := json.Marshal(map[string]any{"session_id": sessionID, "cols": parsed.Cols, "rows": parsed.Rows})
+			s.hub.SendCommand(node.ID, AgentCommand{Action: "host_terminal_resize", Payload: payload})
+		case "close":
+			return
+		}
+	}
 }
