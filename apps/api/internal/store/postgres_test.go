@@ -278,7 +278,7 @@ func TestPostgresStoreLive(t *testing.T) {
 	gitSrv := Server{
 		ID: "00000000-0000-4000-8000-0000000000d1", OwnerID: user.ID, NodeID: node.ID,
 		TemplateID: nodeTpl.ID,
-		Name: "pg-git-app", TemplateSlug: "node-app", Status: ServerStatusInstalling,
+		Name:       "pg-git-app", TemplateSlug: "node-app", Status: ServerStatusInstalling,
 		MemoryMB: 512, Port: 20001, Protocol: "tcp",
 		Env: map[string]string{"PORT": "3000"},
 		Stack: StackDefinition{Services: []ServiceDef{

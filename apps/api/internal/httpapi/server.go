@@ -238,6 +238,9 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	s.mux.HandleFunc("PUT /api/v1/admin/settings", s.handleAdminUpdateSettings)
 	s.mux.HandleFunc("GET /api/v1/admin/webhooks", s.handleAdminWebhooks)
 	s.mux.HandleFunc("POST /api/v1/admin/test-email", s.handleAdminTestEmail)
+	s.mux.HandleFunc("GET /api/v1/admin/smtp", s.handleAdminGetSMTP)
+	s.mux.HandleFunc("PUT /api/v1/admin/smtp", s.handleAdminUpdateSMTP)
+	s.mux.HandleFunc("DELETE /api/v1/admin/smtp", s.handleAdminDeleteSMTP)
 
 	return s
 }

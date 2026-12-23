@@ -15,12 +15,14 @@ package httpapi
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/mail"
 	"net/smtp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -94,36 +96,123 @@ func buildEmailMessage(from, to, subject, body string, now time.Time) []byte {
 	return []byte(b.String())
 }
 
-func (s *Server) smtpFrom() string {
-	if s.cfg.SMTPFrom != "" {
-		return s.cfg.SMTPFrom
+// --- SMTP settings: admin UI (DB) overrides env -----------------------------
+//
+// The owner can configure SMTP in Admin → Settings; those settings are
+// stored as JSON under the "smtp" key in the settings table with the
+// password AES-256-GCM encrypted (encryptSecret). Resolution order:
+// DB settings (when a host is set) → SMTP_* env config → unconfigured.
+// Read per send: settings change rarely and this keeps updates instant
+// with no cache invalidation.
+
+const smtpSettingKey = "smtp"
+
+type storedSMTPSettings struct {
+	Host        string `json:"host"`
+	Port        string `json:"port"`
+	User        string `json:"user"`
+	From        string `json:"from"`
+	PasswordEnc string `json:"password_enc"`
+}
+
+// effectiveSMTP is the resolved relay config plus where it came from
+// ("db", "env" or "none"). Password is decrypted; a decrypt failure is
+// reported so sending fails loudly instead of trying an empty password.
+type effectiveSMTP struct {
+	Host, Port, User, Password, From, Source string
+	PasswordSet                              bool
+}
+
+func (s *Server) dbSMTPSettings() (storedSMTPSettings, bool) {
+	if s.store == nil {
+		return storedSMTPSettings{}, false
 	}
-	if s.cfg.SMTPUser != "" && strings.Contains(s.cfg.SMTPUser, "@") {
-		return s.cfg.SMTPUser
+	raw, ok := s.store.GetSetting(smtpSettingKey)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return storedSMTPSettings{}, false
+	}
+	var v storedSMTPSettings
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		if s.logger != nil {
+			s.logger.Printf("smtp settings in DB are unreadable: %v", err)
+		}
+		return storedSMTPSettings{}, false
+	}
+	v.Host = strings.TrimSpace(v.Host)
+	return v, v.Host != ""
+}
+
+func (s *Server) effectiveSMTP() (effectiveSMTP, error) {
+	if v, ok := s.dbSMTPSettings(); ok {
+		pw, err := s.decryptSecret(v.PasswordEnc)
+		if err != nil {
+			return effectiveSMTP{Source: "db"}, fmt.Errorf("stored SMTP password cannot be decrypted: %w", err)
+		}
+		port := strings.TrimSpace(v.Port)
+		if port == "" {
+			port = "587"
+		}
+		return effectiveSMTP{
+			Host: v.Host, Port: port, User: strings.TrimSpace(v.User),
+			Password: pw, From: strings.TrimSpace(v.From), Source: "db",
+			PasswordSet: v.PasswordEnc != "",
+		}, nil
+	}
+	if host := strings.TrimSpace(s.cfg.SMTPHost); host != "" {
+		port := strings.TrimSpace(s.cfg.SMTPPort)
+		if port == "" {
+			port = "587"
+		}
+		return effectiveSMTP{
+			Host: host, Port: port, User: strings.TrimSpace(s.cfg.SMTPUser),
+			Password: s.cfg.SMTPPassword, From: strings.TrimSpace(s.cfg.SMTPFrom),
+			Source: "env", PasswordSet: s.cfg.SMTPPassword != "",
+		}, nil
+	}
+	return effectiveSMTP{Source: "none"}, nil
+}
+
+// smtpConfigured reports whether any relay (DB or env) is set. Callers
+// use it for dev-log fallbacks instead of checking cfg.SMTPHost, so
+// admin-UI settings count everywhere.
+func (s *Server) smtpConfigured() bool {
+	if _, ok := s.dbSMTPSettings(); ok {
+		return true
+	}
+	return strings.TrimSpace(s.cfg.SMTPHost) != ""
+}
+
+func smtpFromAddress(cfg effectiveSMTP) string {
+	if cfg.From != "" {
+		return cfg.From
+	}
+	if cfg.User != "" && strings.Contains(cfg.User, "@") {
+		return cfg.User
 	}
 	return "no-reply@omeluvo.online"
 }
 
-// sendEmail delivers one message via the configured relay. Callers
-// check cfg.SMTPHost first for dev-log fallbacks; here an unset host
-// is an error so misconfiguration is never silently swallowed.
+// sendEmail delivers one message via the configured relay (DB settings
+// first, then env). Callers check smtpConfigured() first for dev-log
+// fallbacks; here an unset host is an error so misconfiguration is
+// never silently swallowed.
 func (s *Server) sendEmail(to, subject, body string) error {
-	host := strings.TrimSpace(s.cfg.SMTPHost)
+	cfg, err := s.effectiveSMTP()
+	if err != nil {
+		return err
+	}
+	host := cfg.Host
 	if host == "" {
-		return errors.New("SMTP is not configured (set SMTP_HOST)")
+		return errors.New("SMTP is not configured (Admin → Settings, or set SMTP_HOST)")
 	}
-	port := strings.TrimSpace(s.cfg.SMTPPort)
-	if port == "" {
-		port = "587"
-	}
-	from := s.smtpFrom()
+	port := cfg.Port
+	from := smtpFromAddress(cfg)
 	msg := buildEmailMessage(from, to, subject, body, time.Now())
 	addr := net.JoinHostPort(host, port)
 	tlsCfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 
 	dialer := &net.Dialer{Timeout: smtpTimeout}
 	var conn net.Conn
-	var err error
 	if smtpModeForPort(port) == smtpImplicitTLS {
 		conn, err = tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
 	} else {
@@ -149,11 +238,11 @@ func (s *Server) sendEmail(to, subject, body string) error {
 			encrypted = true
 		}
 	}
-	if s.cfg.SMTPUser != "" {
+	if cfg.User != "" {
 		if !encrypted && !isLoopbackHost(host) {
 			return errors.New("smtp server does not offer STARTTLS; refusing to send credentials in cleartext")
 		}
-		auth := smtp.PlainAuth("", s.cfg.SMTPUser, s.cfg.SMTPPassword, host)
+		auth := smtp.PlainAuth("", cfg.User, cfg.Password, host)
 		if err := client.Auth(auth); err != nil {
 			return fmt.Errorf("smtp auth: %w", err)
 		}
@@ -199,10 +288,10 @@ func (s *Server) handleAdminTestEmail(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_email", "Enter a valid recipient email address.")
 		return
 	}
-	if s.cfg.SMTPHost == "" {
+	if !s.smtpConfigured() {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"ok": false, "smtp_configured": false,
-			"error": "SMTP is not configured. Set SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD and SMTP_FROM, then restart the API.",
+			"error": "SMTP is not configured. Add it in Admin → Settings → Email (SMTP), or set SMTP_HOST/SMTP_PORT/SMTP_USER/SMTP_PASSWORD/SMTP_FROM in the server env.",
 		})
 		return
 	}
@@ -220,4 +309,131 @@ func (s *Server) handleAdminTestEmail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "smtp_configured": true, "to": to,
 	})
+}
+
+// --- Admin SMTP settings API -------------------------------------------------
+//
+// GET    /api/v1/admin/smtp  effective settings (password never returned)
+// PUT    /api/v1/admin/smtp  save DB settings (empty password = keep saved)
+// DELETE /api/v1/admin/smtp  remove DB settings (fall back to env)
+
+func (s *Server) smtpSettingsView() map[string]any {
+	cfg, err := s.effectiveSMTP()
+	if err != nil && s.logger != nil {
+		s.logger.Printf("smtp settings view: %v", err)
+	}
+	port, _ := strconv.Atoi(cfg.Port)
+	return map[string]any{
+		"host": cfg.Host, "port": port, "user": cfg.User,
+		"from": cfg.From, "password_set": cfg.PasswordSet,
+		"source": cfg.Source, "configured": cfg.Host != "",
+	}
+}
+
+func (s *Server) handleAdminGetSMTP(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.smtpSettingsView())
+}
+
+type smtpSettingsRequest struct {
+	Host          string `json:"host"`
+	Port          any    `json:"port"` // number or numeric string
+	User          string `json:"user"`
+	From          string `json:"from"`
+	Password      string `json:"password"`
+	Clear         bool   `json:"clear"`
+	ClearPassword bool   `json:"clear_password"`
+}
+
+func parseSMTPPort(v any) (int, bool) {
+	switch p := v.(type) {
+	case nil:
+		return 587, true
+	case float64:
+		if p == float64(int(p)) && p >= 1 && p <= 65535 {
+			return int(p), true
+		}
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(p)); err == nil && n >= 1 && n <= 65535 {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func (s *Server) handleAdminUpdateSMTP(w http.ResponseWriter, r *http.Request) {
+	admin, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	var req smtpSettingsRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.Clear {
+		s.clearSMTPSettings(w, admin.ID)
+		return
+	}
+	host := strings.TrimSpace(req.Host)
+	if host == "" || strings.ContainsAny(host, " \t\r\n/") || strings.Contains(host, "://") {
+		writeError(w, http.StatusBadRequest, "invalid_smtp_host",
+			"Enter the SMTP host only, e.g. smtp.gmail.com (no scheme, no port).")
+		return
+	}
+	port, ok := parseSMTPPort(req.Port)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_smtp_port", "Port must be between 1 and 65535.")
+		return
+	}
+	user := strings.TrimSpace(req.User)
+	from := normalizeEmail(req.From)
+	if from != "" && !validEmail(from) {
+		writeError(w, http.StatusBadRequest, "invalid_from_email", "From must be a valid email address.")
+		return
+	}
+	if from == "" && validEmail(user) {
+		from = user
+	}
+	existing, _ := s.dbSMTPSettings()
+	passwordEnc := existing.PasswordEnc
+	switch {
+	case req.ClearPassword:
+		passwordEnc = ""
+	case req.Password != "":
+		enc, err := s.encryptSecret(req.Password)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "encrypt_failed", err.Error())
+			return
+		}
+		passwordEnc = enc
+	}
+	raw, _ := json.Marshal(storedSMTPSettings{
+		Host: host, Port: strconv.Itoa(port), User: user, From: from,
+		PasswordEnc: passwordEnc,
+	})
+	if err := s.store.SetSetting(smtpSettingKey, string(raw)); err != nil {
+		writeError(w, http.StatusInternalServerError, "store_failed", "Could not save SMTP settings.")
+		return
+	}
+	s.audit(admin.ID, "admin.smtp_update", host+":"+strconv.Itoa(port))
+	writeJSON(w, http.StatusOK, s.smtpSettingsView())
+}
+
+func (s *Server) clearSMTPSettings(w http.ResponseWriter, adminID string) {
+	if err := s.store.DeleteSetting(smtpSettingKey); err != nil {
+		writeError(w, http.StatusInternalServerError, "store_failed", "Could not clear SMTP settings.")
+		return
+	}
+	s.audit(adminID, "admin.smtp_update", "cleared")
+	writeJSON(w, http.StatusOK, s.smtpSettingsView())
+}
+
+func (s *Server) handleAdminDeleteSMTP(w http.ResponseWriter, r *http.Request) {
+	admin, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	s.clearSMTPSettings(w, admin.ID)
 }

@@ -586,6 +586,14 @@ func (s *MemoryStore) SetSetting(key, value string) error {
 	return nil
 }
 
+func (s *MemoryStore) DeleteSetting(key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.phase4Init()
+	delete(s.settings, key)
+	return nil
+}
+
 func (s *MemoryStore) HasBillingReminder(dedupeKey string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

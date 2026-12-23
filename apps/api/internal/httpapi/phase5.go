@@ -109,7 +109,7 @@ func (s *Server) sendVerificationEmail(user store.User) {
 		return
 	}
 	link := s.cfg.PanelPublicURL + "/verify-email?token=" + url.QueryEscape(token)
-	if s.cfg.SMTPHost == "" {
+	if !s.smtpConfigured() {
 		s.logger.Printf("email verification for %s (SMTP unset, dev link): %s", user.Email, link)
 		return
 	}
