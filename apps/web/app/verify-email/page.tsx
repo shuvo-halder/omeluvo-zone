@@ -4,6 +4,8 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
 import { BrandMark } from "@/components/PanelShell";
+import { AuthArt } from "@/components/AuthArt";
+import { AuthFooter, AuthNav } from "@/components/PublicPage";
 import { ApiError, verifyEmail } from "@/lib/api";
 
 function VerifyEmailInner() {
@@ -46,10 +48,12 @@ function VerifyEmailInner() {
 export default function VerifyEmailPage() {
   return (
     <main className="auth-page">
-      <BrandMark />
+      <AuthNav />
+      <AuthArt />
       <Suspense fallback={<p className="muted">Loading…</p>}>
         <VerifyEmailInner />
       </Suspense>
+    <AuthFooter />
     </main>
   );
 }

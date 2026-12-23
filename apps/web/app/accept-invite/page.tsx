@@ -10,6 +10,8 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useState } from "react";
 import { BrandMark } from "@/components/PanelShell";
+import { AuthArt } from "@/components/AuthArt";
+import { AuthFooter, AuthNav } from "@/components/PublicPage";
 import { ApiError, acceptTeamInvite, getToken, type TeamMember } from "@/lib/api";
 
 function AcceptInviteInner() {
@@ -84,10 +86,12 @@ function AcceptInviteInner() {
 export default function AcceptInvitePage() {
   return (
     <main className="auth-page">
-      <BrandMark />
+      <AuthNav />
+      <AuthArt />
       <Suspense fallback={<p className="muted">Loading…</p>}>
         <AcceptInviteInner />
       </Suspense>
+    <AuthFooter />
     </main>
   );
 }

@@ -4,6 +4,8 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useState, type FormEvent } from "react";
 import { BrandMark } from "@/components/PanelShell";
+import { AuthArt } from "@/components/AuthArt";
+import { AuthFooter, AuthNav } from "@/components/PublicPage";
 import { ApiError, resetPassword } from "@/lib/api";
 
 function ResetPasswordInner() {
@@ -118,10 +120,12 @@ function ResetPasswordInner() {
 export default function ResetPasswordPage() {
   return (
     <main className="auth-page">
-      <BrandMark />
+      <AuthNav />
+      <AuthArt />
       <Suspense fallback={<p className="muted">Loading…</p>}>
         <ResetPasswordInner />
       </Suspense>
+    <AuthFooter />
     </main>
   );
 }
