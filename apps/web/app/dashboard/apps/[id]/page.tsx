@@ -1,5 +1,7 @@
 "use client";
 
+import { useT } from "@/lib/i18n";
+
 /**
  * App detail — status/power, live logs console (WebSocket, same pattern
  * as the old server page), stats, domains + DNS guidance, env editor,
@@ -58,6 +60,7 @@ interface ConsoleEvent {
 }
 
 export default function AppDetailPage() {
+  const { t } = useT();
   const params = useParams<{ id: string }>();
   const id = params.id;
   const router = useRouter();
@@ -396,7 +399,7 @@ export default function AppDetailPage() {
       <GitDeployPanel app={appItem} />
 
       <section className="card" aria-label="Connection info">
-        <h2>Connect</h2>
+        <h2>{t("apps.connect")}</h2>
         {domains.length > 0 ? (
           <ul className="plain-list">
             {domains.map((domain) => (
@@ -451,7 +454,7 @@ export default function AppDetailPage() {
       </section>
 
       <section className="card" aria-label="Live logs">
-        <h2>Logs</h2>
+        <h2>{t("apps.logs")}</h2>
         <div className="console-box mono" ref={consoleRef} role="log" aria-live="polite">
           {lines.length === 0 ? (
             <span className="muted">Waiting for log output…</span>
@@ -475,7 +478,7 @@ export default function AppDetailPage() {
       </section>
 
       <section className="card" aria-label="Domains">
-        <h2>Domains</h2>
+        <h2>{t("apps.domains")}</h2>
         {domains.length === 0 ? (
           <p className="muted">No domain attached yet.</p>
         ) : (
@@ -547,7 +550,7 @@ export default function AppDetailPage() {
       </section>
 
       <section className="card" aria-label="Environment variables">
-        <h2>Environment variables</h2>
+        <h2>{t("apps.env")}</h2>
         <p className="muted small">
           Saving recreates the container with the new values (brief
           downtime; data volume is kept).

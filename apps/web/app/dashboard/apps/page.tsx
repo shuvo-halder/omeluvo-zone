@@ -16,6 +16,7 @@ import {
   type FormEvent,
 } from "react";
 import { useAuth } from "@/lib/auth-context";
+import { useT } from "@/lib/i18n";
 import {
   ApiError,
   apps as fetchApps,
@@ -60,6 +61,7 @@ type WizardTarget =
   | { kind: "custom" };
 
 export default function AppsPage() {
+  const { t } = useT();
   const router = useRouter();
   const { usage, refresh } = useAuth();
   const [appList, setAppList] = useState<PanelApp[] | null>(null);
@@ -256,7 +258,7 @@ export default function AppsPage() {
   return (
     <>
       <div className="page-head">
-        <h1>Apps</h1>
+        <h1>{t("apps.title")}</h1>
         <p>
           One-click websites, apps and databases on your own VPS
           {usage ? ` — ${appsUsed} of ${appsLimit} apps on your plan.` : "."}
@@ -282,7 +284,7 @@ export default function AppsPage() {
       ) : null}
       {created?.dns && !dnsDismissed ? (
         <section className="card" aria-label="DNS setup for your new app">
-          <h2>Point your domain at {created.app.name}</h2>
+          <h2>{t("apps.pointDomain", { name: created.app.name })}</h2>
           <DnsGuidancePanel dns={created.dns} onDismiss={() => setDnsDismissed(true)} />
           <div className="actions-row" style={{ marginTop: "1rem" }}>
             <Link href={`/dashboard/apps/${created.app.id}`} className="btn btn-primary btn-sm">
@@ -308,7 +310,7 @@ export default function AppsPage() {
 
       <section aria-label="App store">
         <div className="store-head">
-          <h2>App store</h2>
+          <h2>{t("apps.store")}</h2>
           <div className="filter-pills" role="group" aria-label="Filter by category">
             <button
               type="button"
@@ -664,7 +666,7 @@ export default function AppsPage() {
       </section>
 
       <section aria-label="Your apps" style={{ marginTop: "2rem" }}>
-        <h2>Your apps</h2>
+        <h2>{t("apps.yours")}</h2>
         {appList === null ? (
           <p className="muted" role="status">Loading your apps…</p>
         ) : appList.length === 0 ? (

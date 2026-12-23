@@ -1,5 +1,7 @@
 "use client";
 
+import { useT } from "@/lib/i18n";
+
 import { useCallback, useEffect, useState } from "react";
 import {
   ApiError, billing, cancelSubscription, checkout, downgradePlan,
@@ -13,6 +15,7 @@ const GATEWAY_LABELS: Record<string, string> = {
 };
 
 export default function BillingPage() {
+  const { t } = useT();
   const [data, setData] = useState<BillingResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -98,7 +101,7 @@ export default function BillingPage() {
   return (
     <>
       <div className="page-head">
-        <h1>Billing</h1>
+        <h1>{t("billing.title")}</h1>
         <p>Plan, subscription, invoices and payments. Prices shown are draft/unapproved.</p>
       </div>
       {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
@@ -120,7 +123,7 @@ export default function BillingPage() {
       {data ? (
         <>
           <section className="card">
-            <p className="kpi-label">Current plan</p>
+            <p className="kpi-label">{t("billing.currentPlan")}</p>
             <p className="kpi-value">{data.plan.name}</p>
             <p className="kpi-sub">
               {data.usage.nodes}/{data.plan.node_limit} VPS · {data.usage.servers}/{data.plan.server_limit} apps
@@ -144,7 +147,7 @@ export default function BillingPage() {
           </section>
 
           <section className="card" style={{ marginTop: "1.25rem" }}>
-            <h2>Upgrade</h2>
+            <h2>{t("billing.upgrade")}</h2>
             <label>
               Payment method{" "}
               <select value={gateway} onChange={(e) => setGateway(e.target.value)}>
@@ -185,8 +188,8 @@ export default function BillingPage() {
           </section>
 
           <section className="card" style={{ marginTop: "1.25rem" }}>
-            <h2>Invoices</h2>
-            {data.invoices.length === 0 ? <p className="muted">No invoices yet.</p> : (
+            <h2>{t("billing.invoices")}</h2>
+            {data.invoices.length === 0 ? <p className="muted">{t("billing.noInvoices")}</p> : (
               <div className="table-wrap"><table>
                 <thead><tr><th>Number</th><th>Plan</th><th>Amount</th><th>Status</th><th>Due</th><th>Paid</th><th></th></tr></thead>
                 <tbody>
@@ -206,8 +209,8 @@ export default function BillingPage() {
           </section>
 
           <section className="card" style={{ marginTop: "1.25rem" }}>
-            <h2>Payment history</h2>
-            {data.payments.length === 0 ? <p className="muted">No payments yet.</p> : (
+            <h2>{t("billing.payments")}</h2>
+            {data.payments.length === 0 ? <p className="muted">{t("billing.noPayments")}</p> : (
               <div className="table-wrap"><table>
                 <thead><tr><th>Gateway</th><th>Amount</th><th>Status</th><th>Reference</th><th>Date</th></tr></thead>
                 <tbody>

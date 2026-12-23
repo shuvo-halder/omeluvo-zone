@@ -5,27 +5,30 @@ import PanelShell, { type NavSection } from "@/components/PanelShell";
 import { useEffect, useState } from "react";
 import { AuthProvider, useAuth } from "@/lib/auth-context";
 import { announcements, type Announcement } from "@/lib/api";
+import { useT } from "@/lib/i18n";
 
 function DashboardShell({ children }: { children: ReactNode }) {
   const { user } = useAuth();
+  const { t } = useT();
 
   const sections: NavSection[] = [
     {
       items: [
-        { href: "/dashboard", label: "Dashboard", exact: true },
-        { href: "/dashboard/vps", label: "My VPS" },
-        { href: "/dashboard/apps", label: "Apps" },
-        { href: "/dashboard/billing", label: "Billing" },
-        { href: "/dashboard/support", label: "Support" },
-        { href: "/dashboard/settings", label: "Settings" },
+        { href: "/dashboard", label: t("nav.dashboard"), exact: true },
+        { href: "/dashboard/vps", label: t("nav.myVps") },
+        { href: "/dashboard/apps", label: t("nav.apps") },
+        { href: "/dashboard/billing", label: t("nav.billing") },
+        { href: "/dashboard/support", label: t("nav.support") },
+        { href: "/dashboard/settings", label: t("nav.settings") },
+        { href: "/docs", label: t("nav.docs") },
       ],
     },
   ];
 
   if (user?.role === "admin") {
     sections.push({
-      heading: "Admin",
-      items: [{ href: "/admin", label: "Admin Panel" }],
+      heading: t("nav.admin"),
+      items: [{ href: "/admin", label: t("nav.adminPanel") }],
     });
   }
 
@@ -41,8 +44,8 @@ function DashboardShell({ children }: { children: ReactNode }) {
     <PanelShell sections={sections}>
       {suspended ? (
         <div className="alert alert-error" role="alert">
-          Your account is suspended{user?.suspension_reason ? `: ${user.suspension_reason}` : ""}.
-          Existing apps keep running; creating new VPS/apps is disabled.
+          {t("shell.suspended")}{user?.suspension_reason ? `: ${user.suspension_reason}` : ""}.{" "}
+          {t("shell.suspendedBody")}
         </div>
       ) : null}
       {banner ? <div className="alert alert-info" role="status">{banner}</div> : null}

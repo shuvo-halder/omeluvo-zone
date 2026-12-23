@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useAuth } from "@/lib/auth-context";
+import { useT } from "@/lib/i18n";
 
 function usagePercent(used: number, limit: number): number {
   if (limit <= 0) return used > 0 ? 100 : 0;
@@ -10,6 +11,7 @@ function usagePercent(used: number, limit: number): number {
 
 export default function DashboardPage() {
   const { user, plan, usage } = useAuth();
+  const { t } = useT();
 
   // The layout guard guarantees these once authenticated; this is only
   // a type-narrowing fallback for the brief loading state.
@@ -27,19 +29,16 @@ export default function DashboardPage() {
   return (
     <>
       <div className="page-head">
-        <h1>Dashboard</h1>
-        <p>
-          Welcome back{user.name ? `, ${user.name}` : ""}. You are on the{" "}
-          <strong>{plan.name}</strong> plan.
-        </p>
+        <h1>{t("home.title")}</h1>
+        <p>{t("home.welcome", { name: user.name ? `, ${user.name}` : "", plan: plan.name })}</p>
       </div>
 
       <div className="grid grid-2">
         <section className="card">
-          <p className="kpi-label">My VPS</p>
+          <p className="kpi-label">{t("nav.myVps")}</p>
           <p className="kpi-value">
             {vpsUsed}{" "}
-            <span className="kpi-limit">/ {vpsLimit} used</span>
+            <span className="kpi-limit">{t("home.used", { limit: vpsLimit })}</span>
           </p>
           <div
             className="meter"
@@ -56,16 +55,16 @@ export default function DashboardPage() {
           </div>
           <p className="kpi-sub">
             {vpsFull
-              ? "VPS limit reached — upgrade your plan to connect more servers."
-              : "Your own servers running the Omeluvo Zone agent."}
+              ? t("home.vpsFull")
+              : t("home.vpsSub")}
           </p>
         </section>
 
         <section className="card">
-          <p className="kpi-label">Apps</p>
+          <p className="kpi-label">{t("nav.apps")}</p>
           <p className="kpi-value">
             {appsUsed}{" "}
-            <span className="kpi-limit">/ {appsLimit} used</span>
+            <span className="kpi-limit">{t("home.used", { limit: appsLimit })}</span>
           </p>
           <div
             className="meter"
@@ -84,40 +83,35 @@ export default function DashboardPage() {
           </div>
           <p className="kpi-sub">
             {appsFull
-              ? "App limit reached — upgrade your plan to deploy more apps."
-              : "Websites, apps and databases deployed on your VPS."}
+              ? t("home.appsFull")
+              : t("home.appsSub")}
           </p>
         </section>
       </div>
 
       {vpsUsed === 0 ? (
         <section className="card empty-state" style={{ marginTop: "1.25rem" }}>
-          <h2>No VPS yet</h2>
-          <p>
-            Omeluvo Zone runs on your own server. Connect your first VPS to
-            get an install command, run it on your machine, then deploy apps
-            onto it in one click.
-          </p>
+          <h2>{t("home.noVps")}</h2>
+          <p>{t("home.noVpsBody")}</p>
           <Link href="/dashboard/vps" className="btn btn-primary">
-            Connect your first VPS
+            {t("home.connectFirst")}
           </Link>
         </section>
       ) : (
         <section className="card" style={{ marginTop: "1.25rem" }}>
-          <h2>Quick actions</h2>
+          <h2>{t("home.quickActions")}</h2>
           <p className="muted">
-            You have {vpsUsed} VPS and {appsUsed} app
-            {appsUsed === 1 ? "" : "s"} on the {plan.name} plan.
+            {t("home.summary", { vps: vpsUsed, apps: appsUsed, plan: plan.name })}
           </p>
           <div className="actions-row">
             <Link href="/dashboard/apps" className="btn btn-primary">
-              Deploy an app
+              {t("home.deployApp")}
             </Link>
             <Link href="/dashboard/vps" className="btn btn-ghost">
-              Manage my VPS
+              {t("home.manageVps")}
             </Link>
             <Link href="/dashboard/billing" className="btn btn-ghost">
-              Plans &amp; billing
+              {t("home.plansBilling")}
             </Link>
           </div>
         </section>
