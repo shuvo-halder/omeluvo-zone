@@ -41,7 +41,13 @@ shell is **deferred** — container shell is the safe default; the roadmap's
 - Targets: local on the VPS (`OZ_BACKUP_DIR`, default
   `/var/lib/omeluvo-zone/backups`, 0600 files) or the customer's own
   S3-compatible bucket (minimal SigV4 path-style client in the agent;
-  works with AWS/R2/B2/MinIO shapes).
+  works with AWS/R2/B2/MinIO shapes). Large S3 backups use multipart
+  upload (8 MiB parts default, `OZ_S3_PART_SIZE_MB` on the agent;
+  per-part retry, abort on failure); small ones single PUT (audit #10).
+- Backup download: S3 backups return a 15-minute presigned GET URL
+  (browser downloads straight from the bucket); local backups stream
+  chunk-by-chunk agent → panel → browser with no size cap and no
+  whole-file buffering (audit #10).
 - Restore stops the stack, wipes + extracts volumes (tar entries escaping
   the volume are rejected; hardlinks/devices never restored), restarts.
 - Retention by plan (`plans.backup_limit`: Free 3 / Pro 10 / Team 30,
@@ -109,11 +115,11 @@ backups extended (owner/node/size_bytes/error/completed_at), plus
   volume mountpoint access as root, exec TTY behaviour, DB dump commands
   inside real images, and large-volume backup performance need the first
   real-VPS run. Same gate as Phase 2.
-- No real S3 bucket tested (SigV4 client is unit-shaped only); first
-  customer bucket (R2/B2/AWS) must confirm. Multipart upload not
-  implemented — very large backups to S3 use a single PUT.
-- Backup download through the panel is capped at 50 MB (restore directly
-  or fetch from S3 for larger archives).
+- No real S3 bucket tested (SigV4 + multipart + presigned URLs are
+  verified against a fake S3 server only); first customer bucket
+  (R2/B2/AWS) must confirm, including multipart ETag handling.
+- Restore of a >500MB backup is untested (streaming extract exists;
+  performance/disk behaviour needs the real-VPS run).
 - Email alerts need operator SMTP; without it they queue. Telegram needs
   the customer to create a bot and start a chat with it first.
 - Host terminal, firewall/SSH-key management and team members (roadmap

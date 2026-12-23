@@ -14,10 +14,13 @@ import {
   type FormEvent,
 } from "react";
 import { useAuth } from "@/lib/auth-context";
+import HostToolsPanel from "@/components/HostToolsPanel";
 import {
   ApiError,
   createJoinToken,
   formatDateTime,
+  revokeAgentToken,
+  rotateAgentToken,
   vps as fetchVps,
   type JoinTokenResponse,
   type PanelNode,
@@ -55,6 +58,14 @@ export default function VpsPage() {
   const [createError, setCreateError] = useState<ApiError | null>(null);
   const [joinResult, setJoinResult] = useState<JoinTokenResponse | null>(null);
   const [copied, setCopied] = useState(false);
+  // Agent-token rotate/revoke (audit #8).
+  const [tokenBusy, setTokenBusy] = useState<string | null>(null);
+  const [tokenError, setTokenError] = useState<string | null>(null);
+  const [rotated, setRotated] = useState<{
+    nodeId: string;
+    token: string;
+    instructions: string;
+  } | null>(null);
 
   const load = useCallback(async (): Promise<void> => {
     try {
@@ -109,6 +120,57 @@ export default function VpsPage() {
       // Clipboard can be unavailable (permissions / insecure context);
       // the command is visible and selectable as a fallback.
       setCopied(false);
+    }
+  }
+
+  async function handleRotateToken(node: PanelNode): Promise<void> {
+    if (
+      !window.confirm(
+        `Rotate the agent token for ${node.name}? The current token stops working immediately and the agent is disconnected until you put the new token on the VPS.`,
+      )
+    ) {
+      return;
+    }
+    setTokenBusy(node.id);
+    setTokenError(null);
+    setRotated(null);
+    try {
+      const result = await rotateAgentToken(node.id);
+      setRotated({
+        nodeId: node.id,
+        token: result.agent_token,
+        instructions: result.instructions,
+      });
+      await load();
+    } catch (err) {
+      setTokenError(
+        err instanceof ApiError ? err.message : "Could not rotate the token.",
+      );
+    } finally {
+      setTokenBusy(null);
+    }
+  }
+
+  async function handleRevokeToken(node: PanelNode): Promise<void> {
+    if (
+      !window.confirm(
+        `Revoke the agent token for ${node.name}? The agent is disconnected and cannot reconnect until you rotate the token or re-join the VPS. Apps keep running.`,
+      )
+    ) {
+      return;
+    }
+    setTokenBusy(node.id);
+    setTokenError(null);
+    setRotated(null);
+    try {
+      await revokeAgentToken(node.id);
+      await load();
+    } catch (err) {
+      setTokenError(
+        err instanceof ApiError ? err.message : "Could not revoke the token.",
+      );
+    } finally {
+      setTokenBusy(null);
     }
   }
 
@@ -227,6 +289,12 @@ export default function VpsPage() {
           </p>
         </section>
       ) : (
+        <>
+        {tokenError ? (
+          <div className="alert alert-error" role="alert" style={{ marginTop: "1.25rem" }}>
+            {tokenError}
+          </div>
+        ) : null}
         <div className="node-list" style={{ marginTop: "1.25rem" }}>
           {vpsList.map((node) => (
             <article className="card" key={node.id}>
@@ -236,6 +304,12 @@ export default function VpsPage() {
                 <span className="badge">{node.status}</span>
                 {node.public_ip ? (
                   <span className="badge badge-muted mono">{node.public_ip}</span>
+                ) : null}
+                {node.agent_token_revoked ? (
+                  <span className="badge">agent token revoked</span>
+                ) : null}
+                {node.shared ? (
+                  <span className="badge">shared · {node.role}</span>
                 ) : null}
               </div>
               <dl className="meta-grid">
@@ -270,9 +344,40 @@ export default function VpsPage() {
                   <dd>{formatDateTime(node.created_at)}</dd>
                 </div>
               </dl>
+              <div style={{ marginTop: "1rem", display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={tokenBusy === node.id}
+                  onClick={() => void handleRotateToken(node)}
+                >
+                  Rotate agent token
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={tokenBusy === node.id || node.agent_token_revoked}
+                  onClick={() => void handleRevokeToken(node)}
+                >
+                  Revoke agent token
+                </button>
+              </div>
+              <HostToolsPanel node={node} />
+              {rotated?.nodeId === node.id ? (
+                <div style={{ marginTop: "1rem" }}>
+                  <div className="alert alert-success" role="status">
+                    New agent token for <strong>{node.name}</strong> — shown
+                    once. {rotated.instructions}
+                  </div>
+                  <div className="code-block">
+                    <pre>{rotated.token}</pre>
+                  </div>
+                </div>
+              ) : null}
             </article>
           ))}
         </div>
+        </>
       )}
     </>
   );

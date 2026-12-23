@@ -10,9 +10,12 @@ const (
 	ServerStatusInstalling = "installing"
 	ServerStatusStarting   = "starting"
 	ServerStatusOnline     = "online"
-	ServerStatusStopping   = "stopping"
-	ServerStatusOffline    = "offline"
-	ServerStatusError      = "error"
+	// ServerStatusDegraded: containers run but a dependency/main service
+	// did not become ready in time (audit #13); StatusReason says why.
+	ServerStatusDegraded = "degraded"
+	ServerStatusStopping = "stopping"
+	ServerStatusOffline  = "offline"
+	ServerStatusError    = "error"
 )
 
 // TemplateVariable is one configurable env var of a template.
@@ -69,8 +72,29 @@ type Server struct {
 	// PublicPort exposes the main service on Port (host). Databases default
 	// to private (Port 0); web apps get a host port as proxy-less fallback.
 	PublicPort bool
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
+	// Git deploy config (audit #13; node-app template). Public repos
+	// only in v1 — no git token is stored anywhere.
+	GitRepoURL      string
+	GitBranch       string
+	GitBuildCommand string
+	GitStartCommand string
+	GitPort         int
+	// StatusReason explains degraded/error states to the user.
+	StatusReason string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
+// Deployment is one git build+deploy run with its capped build log.
+type Deployment struct {
+	ID         string
+	ServerID   string
+	Status     string // running | succeeded | failed
+	CommitSHA  string
+	Log        string
+	Error      string
+	StartedAt  time.Time
+	FinishedAt *time.Time
 }
 
 // MinecraftTemplateID is the fixed UUID of the seeded Minecraft template so
@@ -136,6 +160,26 @@ func (s *MemoryStore) SetNodeStatus(nodeID, status string) error {
 func (s *MemoryStore) CreateServer(srv Server) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if srv.Env == nil {
+		srv.Env = map[string]string{}
+	}
+	s.serversByID[srv.ID] = srv
+	return nil
+}
+
+// CreateServerWithinLimit: count + create under one lock (no race).
+func (s *MemoryStore) CreateServerWithinLimit(srv Server, limit int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	for _, existing := range s.serversByID {
+		if existing.OwnerID == srv.OwnerID {
+			count++
+		}
+	}
+	if count >= limit {
+		return ErrPlanLimitExceeded
+	}
 	if srv.Env == nil {
 		srv.Env = map[string]string{}
 	}
@@ -337,6 +381,99 @@ func (s *MemoryStore) UpdateServerPort(serverID string, port int, public bool) e
 	}
 	srv.Port = port
 	srv.PublicPort = public
+	srv.UpdatedAt = time.Now().UTC()
+	s.serversByID[serverID] = srv
+	return nil
+}
+
+// SetNodeHostTools flips the per-node host-tools opt-in (audit #12).
+func (s *MemoryStore) SetNodeHostTools(nodeID string, enabled bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodesByID[nodeID]
+	if !ok {
+		return ErrNotFound
+	}
+	n.HostToolsEnabled = enabled
+	s.nodesByID[nodeID] = n
+	return nil
+}
+
+// --- MemoryStore: deployments + git config (audit #13) ----------------------
+
+func (s *MemoryStore) CreateDeployment(d Deployment) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deploymentsByID == nil {
+		s.deploymentsByID = map[string]Deployment{}
+	}
+	s.deploymentsByID[d.ID] = d
+	return nil
+}
+
+func (s *MemoryStore) UpdateDeployment(d Deployment) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deploymentsByID == nil {
+		s.deploymentsByID = map[string]Deployment{}
+	}
+	if _, ok := s.deploymentsByID[d.ID]; !ok {
+		return ErrNotFound
+	}
+	s.deploymentsByID[d.ID] = d
+	return nil
+}
+
+// ListDeployments returns newest first, capped at limit (default 20).
+func (s *MemoryStore) ListDeployments(serverID string, limit int) []Deployment {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if limit <= 0 {
+		limit = 20
+	}
+	out := []Deployment{}
+	for _, d := range s.deploymentsByID {
+		if d.ServerID == serverID {
+			out = append(out, d)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt.After(out[j].StartedAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+// UpdateServerGit replaces git config + stack + env (port changes).
+func (s *MemoryStore) UpdateServerGit(srv Server) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existing, ok := s.serversByID[srv.ID]
+	if !ok {
+		return ErrNotFound
+	}
+	existing.GitRepoURL = srv.GitRepoURL
+	existing.GitBranch = srv.GitBranch
+	existing.GitBuildCommand = srv.GitBuildCommand
+	existing.GitStartCommand = srv.GitStartCommand
+	existing.GitPort = srv.GitPort
+	existing.Stack = srv.Stack
+	existing.Env = srv.Env
+	existing.UpdatedAt = time.Now().UTC()
+	s.serversByID[srv.ID] = existing
+	return nil
+}
+
+// SetServerStatus sets status + human-readable reason (degraded/error).
+func (s *MemoryStore) SetServerStatus(serverID, status, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	srv, ok := s.serversByID[serverID]
+	if !ok {
+		return ErrNotFound
+	}
+	srv.Status = status
+	srv.StatusReason = reason
 	srv.UpdatedAt = time.Now().UTC()
 	s.serversByID[serverID] = srv
 	return nil

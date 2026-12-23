@@ -33,7 +33,15 @@ type Invoice struct {
 	SubscriptionID string
 	PlanSlug       string
 	Description    string
-	AmountMinor    int64
+	// AmountMinor is the invoice TOTAL (subtotal + tax) — the amount
+	// charged and verified against the gateway (audit #9 VAT).
+	AmountMinor int64
+	// SubtotalMinor is the pre-VAT amount; TaxMinor the VAT part;
+	// TaxRateBps the VAT rate at issue time (1500 = 15.00%).
+	// Pre-0007 invoices: subtotal = total, tax = 0.
+	SubtotalMinor  int64
+	TaxMinor       int64
+	TaxRateBps     int
 	Currency       string
 	Status         string // draft|open|paid|void|overdue|failed|refunded
 	Gateway        string
@@ -48,19 +56,30 @@ type Invoice struct {
 }
 
 type Payment struct {
-	ID             string
-	InvoiceID      string
-	UserID         string
-	Gateway        string
-	Currency       string
-	AmountMinor    int64
-	Status         string // pending|paid|failed|refunded|partially_refunded
-	GatewayTxnID   string
-	IdempotencyKey string
-	Reference      string
-	RawPayload     string
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	ID           string
+	InvoiceID    string
+	UserID       string
+	Gateway      string
+	Currency     string
+	AmountMinor  int64
+	Status       string // pending|paid|failed|refunded|partially_refunded
+	GatewayTxnID string
+	// GatewayPaymentRef is the gateway-side payment reference needed
+	// for refunds: Stripe payment_intent/charge id, bKash trxID
+	// (GatewayTxnID is the checkout reference). "" when unknown —
+	// refunds then fall back to labelled manual (audit #9).
+	GatewayPaymentRef string
+	IdempotencyKey    string
+	Reference         string
+	RawPayload        string
+	// Refund tracking (audit #9): RefundStatus is "" |
+	// gateway_refunded | manual_refund_recorded | refund_failed.
+	RefundStatus      string
+	RefundGatewayRef  string
+	RefundAmountMinor int64
+	RefundedAt        *time.Time
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
 }
 
 type WebhookEvent struct {
@@ -116,6 +135,9 @@ func (s *MemoryStore) phase4Init() {
 		s.announceByID = map[string]Announcement{}
 		s.ticketsByID = map[string]Ticket{}
 		s.settings = map[string]string{}
+	}
+	if s.billingReminders == nil {
+		s.billingReminders = map[string]bool{}
 	}
 }
 
@@ -259,6 +281,9 @@ func (s *MemoryStore) CreateInvoice(v Invoice) (Invoice, error) {
 				return e, nil
 			}
 		}
+	}
+	if v.SubtotalMinor == 0 {
+		v.SubtotalMinor = v.AmountMinor - v.TaxMinor
 	}
 	if v.Number == "" {
 		s.invoiceSeq++
@@ -559,4 +584,21 @@ func (s *MemoryStore) SetSetting(key, value string) error {
 	s.phase4Init()
 	s.settings[key] = value
 	return nil
+}
+
+func (s *MemoryStore) HasBillingReminder(dedupeKey string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.billingReminders[dedupeKey]
+}
+
+func (s *MemoryStore) RecordBillingReminder(id, dedupeKey, userID, stage string, now time.Time) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.phase4Init()
+	if s.billingReminders[dedupeKey] {
+		return false, nil
+	}
+	s.billingReminders[dedupeKey] = true
+	return true, nil
 }

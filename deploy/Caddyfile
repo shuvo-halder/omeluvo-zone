@@ -5,10 +5,39 @@
 zone.omeluvo.online {
 	encode zstd gzip
 
+	# Agent mTLS (audit #8): Caddy terminates TLS, so agent client
+	# certificates are presented here, not to the API. verify_if_given
+	# asks every client for a certificate: browsers (none) pass
+	# through, agents presenting one must chain to the panel agent CA
+	# or the handshake fails. The verified identity is forwarded to
+	# the API below; the API only believes those headers from
+	# TRUSTED_PROXIES (this Caddy, pinned 172.28.0.2 in compose) and
+	# enforces cert-to-node binding. No certificate = token-only mode
+	# (logged as auth=token-only in the API log).
+	#
+	# AGENT_CA_CERT_FILE must contain the SAME panel CA certificate
+	# the API issues agent certs with (AGENT_CA_CERT_PEM) — public
+	# cert only, never the key. The committed deploy/agent-ca.pem is
+	# a placeholder so Caddy starts before mTLS is configured;
+	# replace it (or point AGENT_CA_CERT_HOST_FILE at the real CA
+	# cert in .env.production) when you enable the agent CA, or
+	# agents presenting certificates will be rejected here.
+	tls {
+		client_auth {
+			mode verify_if_given
+			trust_pool file {$AGENT_CA_CERT_FILE:/etc/caddy/agent-ca.pem}
+		}
+	}
+
 	# API + agent channel + install script live on the Go API.
 	@api path /api/* /install-agent.sh /healthz
 	handle @api {
-		reverse_proxy api:8080
+		reverse_proxy api:8080 {
+			# Overwrites any client-supplied copies. Empty when the
+			# client presented no certificate (token-only mode).
+			header_up X-Client-Cert-Subject {http.request.tls.client.subject}
+			header_up X-Client-Cert-Serial {http.request.tls.client.serial}
+		}
 	}
 
 	# Everything else is the Next.js landing + panel.

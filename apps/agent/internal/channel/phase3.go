@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -236,7 +237,15 @@ func (m *Manager) handleBackupCreate(ctx context.Context, cmd Command) {
 			m.resultData(cmd, nil, err)
 			return
 		}
-		err = p.S3.Put(ctx, key, tmp, info.Size())
+		// Large backups go multipart (audit #10); small ones single PUT.
+		if p.S3.PartSizeBytes == 0 {
+			if v := os.Getenv("OZ_S3_PART_SIZE_MB"); v != "" {
+				if mb, perr := strconv.ParseInt(v, 10, 64); perr == nil && mb > 0 {
+					p.S3.PartSizeBytes = mb << 20
+				}
+			}
+		}
+		err = p.S3.Upload(ctx, key, tmp, info.Size())
 		tmp.Close()
 		if err != nil {
 			m.resultData(cmd, nil, err)
@@ -345,6 +354,12 @@ func (m *Manager) handleBackupDelete(ctx context.Context, cmd Command) {
 	m.resultData(cmd, map[string]any{"ok": true}, err)
 }
 
+// handleBackupDownload streams the backup to the panel in chunks
+// (audit #10): backup_download_start, then backup_chunk events with
+// base64 data + sequence, then the command_result. There is no size
+// cap — the whole file is never buffered in agent or panel memory.
+// (S3 backups normally bypass this via a presigned URL from the
+// panel; this path serves local backups and S3 fallback.)
 func (m *Manager) handleBackupDownload(ctx context.Context, cmd Command) {
 	var p backupPayload
 	if err := json.Unmarshal(cmd.Payload, &p); err != nil {
@@ -357,18 +372,41 @@ func (m *Manager) handleBackupDownload(ctx context.Context, cmd Command) {
 		return
 	}
 	defer rc.Close()
-	data, err := io.ReadAll(io.LimitReader(rc, files.MaxUploadBytes+1))
-	if err != nil {
-		m.resultData(cmd, nil, err)
-		return
+	var size int64 = -1
+	if f, ok := rc.(*os.File); ok {
+		if info, err := f.Stat(); err == nil {
+			size = info.Size()
+		}
 	}
-	if len(data) > files.MaxUploadBytes {
-		m.resultData(cmd, nil, fmt.Errorf("backup exceeds %d byte download limit; restore directly or use S3", files.MaxUploadBytes))
-		return
+	filename := filepath.Base(p.Path)
+	startData, _ := json.Marshal(map[string]any{"filename": filename, "size_bytes": size})
+	m.emit(Message{Type: "event", Event: "backup_download_start",
+		ServerID: cmd.Server.ID, CommandID: cmd.CommandID, Data: startData})
+	buf := make([]byte, 512<<10)
+	var seq, total int64
+	for {
+		n, rerr := rc.Read(buf)
+		if n > 0 {
+			seq++
+			total += int64(n)
+			m.emit(Message{Type: "event", Event: "backup_chunk",
+				ServerID: cmd.Server.ID, CommandID: cmd.CommandID, Seq: seq,
+				DataB64: base64.StdEncoding.EncodeToString(buf[:n])})
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			m.resultData(cmd, nil, fmt.Errorf("read backup: %w", rerr))
+			return
+		}
+		if ctx.Err() != nil {
+			m.resultData(cmd, nil, ctx.Err())
+			return
+		}
 	}
 	m.resultData(cmd, map[string]any{
-		"data_b64": base64.StdEncoding.EncodeToString(data),
-		"filename": filepath.Base(p.Path), "size": len(data),
+		"filename": filename, "size": total, "streamed": true, "chunks": seq,
 	}, nil)
 }
 

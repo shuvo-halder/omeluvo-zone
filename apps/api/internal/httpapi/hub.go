@@ -107,6 +107,7 @@ type AgentMessage struct {
 	ProxyStatus  string          `json:"proxy_status,omitempty"`
 	Data         json.RawMessage `json:"data,omitempty"`
 	DataB64      string          `json:"data_b64,omitempty"`
+	Seq          int64           `json:"seq,omitempty"` // backup download chunk sequence
 	SessionID    string          `json:"session_id,omitempty"`
 	Metrics      *HostMetrics    `json:"metrics,omitempty"`
 	AppMetrics   []AppMetric     `json:"app_metrics,omitempty"`
@@ -158,6 +159,7 @@ type Hub struct {
 	subs     map[string]map[*consoleSub]bool
 	stats    map[string]ServerStats
 	pending  map[string]chan AgentMessage // commandID -> waiter (Phase 3)
+	streams  map[string]*agentStream      // commandID -> chunk stream (audit #10)
 	termSubs map[string]*consoleSub       // terminal sessionID -> browser
 }
 
@@ -167,6 +169,7 @@ func NewHub() *Hub {
 		subs:     map[string]map[*consoleSub]bool{},
 		stats:    map[string]ServerStats{},
 		pending:  map[string]chan AgentMessage{},
+		streams:  map[string]*agentStream{},
 		termSubs: map[string]*consoleSub{},
 	}
 }
@@ -176,6 +179,22 @@ func (h *Hub) AgentOnline(nodeID string) bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	_, ok := h.agents[nodeID]
+	return ok
+}
+
+// DisconnectAgent drops a node's live agent connection (token
+// rotation/revocation, audit #8). True when a connection was dropped.
+// The agent's reconnect attempt then fails auth with the old token.
+func (h *Hub) DisconnectAgent(nodeID string) bool {
+	h.mu.Lock()
+	conn, ok := h.agents[nodeID]
+	if ok {
+		delete(h.agents, nodeID)
+	}
+	h.mu.Unlock()
+	if ok {
+		_ = conn.ws.Close()
+	}
 	return ok
 }
 
@@ -220,6 +239,43 @@ func (h *Hub) SendRequest(nodeID string, cmd AgentCommand, timeout time.Duration
 	}
 }
 
+// agentStream is a chunked agent->panel stream (backup download,
+// audit #10). The HTTP handler consumes ch; closing done (client
+// disconnect / handler exit) unblocks a producer waiting on a full
+// buffer so the agent read loop never wedges.
+type agentStream struct {
+	ch   chan AgentMessage
+	done chan struct{}
+}
+
+// OpenStream registers a chunk stream for commandID. Call before
+// sending the command; CloseStream when done consuming.
+func (h *Hub) OpenStream(commandID string) *agentStream {
+	s := &agentStream{ch: make(chan AgentMessage, 16), done: make(chan struct{})}
+	h.mu.Lock()
+	h.streams[commandID] = s
+	h.mu.Unlock()
+	return s
+}
+
+func (h *Hub) CloseStream(commandID string) {
+	h.mu.Lock()
+	s, ok := h.streams[commandID]
+	if ok {
+		delete(h.streams, commandID)
+	}
+	h.mu.Unlock()
+	if ok {
+		close(s.done)
+	}
+}
+
+func (h *Hub) streamFor(commandID string) *agentStream {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.streams[commandID]
+}
+
 // LastStats returns the most recent stats snapshot for a server.
 func (h *Hub) LastStats(serverID string) (ServerStats, bool) {
 	h.mu.RLock()
@@ -240,35 +296,27 @@ func (h *Hub) broadcast(serverID string, msg AgentMessage) {
 	}
 }
 
-var wsUpgrader = websocket.Upgrader{
+// agentWSUpgrader is for the agent channel only: agents are
+// non-browser clients authenticated by their Bearer agent token, so
+// Origin is not applicable. Browser sockets use browserWSUpgrader
+// (Origin allowlist + single-use ticket, see wsticket.go).
+var agentWSUpgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
 	WriteBufferSize: 4096,
-	CheckOrigin: func(r *http.Request) bool {
-		// Auth is by bearer token/cookie, not origin; the panel origin is
-		// enforced by CORS for REST. Agents are non-browser clients.
-		return true
-	},
+	CheckOrigin:     func(r *http.Request) bool { return true },
 }
 
 // handleAgentWS upgrades an authenticated agent connection.
 func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
-	token := bearerToken(r)
-	if token == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "Agent token required.")
-		return
-	}
-	node, ok := s.store.NodeByAgentTokenHash(auth.HashToken(token))
+	// Bearer token + certificate-to-node binding when a certificate is
+	// presented, directly (API-terminated TLS) or forwarded by a
+	// trusted proxy (Caddy). No certificate = token-only mode, logged
+	// below so it is never silent. See agentauth.go.
+	node, authMode, ok := s.authenticateAgent(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "Agent token is invalid.")
 		return
 	}
-	// When a client certificate is presented it must belong to this node.
-	if certNode := peerCertNodeID(r); certNode != "" && certNode != node.ID {
-		s.audit(node.OwnerID, "agent.cert_mismatch", node.ID+" cert="+certNode)
-		writeError(w, http.StatusUnauthorized, "unauthorized", "Agent certificate does not match this node.")
-		return
-	}
-	ws, err := wsUpgrader.Upgrade(w, r, nil)
+	ws, err := agentWSUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
@@ -280,8 +328,8 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	s.hub.agents[node.ID] = conn
 	s.hub.mu.Unlock()
 	_ = s.store.UpdateNodeHeartbeat(node.ID, node.AgentVersion, node.Capacity, time.Now().UTC())
-	_ = s.store.UpdateNodePublicIP(node.ID, clientIP(r))
-	s.logger.Printf("agent connected node=%s name=%s", node.ID, node.Name)
+	_ = s.store.UpdateNodePublicIP(node.ID, s.clientIP(r))
+	s.logger.Printf("agent connected node=%s name=%s auth=%s", node.ID, node.Name, authMode)
 	// Re-assert reverse-proxy routes so domains survive agent/VPS restarts.
 	go s.syncProxy(node.ID, "")
 	defer func() {
@@ -339,6 +387,18 @@ func (s *Server) handleAgentMessage(node store.Node, msg AgentMessage) {
 			}
 			return
 		}
+		// Chunked backup download (audit #10): start/chunk events and
+		// the final command_result go to the registered stream.
+		if msg.CommandID != "" && (msg.Event == "backup_download_start" ||
+			msg.Event == "backup_chunk" || msg.Event == "command_result") {
+			if stream := s.hub.streamFor(msg.CommandID); stream != nil {
+				select {
+				case stream.ch <- msg:
+				case <-stream.done:
+				}
+				return
+			}
+		}
 		if msg.Event == "command_result" && msg.CommandID != "" {
 			s.hub.mu.RLock()
 			ch := s.hub.pending[msg.CommandID]
@@ -374,6 +434,12 @@ func (s *Server) handleAgentMessage(node store.Node, msg AgentMessage) {
 			}
 			if msg.Status != "" {
 				_ = s.store.UpdateServerState(msg.ServerID, msg.Status, msg.ContainerID)
+				// Degraded/error carry a human reason; online clears it (#13).
+				reason := ""
+				if msg.Status == store.ServerStatusDegraded || msg.Status == store.ServerStatusError {
+					reason = msg.Error
+				}
+				_ = s.store.SetServerStatus(msg.ServerID, msg.Status, reason)
 			} else if msg.ContainerID != "" {
 				_ = s.store.UpdateServerState(msg.ServerID, "", msg.ContainerID)
 			}
@@ -397,22 +463,28 @@ func (s *Server) handleAgentMessage(node store.Node, msg AgentMessage) {
 }
 
 // handleServerConsoleWS streams console/status/stats to the browser and
-// forwards command input to the agent. Auth: Bearer, cookie, or ?token=
-// (browsers cannot set WS headers).
+// forwards command input to the agent. Auth: single-use ?ticket= from
+// POST /api/v1/ws-ticket (purpose "console") + Origin allowlist; session
+// tokens in the URL are rejected (audit #5, see wsticket.go).
 func (s *Server) handleServerConsoleWS(w http.ResponseWriter, r *http.Request) {
-	if bearerToken(r) == "" && r.URL.Query().Get("token") != "" {
-		r.Header.Set("Authorization", "Bearer "+r.URL.Query().Get("token"))
-	}
-	user, ok := s.authenticate(w, r)
+	user, ok := s.authenticateBrowserWS(w, r, wsPurposeConsole, r.PathValue("id"))
 	if !ok {
 		return
 	}
 	srv, ok := s.store.ServerByID(r.PathValue("id"))
-	if !ok || srv.OwnerID != user.ID {
+	if !ok {
 		writeError(w, http.StatusNotFound, "not_found", "Server not found.")
 		return
 	}
-	ws, err := wsUpgrader.Upgrade(w, r, nil)
+	// Console log stream is viewer+; console INPUT needs member+
+	// (audit #11), enforced in the read loop below.
+	role, related := s.teamRole(user, srv.OwnerID)
+	if !related {
+		writeError(w, http.StatusNotFound, "not_found", "Server not found.")
+		return
+	}
+	upgrader := s.browserWSUpgrader()
+	ws, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
@@ -450,6 +522,11 @@ func (s *Server) handleServerConsoleWS(w http.ResponseWriter, r *http.Request) {
 			input = strings.TrimSpace(parsed.Input + parsed.Data)
 		}
 		if input == "" {
+			continue
+		}
+		if teamRoleRank(role) < teamRoleRank(store.TeamRoleMember) {
+			sub.send(AgentMessage{Type: "event", Event: "console", ServerID: srv.ID,
+				Line: "[omeluvo] viewers are read-only; console input needs the member role"})
 			continue
 		}
 		if !s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "console_input", Server: s.specFor(srv), Input: input}) {

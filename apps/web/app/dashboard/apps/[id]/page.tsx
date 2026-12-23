@@ -47,6 +47,7 @@ import {
   MetricsPanel,
   TerminalPanel,
 } from "@/components/Phase3Panels";
+import GitDeployPanel from "@/components/GitDeployPanel";
 
 interface ConsoleEvent {
   type: string;
@@ -100,8 +101,17 @@ export default function AppDetailPage() {
   useEffect(() => {
     let closed = false;
     let retry: ReturnType<typeof setTimeout> | null = null;
-    function connect() {
-      const ws = new WebSocket(appConsoleSocketUrl(id));
+    async function connect() {
+      let url: string;
+      try {
+        // Fresh single-use ticket for every (re)connect.
+        url = await appConsoleSocketUrl(id);
+      } catch {
+        if (!closed) retry = setTimeout(connect, 3000);
+        return;
+      }
+      if (closed) return;
+      const ws = new WebSocket(url);
       socketRef.current = ws;
       ws.onopen = () => setConnected(true);
       ws.onmessage = (event) => {
@@ -126,7 +136,7 @@ export default function AppDetailPage() {
       };
       ws.onerror = () => ws.close();
     }
-    connect();
+    void connect();
     return () => {
       closed = true;
       if (retry) clearTimeout(retry);
@@ -382,6 +392,8 @@ export default function AppDetailPage() {
           </p>
         )}
       </section>
+
+      <GitDeployPanel app={appItem} />
 
       <section className="card" aria-label="Connection info">
         <h2>Connect</h2>

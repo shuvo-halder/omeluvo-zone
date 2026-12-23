@@ -631,3 +631,95 @@ func (c *Client) RemoveVolume(ctx context.Context, name string) error {
 	defer resp.Body.Close()
 	return check(resp, http.StatusNoContent, http.StatusNotFound)
 }
+
+// InspectDetail returns ID, state, health status ("" = no healthcheck)
+// and the first network IP of a container (audit #13 readiness).
+func (c *Client) InspectDetail(ctx context.Context, idOrName string) (id, status, health, ip string, err error) {
+	resp, err := c.do(ctx, http.MethodGet, "/containers/"+url.PathEscape(idOrName)+"/json", nil)
+	if err != nil {
+		return "", "", "", "", err
+	}
+	defer resp.Body.Close()
+	if err := check(resp, http.StatusOK); err != nil {
+		return "", "", "", "", err
+	}
+	var out struct {
+		ID    string `json:"Id"`
+		State struct {
+			Status string `json:"Status"`
+			Health *struct {
+				Status string `json:"Status"`
+			} `json:"Health"`
+		} `json:"State"`
+		NetworkSettings struct {
+			IPAddress string `json:"IPAddress"`
+			Networks  map[string]struct {
+				IPAddress string `json:"IPAddress"`
+			} `json:"Networks"`
+		} `json:"NetworkSettings"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", "", "", "", err
+	}
+	if out.State.Health != nil {
+		health = out.State.Health.Status
+	}
+	ip = out.NetworkSettings.IPAddress
+	if ip == "" {
+		// Deterministic pick: smallest network name with an IP.
+		names := make([]string, 0, len(out.NetworkSettings.Networks))
+		for name := range out.NetworkSettings.Networks {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if v := out.NetworkSettings.Networks[name].IPAddress; v != "" {
+				ip = v
+				break
+			}
+		}
+	}
+	return out.ID, out.State.Status, health, ip, nil
+}
+
+// BuildImage builds an image from a tar build context via the Engine
+// API (POST /build), streaming build output lines to onLine. Embedded
+// stream errors are surfaced (audit #13 git deploy).
+func (c *Client) BuildImage(ctx context.Context, image string, contextTar io.Reader, onLine func(string)) error {
+	q := url.Values{"t": {image}, "dockerfile": {"Dockerfile"}, "rm": {"1"}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"http://docker/build?"+q.Encode(), contextTar)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-tar")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if err := check(resp, http.StatusOK); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(resp.Body)
+	for {
+		var entry struct {
+			Stream string `json:"stream"`
+			Error  string `json:"error"`
+		}
+		if err := dec.Decode(&entry); err != nil {
+			break
+		}
+		if entry.Error != "" {
+			return fmt.Errorf("docker build: %s", strings.TrimSpace(entry.Error))
+		}
+		if onLine != nil && entry.Stream != "" {
+			for _, line := range strings.Split(strings.TrimRight(entry.Stream, "\n"), "\n") {
+				if line != "" {
+					onLine(line)
+				}
+			}
+		}
+	}
+	return nil
+}

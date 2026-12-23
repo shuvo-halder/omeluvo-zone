@@ -32,7 +32,6 @@ Full plan: [`docs/ROADMAP.md`](docs/ROADMAP.md).
                         │      │  NEXT_PUBLIC_API_URL             │
                         │      ▼                                  │
                         │  apps/api  (Go, :8080)  ──► PostgreSQL 16│
-                        │      │                    └─► Redis 7   │
                         └──────┼──────────────────────────────────┘
                                │  join token (one-time, hashed)
                                │  agent token (hashed at rest)
@@ -58,7 +57,8 @@ Full plan: [`docs/ROADMAP.md`](docs/ROADMAP.md).
 - **apps/web** — Next.js customer + admin panel (app wizard,
   live logs/console, power controls).
 - **PostgreSQL 16** — system of record (schema in `db/migrations/`).
-- **Redis 7** — in compose; sessions/queues/rate limits land in later phases.
+  There is no Redis: sessions, rate limits and queues are in-process /
+  Postgres-backed (single API instance).
 
 ## Repo layout
 
@@ -67,7 +67,7 @@ omeluvo-zone/
 ├── README.md                  # this file
 ├── .env.example               # copy to .env, fill in locally (never commit .env)
 ├── Makefile                   # dev shortcuts: make help
-├── docker-compose.yml         # postgres + redis + api + web
+├── docker-compose.yml         # postgres + api + web
 ├── apps/
 │   ├── api/                   # Go panel API        (:8080)
 │   ├── agent/                 # Go node agent       (runs on customer VPS)
@@ -77,7 +77,13 @@ omeluvo-zone/
 │       ├── 0001_init.sql      # full PostgreSQL schema + plan seeds
 │       ├── 0002_phase1.sql    # sessions.revoked_at, server env, Minecraft seed
 │       ├── 0003_phase2.sql    # app catalog stacks, domains, secrets (Minecraft off)
-│       └── 0004_phase3.sql    # backups, metrics, alerts, cron
+│       ├── 0004_phase3.sql    # backups, metrics, alerts, cron
+│       ├── 0005_phase4.sql    # billing, tickets, announcements
+│       ├── 0006_phase5.sql    # 2FA, email verification, secret encryption
+│       ├── 0007_billing_lifecycle.sql # audit fixes (see docs/FIXES.md)
+│       ├── 0008_team_members.sql  # team invites/members + roles
+│       ├── 0009_host_tools.sql    # per-VPS host-tools opt-in
+│       └── 0010_git_deploy.sql    # git deploy config + deployments
 └── docs/
     ├── ROADMAP.md             # product plan: VPS panel + one-click apps (pivot 2026-12-22)
     ├── PHASE0.md              # Phase 0 foundation notes
@@ -87,6 +93,7 @@ omeluvo-zone/
     ├── PHASE4.md              # Phase 4 billing + admin, gateway setup, gaps
     ├── PHASE5.md              # Phase 5 hardening + launch prep, gaps
     ├── DEPLOY.md              # production deploy runbook + acceptance gate
+    ├── FIXES.md               # audit fixes #2-#14: what changed, evidence, gaps
     └── LAUNCH-CHECKLIST.md    # owner actions: merchants, prices, legal
 ```
 
@@ -103,7 +110,6 @@ docker compose up --build
 - API health: <http://localhost:8080/healthz>
 - PostgreSQL: `localhost:5432` (schema auto-applied on first init from
   `db/migrations/`)
-- Redis: `localhost:6379`
 
 Stop with `docker compose down` (add `-v` to also delete the database volume).
 
@@ -119,10 +125,10 @@ make test    # go test ./... in apps/api and apps/agent
 make help    # all targets
 ```
 
-Postgres/Redis only, if you want them while running apps locally:
+Postgres only, if you want it while running apps locally:
 
 ```bash
-docker compose up -d postgres redis
+docker compose up -d postgres
 ```
 
 ### Environment variables
@@ -141,11 +147,10 @@ before any deployment.
 | `SESSION_TTL_HOURS` | `168` | Session lifetime (7 days) |
 | `JOIN_TOKEN_TTL_MINUTES` | `30` | Node join-token lifetime |
 | `DATABASE_URL` | `postgres://omeluvo:omeluvo@localhost:5432/omeluvo?sslmode=disable` | PostgreSQL DSN (Phase 1+) |
-| `REDIS_URL` | `redis://localhost:6379/0` | Redis DSN (Phase 1+) |
 | `NEXT_PUBLIC_API_URL` | `http://localhost:8080` | API URL the browser calls (baked into web build) |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `omeluvo` / `omeluvo` / `omeluvo` | Compose Postgres credentials |
 
-## Status — Phase 5 (hardening + launch prep)
+## Status — Phase 5 + audit fixes #2-#14 (launch prep)
 
 Register → connect your own VPS with the agent → install one-click apps
 (WordPress, n8n, Nextcloud, Ghost, Uptime Kuma, static site, Node.js,
@@ -173,7 +178,7 @@ without a VPS — the acceptance gate is in `docs/DEPLOY.md`).
 
 **Built**
 
-- PostgreSQL store (embedded migrations 0001–0006 + idempotent
+- PostgreSQL store (embedded migrations 0001-0010 + idempotent
   plan/catalog seeds), in-memory fallback when `DATABASE_URL` is unset
 - Agent WebSocket channel (outbound from the VPS, hashed credential,
   heartbeat, commands, console/stats events, reconnect/backoff)
@@ -189,17 +194,33 @@ without a VPS — the acceptance gate is in `docs/DEPLOY.md`).
   protection, Stripe/bKash/Nagad/manual/mock adapters, grace downgrade
 - Admin: KPIs/MRR, user plan override + suspension, plans CRUD, catalog
   toggle, mark-paid/refund-record, announcements, tickets, audit, settings
-- Docker Compose stack: Postgres + Redis + API + Web with healthchecks
+- Docker Compose stack: Postgres + API + Web with healthchecks
+- Team members (audit #11): email invites (hashed, single-use, expiring),
+  admin/member/viewer roles over the owner's VPS/apps, plan
+  `subuser_limit` enforced at invite + accept; billing stays owner-only
+- Host tools (audit #12): per-VPS opt-in host command exec (non-PTY,
+  audited, owner/admin), firewall allow-rule management
+  (ufw/nftables/iptables, SSH/80/443 lockout protection), and
+  authorized_keys management
+- Node.js git deploy (audit #13): public https repos cloned + built on
+  the VPS (generated Dockerfile when the repo has none), redeploy,
+  stored build logs, dependency readiness wait with a `degraded`
+  status + reason, per-service status/stats
 
 **Stubbed / intentionally not yet**
 
-- No host terminal, firewall/SSH-key management, or team members yet
 - No real merchant credentials yet — gateways refuse checkout until
-  configured; refunds are records only, no proration/coupons/VAT
-- No email verification or 2FA enforcement (Phase 5)
-- mTLS certificate issuance/rotation (Phase 5); optional mTLS config exists
-- `install-agent.sh` is not served yet — agent install is manual for now
-- Generated app secrets stored plaintext in Postgres (encryption Phase 5)
+  configured; refunds via gateway API where supported (Stripe/bKash),
+  otherwise labelled manual records; VAT via VAT_RATE (default 0)
+- Git deploy is public-repos-only (no token storage yet); host exec is
+  non-PTY command exec, not an interactive host terminal
+- mTLS is optional: without a panel CA (`AGENT_CA_CERT_PEM`) agents use
+  bearer-credential auth only. With a CA, Caddy verifies the agent
+  certificate and forwards its identity; the API enforces cert-to-node
+  binding only for headers from trusted proxies (see docs/PHASE5.md)
+- Nothing is deployed yet and no real VPS has run the agent: Docker/
+  Caddy/SSL/app boots/S3/gateways are unverified until the real-VPS
+  acceptance test in `docs/DEPLOY.md` passes
 
 ## Roadmap
 
@@ -210,7 +231,8 @@ without a VPS — the acceptance gate is in `docs/DEPLOY.md`).
 | **2 — VPS core** (done) | One-click app catalog (Minecraft seed replaced), reverse proxy + domains + auto SSL, databases, custom images, env editing |
 | **3 — Panel depth** (done) | File manager, web terminal, S3 backups/restore, monitoring + Telegram/email alerts, cron (firewall/SSH keys + team members deferred) |
 | **4 — Billing + admin** (done) | bKash/Nagad (BDT) + Stripe (USD), subscriptions, invoices, grace/downgrade, admin completion |
-| 5 — Hardening & launch | mTLS issuance, signed agent updates, 2FA/email verification, security review, Bangla+English docs, deploy to `zone.omeluvo.online` |
+| **5 — Hardening** (done) | mTLS issuance, 2FA/email verification, secret encryption, rate limits, landing, prod deploy prep |
+| Audit fixes #2-#14 (done, local) | Security/correctness audit fixes incl. team members, host tools, git deploy — see `docs/FIXES.md`; launch still gated on the real-VPS acceptance test + owner actions |
 
 ## Security notes
 
@@ -221,7 +243,8 @@ without a VPS — the acceptance gate is in `docs/DEPLOY.md`).
   tokens, and API keys are stored as hashes (`*_hash` columns); the raw token
   is shown once and never persisted.
 - Join tokens are one-time and short-lived (`JOIN_TOKEN_TTL_MINUTES`).
-- Passwords are stored as `password_hash` only (bcrypt/argon2 in the API).
+- Passwords are stored as `password_hash` only (PBKDF2-HMAC-SHA256,
+  210k iterations, per-password salt — see `apps/api/internal/auth`).
 - Money is stored in minor units (`amount_minor`: cents for USD, paisa for
   BDT) — never floats.
 - `.env` is git-ignored. `.env.example` contains placeholders only.
@@ -230,8 +253,9 @@ without a VPS — the acceptance gate is in `docs/DEPLOY.md`).
 
 ## Next steps
 
-1. Verify on a real VPS with Docker: agent join → WordPress + n8n boot →
-   domain HTTPS via Caddy → PostgreSQL app. This is the Phase 2 gate.
+1. Real-VPS acceptance test (`docs/DEPLOY.md`): agent join -> WordPress +
+   n8n boot -> domain HTTPS via Caddy -> database app -> backups -> host
+   tools -> git deploy. This is the launch gate.
 2. Owner: bKash/Nagad merchant accounts; verify Stripe BD eligibility
    (Paddle/Lemon Squeezy fallback) — steps in `docs/PHASE4.md`.
 3. Phase 5: hardening + launch (mTLS issuance, 2FA, deploy).

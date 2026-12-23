@@ -239,16 +239,35 @@ func (g *Nagad) VerifyPayment(ctx context.Context, paymentRef string) (VerifyRes
 		Status             string `json:"status"`
 		PaymentRefID       string `json:"paymentRefId"`
 		IssuerPaymentRefNo string `json:"issuerPaymentRefNo"`
+		// Present in some Nagad responses; parsed when available so a
+		// non-BDT value is caught by the strict invoice check.
+		Currency     string `json:"currency"`
+		CurrencyCode string `json:"currencyCode"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return VerifyResult{}, fmt.Errorf("nagad verify: decode: %w", err)
 	}
 	amount, _ := ParseDecimalMinor(out.Amount)
+	// Nagad's verify response does not reliably carry a currency, and
+	// this integration is BDT-only by construction: checkout pins
+	// currencyCode "050" (BDT) in CreateCheckout, so a payment created
+	// by us cannot settle in another currency. Report BDT unless Nagad
+	// explicitly says otherwise (then the strict check rejects). The
+	// amount is always strictly checked against the invoice; a parse
+	// failure yields 0 and is rejected there (audit issue #4).
+	currency := "BDT"
+	switch {
+	case out.Currency != "":
+		currency = out.Currency
+	case out.CurrencyCode != "" && out.CurrencyCode != "050":
+		currency = out.CurrencyCode // numeric non-BDT code: mismatch on purpose
+	}
 	return VerifyResult{
-		Paid:         out.Status == "Success",
-		AmountMinor:  amount,
-		Currency:     "BDT",
-		GatewayTxnID: paymentRef,
-		Raw:          string(raw),
+		Paid:              out.Status == "Success",
+		AmountMinor:       amount,
+		Currency:          currency,
+		GatewayTxnID:      paymentRef,
+		GatewayPaymentRef: out.IssuerPaymentRefNo,
+		Raw:               string(raw),
 	}, nil
 }

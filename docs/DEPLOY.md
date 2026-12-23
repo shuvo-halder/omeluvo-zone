@@ -7,11 +7,11 @@ Work through it in order and tick each box.
 ## 1. Panel VPS
 
 - [ ] Rent a VPS: **2 vCPU / 4 GB RAM / 40 GB SSD** minimum (API + web +
-      Postgres + Redis + Caddy). Ubuntu 24.04 LTS.
+      Postgres + Caddy). Ubuntu 24.04 LTS.
 - [ ] Point DNS: `zone.omeluvo.online` **A record → panel VPS IPv4**
       (add AAAA only if IPv6 is configured end-to-end).
 - [ ] Firewall: allow `22` (SSH, key-only), `80`, `443`. Nothing else —
-      Postgres/Redis/API/web are internal to the compose network.
+      Postgres/API/web are internal to the compose network.
 - [ ] Install Docker Engine + compose plugin (official Docker apt repo,
       same as `scripts/install-agent.sh` does for customer VPS).
 
@@ -24,7 +24,15 @@ cp .env.production.example .env.production
 chmod 600 .env.production
 ```
 
-- [ ] Fill **every** `CHANGE_ME` in `.env.production`:
+- [ ] Fill **every** `CHANGE_ME` in `.env.production`. This is enforced:
+      with `APP_ENV=production` the API refuses to start while any
+      critical variable is a placeholder, `DATABASE_URL` is unset,
+      `SECRET_ENCRYPTION_KEY` is unset/short (<32 random chars), or
+      `ADMIN_PASSWORD` fails the password policy — the error names each
+      offending variable, and the startup log states the
+      secret-encryption mode. Secrets written by a dev instance without
+      a key (`plain:`) are also rejected in production and must be
+      re-entered in Settings.
   - `POSTGRES_PASSWORD` — `openssl rand -hex 24`
   - `ADMIN_EMAIL` / `ADMIN_PASSWORD` — first admin (10+ chars, letters+numbers)
   - `SECRET_ENCRYPTION_KEY` — `openssl rand -hex 32`. **Back this up
@@ -46,6 +54,15 @@ openssl req -x509 -new -key agent-ca.key -days 3650 \
   Keep `agent-ca.key` only in `.env.production` (chmod 600) + offline
   backup. Without a CA the panel still works — agents use bearer-token
   auth only and `/agent/cert/rotate` returns 503.
+  **Also give Caddy the CA certificate** (public cert only): save
+  `agent-ca.crt` on the panel VPS and set
+  `AGENT_CA_CERT_HOST_FILE=/etc/omeluvo-zone/agent-ca.crt` in
+  `.env.production`. Caddy verifies agent client certificates against
+  it (`client_auth verify_if_given` in `deploy/Caddyfile`) and
+  forwards the verified identity to the API, which only trusts it
+  from Caddy (`TRUSTED_PROXIES`). If you enable the API CA but leave
+  Caddy on the committed placeholder cert, agents presenting
+  certificates are rejected at the TLS handshake.
 - [ ] SMTP (`SMTP_HOST` etc.) for email verification + alerts. Without
       it, verification links only appear in the API log.
 - [ ] Payment gateway keys — only for merchant accounts you actually
@@ -108,7 +125,12 @@ was verified with fakes because the build VM has no Docker daemon.
       test VPS → `systemctl status zone-agent` active, VPS shows
       **online** in My VPS with correct CPU/RAM/disk.
 - [ ] If mTLS CA configured: agent log shows certificate issued; state
-      file `/var/lib/omeluvo-zone/agent.json` contains `cert_pem`.
+      file `/var/lib/omeluvo-zone/agent.json` contains `cert_pem`, and
+      the API log shows `agent connected ... auth=mtls-forwarded`
+      (not `auth=token-only`). Rotate the agent token from My VPS →
+      agent disconnects, old token rejected; put the new token in the
+      state file, restart `zone-agent` → back online. Revoke → agent
+      stays blocked until rotate/re-join.
 - [ ] Install **WordPress** one-click → container stack boots, site
       answers on its host port, credentials shown once work.
 - [ ] Install **n8n** → UI loads, data survives app restart.

@@ -97,7 +97,7 @@ func SeedTemplates() []Template {
 				secretVar("db_root_password", "Database root password"),
 			},
 			Stack: StackDefinition{Services: []ServiceDef{
-				{Name: "db", Image: "mysql:8", Volumes: []VolumeDef{{Name: "db-data", Mount: "/var/lib/mysql"}},
+				{Name: "db", Image: "mysql:8", ContainerPort: 3306, Volumes: []VolumeDef{{Name: "db-data", Mount: "/var/lib/mysql"}},
 					Env: map[string]string{
 						"MYSQL_DATABASE": "wordpress", "MYSQL_USER": "wordpress",
 						"MYSQL_PASSWORD": "${SECRET:db_password}", "MYSQL_ROOT_PASSWORD": "${SECRET:db_root_password}",
@@ -142,7 +142,7 @@ func SeedTemplates() []Template {
 				secretVar("admin_password", "Admin password"),
 			},
 			Stack: StackDefinition{Services: []ServiceDef{
-				{Name: "db", Image: "postgres:16", Volumes: []VolumeDef{{Name: "db-data", Mount: "/var/lib/postgresql/data"}},
+				{Name: "db", Image: "postgres:16", ContainerPort: 5432, Volumes: []VolumeDef{{Name: "db-data", Mount: "/var/lib/postgresql/data"}},
 					Env: map[string]string{
 						"POSTGRES_DB": "nextcloud", "POSTGRES_USER": "nextcloud",
 						"POSTGRES_PASSWORD": "${SECRET:db_password}",
@@ -192,16 +192,15 @@ func SeedTemplates() []Template {
 		},
 		{
 			ID: NodeAppTemplateID, Slug: "node-app", Name: "Node.js App",
-			Description: "Node.js 20 runtime with a placeholder server; replace with your app (git deploy lands later).",
+			Description: "Deploy a Node.js app from a public git repository: clone, build (generated Dockerfile if none), run.",
 			Category:    CategoryApp, Active: true, NeedsDomain: true, DefaultMemoryMB: 512,
 			DockerImage: "node:20-alpine", DefaultPort: 3000,
 			Variables: []TemplateVariable{userVar("PORT", "App port", "3000")},
 			Stack: StackDefinition{Services: []ServiceDef{
+				// Image/command are replaced at create time with the
+				// git-built image (audit #13); this is the template shape.
 				{Name: "node", Image: "node:20-alpine", Main: true, ContainerPort: 3000,
-					Volumes: []VolumeDef{{Name: "app-data", Mount: "/app"}},
-					Env:     map[string]string{"PORT": "${ENV:PORT}", "NODE_ENV": "production"},
-					Command: []string{"node", "-e",
-						"require('http').createServer((q,s)=>{s.end('Omeluvo Zone Node.js app is running. Deploy your code to /app.')}).listen(process.env.PORT||3000)"}},
+					Env: map[string]string{"PORT": "${ENV:PORT}", "NODE_ENV": "production"}},
 			}},
 		},
 		{

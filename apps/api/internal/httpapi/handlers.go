@@ -46,21 +46,32 @@ type nodeJSON struct {
 	PublicIP        string         `json:"public_ip,omitempty"`
 	Capacity        store.Capacity `json:"capacity"`
 	LastHeartbeatAt *string        `json:"last_heartbeat_at"`
-	CreatedAt       string         `json:"created_at"`
+	// AgentTokenRevoked: owner revoked the agent credential (audit #8);
+	// the agent cannot connect until rotate/re-join.
+	AgentTokenRevoked bool   `json:"agent_token_revoked"`
+	OwnerID           string `json:"owner_id"`
+	Shared            bool   `json:"shared"` // team-shared VPS (audit #11)
+	HostToolsEnabled  bool   `json:"host_tools_enabled"`
+	Role              string `json:"role"` // caller's role on the owner account
+	CreatedAt         string `json:"created_at"`
 }
 
 func toNodeJSON(n store.Node) nodeJSON {
 	out := nodeJSON{
-		ID:           n.ID,
-		Name:         n.Name,
-		Status:       n.Status,
-		Hostname:     n.Hostname,
-		OS:           n.OS,
-		Arch:         n.Arch,
-		AgentVersion: n.AgentVersion,
-		PublicIP:     n.PublicIP,
-		Capacity:     n.Capacity,
-		CreatedAt:    n.CreatedAt.UTC().Format(time.RFC3339),
+		ID:                n.ID,
+		Name:              n.Name,
+		Status:            n.Status,
+		Hostname:          n.Hostname,
+		OS:                n.OS,
+		Arch:              n.Arch,
+		AgentVersion:      n.AgentVersion,
+		PublicIP:          n.PublicIP,
+		Capacity:          n.Capacity,
+		CreatedAt:         n.CreatedAt.UTC().Format(time.RFC3339),
+		AgentTokenRevoked: n.AgentTokenHash == "",
+		OwnerID:           n.OwnerID,
+		Role:              store.TeamRoleOwner,
+		HostToolsEnabled:  n.HostToolsEnabled,
 	}
 	if n.LastHeartbeatAt != nil {
 		ts := n.LastHeartbeatAt.UTC().Format(time.RFC3339)
@@ -239,6 +250,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 	nodes := s.store.CountNodesByOwner(user.ID)
 	servers := s.store.CountServersByOwner(user.ID)
+	subusers := s.store.CountTeamMembers(user.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user": toUserJSON(user, false),
 		"plan": map[string]any{
@@ -249,10 +261,12 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 			"subuser_limit": plan.SubuserLimit,
 		},
 		"usage": map[string]any{
-			"nodes":        nodes,
-			"servers":      servers,
-			"node_limit":   plan.NodeLimit,
-			"server_limit": plan.ServerLimit,
+			"nodes":         nodes,
+			"servers":       servers,
+			"subusers":      subusers,
+			"node_limit":    plan.NodeLimit,
+			"server_limit":  plan.ServerLimit,
+			"subuser_limit": plan.SubuserLimit,
 		},
 	})
 }
@@ -269,9 +283,18 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nodes := s.store.ListNodesByOwner(user.ID)
+	// Shared VPS from accounts the caller is a team member of (#11).
+	for _, m := range s.store.TeamMemberships(user.ID) {
+		nodes = append(nodes, s.store.ListNodesByOwner(m.OwnerID)...)
+	}
 	out := make([]nodeJSON, 0, len(nodes))
 	for _, n := range nodes {
-		out = append(out, toNodeJSON(n))
+		item := toNodeJSON(n)
+		if role, ok := s.teamRole(user, n.OwnerID); ok {
+			item.Role = role
+			item.Shared = role != store.TeamRoleOwner
+		}
+		out = append(out, item)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"nodes": out, "vps": out})
 }
@@ -361,27 +384,15 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid_join_token", "Join token is invalid, expired, or already used.")
 		return
 	}
-	now := time.Now().UTC()
-	joinToken, err := s.store.ConsumeJoinToken(auth.HashToken(strings.TrimSpace(req.JoinToken)), now)
-	if err != nil {
-		writeError(w, http.StatusUnauthorized, "invalid_join_token", "Join token is invalid, expired, or already used.")
-		return
-	}
-
-	if owner, ok := s.store.UserByID(joinToken.OwnerID); ok && owner.Suspended() {
-		writeError(w, http.StatusForbidden, "account_suspended", "This account is suspended. Existing apps keep running; contact support.")
-		return
-	}
 	agentToken, err := auth.GenerateToken()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Could not register agent.")
 		return
 	}
+	now := time.Now().UTC()
 	heartbeat := now
 	node := store.Node{
 		ID:              auth.NewID(),
-		OwnerID:         joinToken.OwnerID,
-		Name:            joinToken.NodeName,
 		Status:          store.NodeStatusOnline,
 		Hostname:        strings.TrimSpace(req.Hostname),
 		OS:              strings.TrimSpace(req.OS),
@@ -390,13 +401,35 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 		Capacity:        req.Capacity,
 		AgentTokenHash:  auth.HashToken(agentToken),
 		LastHeartbeatAt: &heartbeat,
-		PublicIP:        clientIP(r),
+		PublicIP:        s.clientIP(r),
 		CreatedAt:       now,
 	}
-	if err := s.store.CreateNode(node); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Could not register agent.")
+	// Atomic in the store: token validation + suspension/plan-limit
+	// re-check + token consumption + node creation. The limit was also
+	// checked when the token was minted, but several tokens can be
+	// minted at 0 nodes — registration is where it must hold. On
+	// limit/suspension rejection the token is NOT burned, so the same
+	// install command works after an upgrade/unsuspension.
+	joinToken, plan, err := s.store.RegisterNodeFromJoinToken(
+		auth.HashToken(strings.TrimSpace(req.JoinToken)), now, node)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrInvalidJoinToken):
+			writeError(w, http.StatusUnauthorized, "invalid_join_token", "Join token is invalid, expired, or already used.")
+		case errors.Is(err, store.ErrAccountSuspended):
+			writeError(w, http.StatusForbidden, "account_suspended", "This account is suspended. Existing apps keep running; contact support.")
+		case errors.Is(err, store.ErrPlanLimitExceeded):
+			s.audit(joinToken.OwnerID, "agent.register_plan_limit", plan.Slug)
+			writeError(w, http.StatusForbidden, "plan_limit_exceeded",
+				fmt.Sprintf("Your %s plan allows %d node(s) and that limit is already reached. Upgrade or remove a node, then re-run the same install command — this join token was not used.", plan.Name, plan.NodeLimit))
+		default:
+			s.logger.Printf("agent register: %v", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "Could not register agent.")
+		}
 		return
 	}
+	node.OwnerID = joinToken.OwnerID
+	node.Name = joinToken.NodeName
 	s.audit(joinToken.OwnerID, "agent.register", node.ID+" "+node.Name)
 
 	resp := map[string]any{
@@ -416,14 +449,8 @@ type agentHeartbeatRequest struct {
 }
 
 func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
-	token := bearerToken(r)
-	if token == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "Agent token required.")
-		return
-	}
-	node, ok := s.store.NodeByAgentTokenHash(auth.HashToken(token))
+	node, _, ok := s.authenticateAgent(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "Agent token is invalid.")
 		return
 	}
 	var req agentHeartbeatRequest
@@ -439,19 +466,4 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		"ok":          true,
 		"server_time": now.Format(time.RFC3339),
 	})
-}
-
-// clientIP extracts the peer IP (X-Forwarded-For first hop when proxied).
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := strings.Index(xff, ","); i > 0 {
-			return strings.TrimSpace(xff[:i])
-		}
-		return strings.TrimSpace(xff)
-	}
-	host := r.RemoteAddr
-	if i := strings.LastIndex(host, ":"); i > 0 {
-		host = host[:i]
-	}
-	return strings.Trim(host, "[]")
 }

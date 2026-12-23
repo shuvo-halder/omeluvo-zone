@@ -298,9 +298,17 @@ func TestAppLifecycleWithFakeAgent(t *testing.T) {
 		t.Fatalf("env not applied in recreate spec: %v", cmd.Server.Services[0].Env)
 	}
 
-	// Console + power + stats still work on the main service.
+	// Console + power + stats still work on the main service. The
+	// browser socket takes a single-use ticket, never the session token.
+	code, body = doJSON(t, h, "POST", "/api/v1/ws-ticket", token,
+		map[string]any{"purpose": "console", "server_id": blogID})
+	if code != http.StatusCreated {
+		t.Fatalf("ws-ticket: %d %v", code, body)
+	}
+	wsTicket, _ := body["ticket"].(string)
 	consoleWS, _, err := websocket.DefaultDialer.Dial(
-		"ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/apps/"+blogID+"/console?token="+token, nil)
+		"ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/apps/"+blogID+"/console?ticket="+wsTicket,
+		http.Header{"Origin": {"http://localhost:3000"}})
 	if err != nil {
 		t.Fatalf("console dial: %v", err)
 	}

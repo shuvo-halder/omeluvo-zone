@@ -2,6 +2,9 @@
 package config
 
 import (
+	"fmt"
+	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -11,9 +14,10 @@ import (
 // Config holds all runtime configuration for the API server.
 type Config struct {
 	Port           string
-	WebOrigin      string
+	WebOrigin      string // WEB_ORIGIN: comma-separated allowed browser origins (CORS + browser WebSockets)
 	AdminEmail     string
 	AdminPassword  string
+	AdminName      string // ADMIN_NAME: display name for the seeded admin (optional)
 	SessionTTL     time.Duration
 	JoinTokenTTL   time.Duration
 	PanelPublicURL string
@@ -47,6 +51,10 @@ type Config struct {
 	NagadPublicKeyPEM         string
 	NagadPrivateKeyPEM        string
 	ManualPaymentInstructions string
+	// VATRatePercent is VAT_RATE: VAT percent added on top of plan
+	// prices at invoice creation (audit #9). Default 0 = no VAT.
+	// Existing invoices are never repriced.
+	VATRatePercent float64
 	// Phase 5 hardening.
 	AgentCACertPEM         string // AGENT_CA_CERT_PEM: panel CA for agent mTLS issuance
 	AgentCAKeyPEM          string // AGENT_CA_KEY_PEM (ECDSA)
@@ -54,12 +62,17 @@ type Config struct {
 	AgentCAKeyFile         string // AGENT_CA_KEY file alternative
 	RateLimitAuthPerMinute int    // RATE_LIMIT_AUTH_PER_MINUTE (default 30)
 	RateLimitAPIPerMinute  int    // RATE_LIMIT_API_PER_MINUTE (default 600)
+	// TrustedProxies is TRUSTED_PROXIES: comma-separated IPs/CIDRs of
+	// reverse proxies whose X-Forwarded-For header may be honoured.
+	// Empty (default) trusts nobody: XFF is ignored entirely.
+	TrustedProxies string
 }
 
 // Load reads configuration from the environment, applying defaults:
 //
 //	PORT                   (default "8080")
-//	WEB_ORIGIN             (default "http://localhost:3000")
+//	WEB_ORIGIN             (comma-separated origins; default "http://localhost:3000";
+//	                        CORS_ALLOWED_ORIGINS accepted as a legacy alias)
 //	ADMIN_EMAIL            (seed admin when set together with ADMIN_PASSWORD)
 //	ADMIN_PASSWORD
 //	SESSION_TTL_HOURS      (default 168)
@@ -69,9 +82,10 @@ type Config struct {
 func Load() Config {
 	return Config{
 		Port:                      envOr("PORT", "8080"),
-		WebOrigin:                 strings.TrimRight(envOr("WEB_ORIGIN", "http://localhost:3000"), "/"),
+		WebOrigin:                 envOr("WEB_ORIGIN", envOr("CORS_ALLOWED_ORIGINS", "http://localhost:3000")),
 		AdminEmail:                strings.ToLower(strings.TrimSpace(os.Getenv("ADMIN_EMAIL"))),
 		AdminPassword:             os.Getenv("ADMIN_PASSWORD"),
+		AdminName:                 strings.TrimSpace(os.Getenv("ADMIN_NAME")),
 		SessionTTL:                time.Duration(envIntOr("SESSION_TTL_HOURS", 168)) * time.Hour,
 		JoinTokenTTL:              time.Duration(envIntOr("JOIN_TOKEN_TTL_MINUTES", 30)) * time.Minute,
 		PanelPublicURL:            strings.TrimRight(envOr("PANEL_PUBLIC_URL", "http://localhost:8080"), "/"),
@@ -102,12 +116,14 @@ func Load() Config {
 		NagadPublicKeyPEM:         pemEnv("NAGAD_PUBLIC_KEY_PEM"),
 		NagadPrivateKeyPEM:        pemEnv("NAGAD_PRIVATE_KEY_PEM"),
 		ManualPaymentInstructions: strings.TrimSpace(os.Getenv("MANUAL_PAYMENT_INSTRUCTIONS")),
+		VATRatePercent:            envFloatOr("VAT_RATE", 0),
 		AgentCACertPEM:            pemEnv("AGENT_CA_CERT_PEM"),
 		AgentCAKeyPEM:             pemEnv("AGENT_CA_KEY_PEM"),
 		AgentCACertFile:           strings.TrimSpace(os.Getenv("AGENT_CA_CERT")),
 		AgentCAKeyFile:            strings.TrimSpace(os.Getenv("AGENT_CA_KEY")),
 		RateLimitAuthPerMinute:    envIntOr("RATE_LIMIT_AUTH_PER_MINUTE", 30),
 		RateLimitAPIPerMinute:     envIntOr("RATE_LIMIT_API_PER_MINUTE", 600),
+		TrustedProxies:            strings.TrimSpace(os.Getenv("TRUSTED_PROXIES")),
 	}
 }
 
@@ -130,6 +146,19 @@ func envIntOr(key string, fallback int) int {
 	return n
 }
 
+// envFloatOr parses a float env var; unset/invalid/negative -> fallback.
+func envFloatOr(key string, fallback float64) float64 {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.ParseFloat(v, 64)
+	if err != nil || n < 0 {
+		return fallback
+	}
+	return n
+}
+
 func envBool(key string) bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
 	return v == "1" || v == "true" || v == "yes"
@@ -138,4 +167,74 @@ func envBool(key string) bool {
 // pemEnv accepts a PEM block with literal \n escapes (common in .env files).
 func pemEnv(key string) string {
 	return strings.ReplaceAll(strings.TrimSpace(os.Getenv(key)), `\n`, "\n")
+}
+
+// AllowedOrigins returns the normalized browser-origin allowlist:
+// every WEB_ORIGIN entry (comma-separated) plus the origin of
+// PanelPublicURL, so a same-origin production deployment works even
+// when WEB_ORIGIN was left at a dev default. Entries that are not
+// plain http(s) origins are dropped. Empty means nothing was
+// configured (only possible when Config is built by hand, since Load
+// defaults WEB_ORIGIN); callers then fall back to same-host checks.
+func (c Config) AllowedOrigins() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(raw string) {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil || u.Host == "" || u.User != nil ||
+			(u.Scheme != "http" && u.Scheme != "https") ||
+			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			return
+		}
+		origin := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+		if !seen[origin] {
+			seen[origin] = true
+			out = append(out, origin)
+		}
+	}
+	for _, part := range strings.Split(c.WebOrigin, ",") {
+		add(part)
+	}
+	add(c.PanelPublicURL)
+	return out
+}
+
+// VATRateBps returns VAT_RATE as basis points (15% -> 1500), clamped
+// to a sane 0–100% so a typo cannot create absurd invoices.
+func (c Config) VATRateBps() int {
+	if c.VATRatePercent <= 0 {
+		return 0
+	}
+	if c.VATRatePercent > 100 {
+		return 10000
+	}
+	return int(c.VATRatePercent*100 + 0.5)
+}
+
+// ParseTrustedProxies parses a TRUSTED_PROXIES value (comma-separated IPs
+// and/or CIDRs, e.g. "172.28.0.2/32,10.0.0.0/8,::1") into prefixes. A bare
+// IP becomes a host prefix (/32 or /128). Empty input trusts nobody.
+func ParseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if strings.Contains(part, "/") {
+			prefix, err := netip.ParsePrefix(part)
+			if err != nil {
+				return nil, fmt.Errorf("TRUSTED_PROXIES entry %q: %w", part, err)
+			}
+			out = append(out, netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()).Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(part)
+		if err != nil {
+			return nil, fmt.Errorf("TRUSTED_PROXIES entry %q: %w", part, err)
+		}
+		addr = addr.Unmap()
+		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return out, nil
 }

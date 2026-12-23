@@ -20,6 +20,18 @@ import (
 // ErrNotConfigured is returned when a gateway has no credentials in env.
 var ErrNotConfigured = errors.New("gateway not configured")
 
+// ErrRefundManualOnly means the gateway has no refund API in this
+// integration (Nagad/manual/mock): the admin must move the money
+// outside the panel and the refund is recorded as manual-only,
+// never presented as a gateway refund (audit #9).
+var ErrRefundManualOnly = errors.New("gateway refunds are manual-only for this gateway")
+
+// ErrRefundMissingRef means the payment lacks the gateway-side
+// reference a refund needs (Stripe payment_intent/charge, bKash
+// trxID) — e.g. payments recorded before audit #9 captured it.
+// The refund falls back to labelled manual.
+var ErrRefundMissingRef = errors.New("payment has no gateway refund reference")
+
 // CheckoutRequest describes one invoice payment attempt.
 type CheckoutRequest struct {
 	InvoiceID      string
@@ -49,7 +61,39 @@ type VerifyResult struct {
 	AmountMinor  int64
 	Currency     string
 	GatewayTxnID string
-	Raw          string
+	// GatewayPaymentRef is the refund reference (Stripe
+	// payment_intent/charge id, bKash trxID), when the gateway
+	// reports one during verification.
+	GatewayPaymentRef string
+	Raw               string
+}
+
+// RefundRequest describes one admin-initiated refund (audit #9).
+type RefundRequest struct {
+	// GatewayTxnID is the checkout reference (Stripe session id,
+	// bKash paymentID).
+	GatewayTxnID string
+	// PaymentRef is the refund reference (Stripe pi_/ch_, bKash trxID).
+	PaymentRef     string
+	AmountMinor    int64
+	Currency       string
+	Reason         string
+	IdempotencyKey string
+}
+
+// RefundResult is the gateway's refund outcome.
+type RefundResult struct {
+	GatewayRefundID string
+	Status          string // gateway-reported status, e.g. succeeded|pending
+	AmountMinor     int64
+	Raw             string
+}
+
+// Refunder is implemented by gateways with a refund API (Stripe,
+// bKash). Others return ErrRefundManualOnly via the admin handler's
+// type assertion failing — see httpapi refund handling.
+type Refunder interface {
+	Refund(ctx context.Context, req RefundRequest) (RefundResult, error)
 }
 
 // Gateway is the adapter contract.

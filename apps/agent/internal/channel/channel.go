@@ -22,6 +22,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/omeluvo-zone/agent/internal/docker"
+	"github.com/omeluvo-zone/agent/internal/hosttools"
 	"github.com/omeluvo-zone/agent/internal/sysinfo"
 )
 
@@ -103,7 +104,8 @@ type Message struct {
 	Domain       string           `json:"domain,omitempty"`
 	ProxyStatus  string           `json:"proxy_status,omitempty"`
 	Data         json.RawMessage  `json:"data,omitempty"`     // Phase 3 result payload
-	DataB64      string           `json:"data_b64,omitempty"` // terminal stream chunk
+	DataB64      string           `json:"data_b64,omitempty"` // terminal/backup stream chunk
+	Seq          int64            `json:"seq,omitempty"`      // backup download chunk sequence
 	SessionID    string           `json:"session_id,omitempty"`
 	Metrics      *sysinfo.Metrics `json:"metrics,omitempty"`
 	AppMetrics   []AppMetric      `json:"app_metrics,omitempty"`
@@ -132,7 +134,13 @@ type Manager struct {
 	mu            sync.Mutex
 	logStops      map[string]context.CancelFunc
 	terminals     map[string]*termSession
-	backupDirPath string // test override; env OZ_BACKUP_DIR otherwise
+	backupDirPath string           // test override; env OZ_BACKUP_DIR otherwise
+	hostTools     *hosttools.Tools // audit #12; lazy default, test override
+	// Audit #13 readiness/deploy test overrides (zero = defaults).
+	readinessTimeout time.Duration
+	readinessPoll    time.Duration
+	dialTCP          func(ctx context.Context, addr string) error
+	deployRunner     hosttools.Runner
 }
 
 // NewManager builds a Manager; emit must be safe for concurrent use.
@@ -288,7 +296,22 @@ func (m *Manager) createStack(ctx context.Context, spec ServerSpec) (string, err
 		return "", fmt.Errorf("app network: %w", err)
 	}
 	mainID := ""
+	degraded := ""
+	byName := map[string]ServiceSpec{}
+	for _, svc := range services(spec) {
+		byName[svc.Name] = svc
+	}
 	for _, svc := range orderedServices(services(spec)) {
+		// Wait for dependencies to be ready before starting dependents
+		// (audit #13); a timeout marks the app degraded but does not
+		// block startup — the app may retry its DB connection.
+		for _, dep := range svc.DependsOn {
+			if depSvc, ok := byName[dep]; ok {
+				if reason := m.waitServiceReady(ctx, spec, depSvc); reason != "" && degraded == "" {
+					degraded = reason
+				}
+			}
+		}
 		if err := m.docker.EnsureImage(ctx, svc.Image); err != nil {
 			return mainID, err
 		}
@@ -310,6 +333,13 @@ func (m *Manager) createStack(ctx context.Context, spec ServerSpec) (string, err
 			return "", err
 		}
 		mainID = id
+	}
+	// App is online only once the main service is ready.
+	if reason := m.waitServiceReady(ctx, spec, mainService(spec)); reason != "" && degraded == "" {
+		degraded = reason
+	}
+	if degraded != "" {
+		return mainID, &degradedError{reason: degraded}
 	}
 	return mainID, nil
 }
@@ -365,19 +395,33 @@ func (m *Manager) Handle(ctx context.Context, cmd Command) {
 	switch cmd.Action {
 	case "create":
 		mainID, err := m.createStack(ctx, spec)
-		if err == nil {
+		if mainID != "" {
 			m.attachLogs(spec.ID, mainID)
 		}
-		m.result(cmd, statusOr(err, "online"), mainID, err)
+		if isDegraded(err) {
+			m.result(cmd, "degraded", mainID, err)
+		} else {
+			m.result(cmd, statusOr(err, "online"), mainID, err)
+		}
 	case "start", "restart", "stop", "kill":
 		err := m.powerStack(ctx, spec, cmd.Action)
-		if err != nil && (cmd.Action == "start" || cmd.Action == "restart") {
+		if err != nil && !isDegraded(err) && (cmd.Action == "start" || cmd.Action == "restart") {
 			// Containers gone (e.g. VPS rebuilt): recreate from spec.
 			mainID, cerr := m.createStack(ctx, spec)
-			if cerr == nil {
+			if mainID != "" {
 				m.attachLogs(spec.ID, mainID)
 			}
-			m.result(cmd, statusOr(cerr, "online"), mainID, cerr)
+			if isDegraded(cerr) {
+				m.result(cmd, "degraded", mainID, cerr)
+			} else {
+				m.result(cmd, statusOr(cerr, "online"), mainID, cerr)
+			}
+			return
+		}
+		if isDegraded(err) {
+			_, mainID := m.stackStatus(ctx, spec)
+			m.attachLogs(spec.ID, mainID)
+			m.result(cmd, "degraded", mainID, err)
 			return
 		}
 		status, mainID := m.stackStatus(ctx, spec)
@@ -462,6 +506,16 @@ func (m *Manager) Handle(ctx context.Context, cmd Command) {
 		m.handleTerminalResize(ctx, cmd)
 	case "terminal_close":
 		m.handleTerminalClose(cmd)
+	case "host_exec":
+		m.handleHostExec(ctx, cmd)
+	case "host_firewall_list", "host_firewall_add", "host_firewall_remove":
+		m.handleHostFirewall(ctx, cmd)
+	case "host_ssh_keys_list", "host_ssh_key_add", "host_ssh_key_remove":
+		m.handleHostSSHKeys(cmd)
+	case "git_deploy":
+		m.handleGitDeploy(ctx, cmd)
+	case "service_status":
+		m.handleServiceStatus(ctx, cmd)
 	default:
 		m.logger.Warn("unknown command action", "action", cmd.Action)
 	}
@@ -500,6 +554,14 @@ func (m *Manager) powerStack(ctx context.Context, spec ServerSpec, action string
 	}
 	if !anyFound {
 		return fmt.Errorf("no containers found for app")
+	}
+	if firstErr == nil && (action == "start" || action == "restart") {
+		// Readiness gate before reporting online (audit #13).
+		for _, svc := range orderedServices(services(spec)) {
+			if reason := m.waitServiceReady(ctx, spec, svc); reason != "" {
+				return &degradedError{reason: reason}
+			}
+		}
 	}
 	return firstErr
 }
@@ -596,7 +658,16 @@ func (cfg Config) tlsConfig() (*tls.Config, error) {
 			}
 			caPEM = data
 		}
-		pool := x509.NewCertPool()
+		// Start from the system roots: the panel server certificate is
+		// normally Let's Encrypt (Caddy), while the CA PEM issued with
+		// the client certificate is the panel's AGENT CA. Replacing the
+		// pool with the agent CA alone would fail verification of the
+		// panel itself. The extra CA is added for panels serving TLS
+		// directly with a private CA.
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
 		if !pool.AppendCertsFromPEM(caPEM) {
 			return nil, fmt.Errorf("TLS CA: no certificates parsed")
 		}

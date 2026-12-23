@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -122,4 +123,31 @@ func NewID() string {
 	b[6] = (b[6] & 0x0f) | 0x40 // version 4
 	b[8] = (b[8] & 0x3f) | 0x80 // variant 10xx
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// ValidatePassword enforces the account password policy: 10+ chars, a
+// letter and a digit, not the email local part. Returns "" when
+// acceptable. Shared by registration, password reset/change and the
+// production ADMIN_PASSWORD startup check.
+func ValidatePassword(password, email string) string {
+	if len(password) < 10 {
+		return "Password must be at least 10 characters."
+	}
+	var hasLetter, hasDigit bool
+	for _, r := range password {
+		if unicode.IsLetter(r) {
+			hasLetter = true
+		}
+		if unicode.IsDigit(r) {
+			hasDigit = true
+		}
+	}
+	if !hasLetter || !hasDigit {
+		return "Password must contain both letters and numbers."
+	}
+	if local := strings.SplitN(email, "@", 2)[0]; local != "" &&
+		strings.EqualFold(password, local) {
+		return "Password must not be your email name."
+	}
+	return ""
 }

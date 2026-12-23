@@ -168,12 +168,75 @@ func (g *Bkash) VerifyPayment(ctx context.Context, paymentID string) (VerifyResu
 		return VerifyResult{}, err
 	}
 	amount, _ := ParseDecimalMinor(query.Amount)
+	// Currency as reported by bKash (query, falling back to execute).
+	// Deliberately NOT hardcoded: if bKash reports a different currency
+	// — or none — the strict invoice check in verifyAndApply rejects
+	// and audits instead of granting (audit issue #4). Amount parse
+	// failure yields 0, which that check also rejects.
+	currency := query.Currency
+	if currency == "" {
+		currency = exec.Currency
+	}
 	raw, _ := json.Marshal(query)
+	trxID := query.TrxID
+	if trxID == "" {
+		trxID = exec.TrxID
+	}
 	return VerifyResult{
-		Paid:         query.TransactionStatus == "Completed",
-		AmountMinor:  amount,
-		Currency:     "BDT",
-		GatewayTxnID: paymentID,
-		Raw:          string(raw),
+		Paid:              query.TransactionStatus == "Completed",
+		AmountMinor:       amount,
+		Currency:          currency,
+		GatewayTxnID:      paymentID,
+		GatewayPaymentRef: trxID, // needed for bKash refunds (audit #9)
+		Raw:               string(raw),
+	}, nil
+}
+
+// Refund calls the bKash tokenized-checkout refund endpoint with the
+// paymentID + trxID captured at verification. Implemented from the
+// documented bKash shape following the existing adapter patterns;
+// UNVERIFIED against the real bKash sandbox (no merchant credentials
+// yet) — field names/status values must be confirmed with sandbox
+// credentials before relying on it (docs/PHASE4.md).
+func (g *Bkash) Refund(ctx context.Context, req RefundRequest) (RefundResult, error) {
+	if !g.Configured() {
+		return RefundResult{}, ErrNotConfigured
+	}
+	if req.GatewayTxnID == "" || req.PaymentRef == "" {
+		return RefundResult{}, ErrRefundMissingRef
+	}
+	headers, err := g.authHeaders(ctx)
+	if err != nil {
+		return RefundResult{}, err
+	}
+	reason := req.Reason
+	if reason == "" {
+		reason = "Customer refund"
+	}
+	var res struct {
+		RefundTrxID       string `json:"refundTrxID"`
+		TransactionStatus string `json:"transactionStatus"`
+		Amount            string `json:"amount"`
+		StatusCode        string `json:"statusCode"`
+		StatusMessage     string `json:"statusMessage"`
+	}
+	err = g.post(ctx, "/tokenized/checkout/payment/refund", headers, map[string]any{
+		"paymentID": req.GatewayTxnID,
+		"amount":    AmountDecimal(req.AmountMinor),
+		"trxID":     req.PaymentRef,
+		"sku":       "subscription",
+		"reason":    reason,
+	}, &res)
+	if err != nil {
+		return RefundResult{}, err
+	}
+	if res.RefundTrxID == "" {
+		return RefundResult{}, fmt.Errorf("bkash refund: %s (statusCode %s)", res.StatusMessage, res.StatusCode)
+	}
+	amount, _ := ParseDecimalMinor(res.Amount)
+	raw, _ := json.Marshal(res)
+	return RefundResult{
+		GatewayRefundID: res.RefundTrxID, Status: res.TransactionStatus,
+		AmountMinor: amount, Raw: string(raw),
 	}, nil
 }

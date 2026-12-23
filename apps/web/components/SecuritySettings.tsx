@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   ApiError,
+  changePassword,
   listSessions,
   resendVerification,
   revokeSession,
@@ -31,6 +32,10 @@ export default function SecuritySettings() {
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [disablePassword, setDisablePassword] = useState("");
   const [disableCode, setDisableCode] = useState("");
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [changeCode, setChangeCode] = useState("");
   const [busy, setBusy] = useState(false);
 
   const refresh = useCallback(async () => {
@@ -178,6 +183,65 @@ export default function SecuritySettings() {
             </button>
           </div>
         ) : null}
+      </section>
+
+      <section className="card">
+        <h2>Change password</h2>
+        <p className="muted">
+          At least 10 characters with letters and numbers. Changing your
+          password signs out every other session; this one stays logged in.
+          {status?.enabled
+            ? " Two-factor authentication is on, so a current authenticator (or recovery) code is required."
+            : ""}
+        </p>
+        <div className="form">
+          <div className="field">
+            <label htmlFor="current-password">Current password</label>
+            <input id="current-password" className="input" type="password"
+              autoComplete="current-password" value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)} />
+          </div>
+          <div className="field">
+            <label htmlFor="new-password">New password</label>
+            <input id="new-password" className="input" type="password"
+              autoComplete="new-password" value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)} />
+          </div>
+          <div className="field">
+            <label htmlFor="confirm-password">Confirm new password</label>
+            <input id="confirm-password" className="input" type="password"
+              autoComplete="new-password" value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)} />
+          </div>
+          {status?.enabled ? (
+            <div className="field">
+              <label htmlFor="change-code">Authenticator code</label>
+              <input id="change-code" className="input" type="text"
+                inputMode="numeric" autoComplete="one-time-code" value={changeCode}
+                onChange={(e) => setChangeCode(e.target.value)}
+                placeholder="6-digit code or recovery code" />
+            </div>
+          ) : null}
+          <button type="button" className="btn btn-primary" disabled={busy}
+            onClick={() => run(async () => {
+              if (newPassword !== confirmPassword) {
+                throw new ApiError("validation_error", "New passwords do not match.", 400);
+              }
+              const code = changeCode.trim();
+              await changePassword({
+                currentPassword,
+                newPassword,
+                totpCode: /^\d{6}$/.test(code) ? code : undefined,
+                recoveryCode: code && !/^\d{6}$/.test(code) ? code : undefined,
+              });
+              setCurrentPassword(""); setNewPassword("");
+              setConfirmPassword(""); setChangeCode("");
+              setNotice("Password changed. Other sessions have been signed out.");
+              await refresh();
+            })}>
+            Change password
+          </button>
+        </div>
       </section>
 
       <section className="card">

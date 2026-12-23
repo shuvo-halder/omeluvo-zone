@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/omeluvo-zone/api/internal/auth"
 	"github.com/omeluvo-zone/api/internal/store"
@@ -18,15 +17,19 @@ import (
 // --- app secrets at rest ----------------------------------------------------
 
 // encryptSecretsMap encrypts every value for storage. With
-// SECRET_ENCRYPTION_KEY set this is AES-256-GCM ("enc:v1:"); without it the
-// Phase 3 "plain:" obfuscation fallback applies and production must set
-// the key (docs/DEPLOY.md).
-func (s *Server) encryptSecretsMap(in map[string]string) map[string]string {
+// SECRET_ENCRYPTION_KEY set this is AES-256-GCM ("enc:v1:"); without it
+// the "plain:" obfuscation fallback applies in development only — in
+// production it errors (audit #6, see secrets.go).
+func (s *Server) encryptSecretsMap(in map[string]string) (map[string]string, error) {
 	out := make(map[string]string, len(in))
 	for k, v := range in {
-		out[k] = s.encryptSecret(v)
+		enc, err := s.encryptSecret(v)
+		if err != nil {
+			return nil, err
+		}
+		out[k] = enc
 	}
-	return out
+	return out, nil
 }
 
 // decryptSecretsMap reverses encryptSecretsMap. Legacy plaintext rows
@@ -66,7 +69,12 @@ func (s *Server) MigratePlaintextSecrets() int {
 		if !needs {
 			continue
 		}
-		if err := s.store.UpdateServerSecrets(srv.ID, s.encryptSecretsMap(srv.Secrets)); err == nil {
+		enc, err := s.encryptSecretsMap(srv.Secrets)
+		if err != nil {
+			s.logger.Printf("migrate plaintext secrets for server %s: %v", srv.ID, err)
+			continue
+		}
+		if err := s.store.UpdateServerSecrets(srv.ID, enc); err == nil {
 			updated++
 		}
 	}
@@ -75,29 +83,9 @@ func (s *Server) MigratePlaintextSecrets() int {
 
 // --- password policy ----------------------------------------------------------
 
-// validatePassword enforces the Phase 5 policy: 10+ chars, a letter and a
-// digit, not the email local part. Returns "" when acceptable.
+// validatePassword enforces the account password policy (auth.ValidatePassword).
 func validatePassword(password, email string) string {
-	if len(password) < 10 {
-		return "Password must be at least 10 characters."
-	}
-	var hasLetter, hasDigit bool
-	for _, r := range password {
-		if unicode.IsLetter(r) {
-			hasLetter = true
-		}
-		if unicode.IsDigit(r) {
-			hasDigit = true
-		}
-	}
-	if !hasLetter || !hasDigit {
-		return "Password must contain both letters and numbers."
-	}
-	if local := strings.SplitN(email, "@", 2)[0]; local != "" &&
-		strings.EqualFold(password, local) {
-		return "Password must not be your email name."
-	}
-	return ""
+	return auth.ValidatePassword(password, email)
 }
 
 // --- email verification -------------------------------------------------------
@@ -203,7 +191,12 @@ func (s *Server) handleTwoFactorEnroll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Could not start 2FA enrollment.")
 		return
 	}
-	user.TOTPSecret = s.encryptSecret(secret)
+	encSecret, err := s.encryptSecret(secret)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Could not start 2FA enrollment.")
+		return
+	}
+	user.TOTPSecret = encSecret
 	user.TOTPEnabled = false
 	if err := s.store.UpdateUserSecurity(user); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Could not start 2FA enrollment.")

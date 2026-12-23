@@ -53,6 +53,23 @@ nothing deployed, no DNS/VPS/merchant account touched. Owner actions:
   via `POST /api/v1/agent/cert/rotate` when <30 days remain. Presented
   certs must match the token's node. **Token fallback**: no CA
   configured → token-only auth, rotate returns 503. Migration `0006`.
+  **Behind Caddy (audit #8 fix):** `deploy/Caddyfile` now runs
+  `tls client_auth { mode verify_if_given; trust_pool file
+  {$AGENT_CA_CERT_FILE} }` — browsers without a certificate pass,
+  agents presenting one must chain to the panel CA — and forwards the
+  verified identity as `X-Client-Cert-Subject`/`X-Client-Cert-Serial`.
+  The API honours those headers **only from `TRUSTED_PROXIES`** peers
+  (stripped otherwise) and enforces CN = node ID + recorded serial.
+  No certificate presented = token-only mode, logged on connect as
+  `auth=token-only` (vs `auth=mtls-forwarded` / `auth=mtls-direct`).
+  The bearer token is still required in every mode; the certificate
+  is a second factor. Owners can rotate/revoke a node's agent token
+  (`POST /api/v1/nodes/{id}/agent-token/rotate|revoke`, My VPS page):
+  rotation shows the new token once, kills the old one immediately
+  and drops the live connection; revocation blocks agent auth until
+  rotate/re-join. Operator must mount the real CA cert for Caddy
+  (`AGENT_CA_CERT_HOST_FILE`, see `docs/DEPLOY.md`) — the committed
+  `deploy/agent-ca.pem` is a placeholder for token-only installs.
 - **Observability**: deep `/healthz` (store ping, version, uptime,
   mTLS flag; 503 when degraded), structured access log with request ID
   (no tokens/bodies), error codes reviewed (`rate_limited`,
@@ -68,7 +85,7 @@ nothing deployed, no DNS/VPS/merchant account touched. Owner actions:
 
 ### Production prep
 - `docker-compose.prod.yml` (Caddy 80/443 only published port; api/web/
-  postgres/redis internal; healthchecks; restart policies; required
+  postgres internal; healthchecks; restart policies; required
   secrets fail fast), `deploy/Caddyfile` (`/api/*`, `/install-agent.sh`,
   `/healthz` → API; rest → web), `.env.production.example`,
   `scripts/backup-panel-db.sh` (pg_dump + gzip + retention + dry-run),
@@ -112,10 +129,14 @@ nothing deployed, no DNS/VPS/merchant account touched. Owner actions:
   not published yet (tag `v0.6.0` after merge); CI workflows not yet
   run on GitHub.
 - Compose stack never `up` (no Docker in build VM) — YAML parsed only.
-- mTLS over a real TLS-terminating proxy: Caddy terminates TLS in the
-  prod compose, so agent client certs are presented to Caddy, not the
-  API; cert-to-node binding in the API applies when the API terminates
-  TLS itself (`API_TLS_CERT`). Behind Caddy, bearer token remains the
-  effective agent credential — documented, not hidden.
+- mTLS over a real TLS-terminating proxy: the Caddy
+  `client_auth verify_if_given` + forwarded-identity path (audit #8)
+  is implemented and unit-tested at the API boundary, but has never
+  run against a real Caddy — placeholder names
+  (`{http.request.tls.client.subject/serial}`), subject/serial
+  formats and the placeholder-CA mount must be confirmed in the
+  acceptance test (API log must show `auth=mtls-forwarded` for an
+  agent with a certificate, `auth=token-only` without one). Until
+  then, treat the bearer credential as the effective agent credential.
 - Merchant accounts, Stripe BD eligibility, final prices, legal pages,
   support email, SMTP, DNS, panel VPS: `docs/LAUNCH-CHECKLIST.md`.

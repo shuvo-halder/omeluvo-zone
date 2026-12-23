@@ -131,3 +131,64 @@ func truncate(s string, n int) string {
 	}
 	return s[:n] + "…"
 }
+
+// Refund creates a Stripe refund (POST /v1/refunds) against the
+// payment_intent (or charge) captured from the webhook. A checkout
+// session id alone cannot be refunded — payments recorded before the
+// payment_intent was captured return ErrRefundMissingRef and the
+// admin handler falls back to a labelled manual refund.
+func (g *Stripe) Refund(ctx context.Context, req RefundRequest) (RefundResult, error) {
+	if !g.Configured() {
+		return RefundResult{}, ErrNotConfigured
+	}
+	form := url.Values{}
+	switch {
+	case strings.HasPrefix(req.PaymentRef, "pi_"):
+		form.Set("payment_intent", req.PaymentRef)
+	case strings.HasPrefix(req.PaymentRef, "ch_"):
+		form.Set("charge", req.PaymentRef)
+	default:
+		return RefundResult{}, ErrRefundMissingRef
+	}
+	if req.AmountMinor > 0 {
+		form.Set("amount", strconv.FormatInt(req.AmountMinor, 10))
+	}
+	form.Set("reason", "requested_by_customer")
+	if req.Reason != "" {
+		form.Set("metadata[reason]", truncate(req.Reason, 200))
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		g.cfg.StripeAPIBase+"/v1/refunds", strings.NewReader(form.Encode()))
+	if err != nil {
+		return RefundResult{}, err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+g.cfg.StripeSecretKey)
+	httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if req.IdempotencyKey != "" {
+		httpReq.Header.Set("Idempotency-Key", req.IdempotencyKey)
+	}
+	resp, err := g.http.Do(httpReq)
+	if err != nil {
+		return RefundResult{}, fmt.Errorf("stripe refund: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode/100 != 2 {
+		return RefundResult{}, fmt.Errorf("stripe refund: status %d: %s", resp.StatusCode, truncate(string(body), 300))
+	}
+	var refund struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+		Amount int64  `json:"amount"`
+	}
+	if err := json.Unmarshal(body, &refund); err != nil || refund.ID == "" {
+		return RefundResult{}, fmt.Errorf("stripe refund: unexpected response")
+	}
+	if refund.Status == "failed" || refund.Status == "canceled" {
+		return RefundResult{}, fmt.Errorf("stripe refund %s: status %s", refund.ID, refund.Status)
+	}
+	return RefundResult{
+		GatewayRefundID: refund.ID, Status: refund.Status,
+		AmountMinor: refund.Amount, Raw: string(body),
+	}, nil
+}
