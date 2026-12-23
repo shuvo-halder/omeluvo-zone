@@ -188,7 +188,10 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	for _, prefix := range []string{"/api/v1/nodes", "/api/v1/vps"} {
 		s.mux.HandleFunc("POST "+prefix+"/{id}/agent-token/rotate", s.handleRotateAgentToken)
 		s.mux.HandleFunc("POST "+prefix+"/{id}/agent-token/revoke", s.handleRevokeAgentToken)
+		// Agent auto-update (owner/team-admin; see agentupdate.go).
+		s.mux.HandleFunc("POST "+prefix+"/{id}/agent-update", s.handleNodeAgentUpdate)
 	}
+	s.mux.HandleFunc("POST /api/v1/admin/nodes/{id}/agent-update", s.handleAdminNodeAgentUpdate)
 
 	// Phase 4: billing + announcements + tickets.
 	s.mux.HandleFunc("GET /api/v1/billing", s.handleBilling)

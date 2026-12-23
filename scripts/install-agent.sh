@@ -233,7 +233,10 @@ RestartSec=5
 User=root
 NoNewPrivileges=false
 ProtectSystem=full
-ReadWritePaths=/var/lib/omeluvo-zone
+# /usr/local/bin must stay writable so the agent can self-update
+# (download + atomic rename over its own binary; ProtectSystem=full
+# would otherwise mount /usr read-only for the service).
+ReadWritePaths=/var/lib/omeluvo-zone /usr/local/bin
 
 [Install]
 WantedBy=multi-user.target

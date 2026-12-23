@@ -21,6 +21,7 @@ import {
   formatDateTime,
   revokeAgentToken,
   rotateAgentToken,
+  updateAgent,
   vps as fetchVps,
   type JoinTokenResponse,
   type PanelNode,
@@ -66,6 +67,9 @@ export default function VpsPage() {
     token: string;
     instructions: string;
   } | null>(null);
+  // Agent auto-update.
+  const [updateBusy, setUpdateBusy] = useState<string | null>(null);
+  const [updateMsg, setUpdateMsg] = useState<string | null>(null);
 
   const load = useCallback(async (): Promise<void> => {
     try {
@@ -171,6 +175,34 @@ export default function VpsPage() {
       );
     } finally {
       setTokenBusy(null);
+    }
+  }
+
+  async function handleUpdateAgent(node: PanelNode): Promise<void> {
+    const target = node.latest_agent_version
+      ? ` to ${node.latest_agent_version}`
+      : "";
+    if (
+      !window.confirm(
+        `Update the agent on ${node.name}${target}? The agent downloads the new binary, verifies its checksum, restarts and reconnects. Your apps keep running.`,
+      )
+    ) {
+      return;
+    }
+    setUpdateBusy(node.id);
+    setUpdateMsg(null);
+    setTokenError(null);
+    try {
+      const result = await updateAgent(node.id);
+      setUpdateMsg(
+        `Update to ${result.version} sent to ${node.name}. The agent will restart and reconnect — refresh in a minute to see the new version.`,
+      );
+    } catch (err) {
+      setTokenError(
+        err instanceof ApiError ? err.message : "Could not start the agent update.",
+      );
+    } finally {
+      setUpdateBusy(null);
     }
   }
 
@@ -295,6 +327,11 @@ export default function VpsPage() {
             {tokenError}
           </div>
         ) : null}
+        {updateMsg ? (
+          <div className="alert alert-success" role="status" style={{ marginTop: "1.25rem" }}>
+            {updateMsg}
+          </div>
+        ) : null}
         <div className="node-list" style={{ marginTop: "1.25rem" }}>
           {vpsList.map((node) => (
             <article className="card" key={node.id}>
@@ -310,6 +347,11 @@ export default function VpsPage() {
                 ) : null}
                 {node.shared ? (
                   <span className="badge">shared · {node.role}</span>
+                ) : null}
+                {node.agent_update_available ? (
+                  <span className="badge">
+                    agent update {node.latest_agent_version} available
+                  </span>
                 ) : null}
               </div>
               <dl className="meta-grid">
@@ -361,6 +403,20 @@ export default function VpsPage() {
                 >
                   Revoke agent token
                 </button>
+                {!node.role || node.role === "owner" || node.role === "admin" ? (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={updateBusy === node.id || node.status !== "online"}
+                    onClick={() => void handleUpdateAgent(node)}
+                  >
+                    {updateBusy === node.id
+                      ? "Sending update…"
+                      : node.agent_update_available
+                        ? `Update agent to ${node.latest_agent_version}`
+                        : "Update agent"}
+                  </button>
+                ) : null}
               </div>
               <HostToolsPanel node={node} />
               {rotated?.nodeId === node.id ? (

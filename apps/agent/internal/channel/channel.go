@@ -142,6 +142,13 @@ type Manager struct {
 	readinessPoll    time.Duration
 	dialTCP          func(ctx context.Context, addr string) error
 	deployRunner     hosttools.Runner
+
+	// Agent self-update (update.go). Hooks are test overrides; nil =
+	// production defaults (os.Executable, exit for systemd restart).
+	updateMu      sync.Mutex
+	updateExePath func() (string, error)
+	updateRestart func()
+	updateHTTP    *http.Client
 }
 
 // NewManager builds a Manager; emit must be safe for concurrent use.
@@ -525,6 +532,8 @@ func (m *Manager) Handle(ctx context.Context, cmd Command) {
 		m.handleGitDeploy(ctx, cmd)
 	case "service_status":
 		m.handleServiceStatus(ctx, cmd)
+	case "agent_update":
+		m.handleAgentUpdate(ctx, cmd)
 	default:
 		m.logger.Warn("unknown command action", "action", cmd.Action)
 	}

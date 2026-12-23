@@ -378,6 +378,12 @@ func (s *Server) handleAgentMessage(node store.Node, msg AgentMessage) {
 		_ = s.store.UpdateNodeHeartbeat(node.ID, strings.TrimSpace(msg.AgentVersion), msg.Capacity, now)
 		s.ingestMetrics(node, msg, now)
 	case "event":
+		if msg.Event == "agent_update_status" {
+			s.logger.Printf("agent update node=%s status=%s error=%q", node.ID, msg.Status, msg.Error)
+			s.audit(node.OwnerID, "agent.update_status",
+				fmt.Sprintf("node=%s status=%s %s", node.ID, msg.Status, msg.Error))
+			return
+		}
 		if msg.Event == "terminal_data" || msg.Event == "terminal_closed" {
 			s.hub.mu.RLock()
 			sub := s.hub.termSubs[msg.SessionID]

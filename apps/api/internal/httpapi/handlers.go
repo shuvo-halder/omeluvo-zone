@@ -36,16 +36,20 @@ func toUserJSON(u store.User, withCreatedAt bool) userJSON {
 }
 
 type nodeJSON struct {
-	ID              string         `json:"id"`
-	Name            string         `json:"name"`
-	Status          string         `json:"status"`
-	Hostname        string         `json:"hostname"`
-	OS              string         `json:"os"`
-	Arch            string         `json:"arch"`
-	AgentVersion    string         `json:"agent_version"`
-	PublicIP        string         `json:"public_ip,omitempty"`
-	Capacity        store.Capacity `json:"capacity"`
-	LastHeartbeatAt *string        `json:"last_heartbeat_at"`
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Status       string `json:"status"`
+	Hostname     string `json:"hostname"`
+	OS           string `json:"os"`
+	Arch         string `json:"arch"`
+	AgentVersion string `json:"agent_version"`
+	// LatestAgentVersion is AGENT_LATEST_VERSION ("" = panel doesn't
+	// know); AgentUpdateAvailable compares it with AgentVersion.
+	LatestAgentVersion   string         `json:"latest_agent_version,omitempty"`
+	AgentUpdateAvailable bool           `json:"agent_update_available"`
+	PublicIP             string         `json:"public_ip,omitempty"`
+	Capacity             store.Capacity `json:"capacity"`
+	LastHeartbeatAt      *string        `json:"last_heartbeat_at"`
 	// AgentTokenRevoked: owner revoked the agent credential (audit #8);
 	// the agent cannot connect until rotate/re-join.
 	AgentTokenRevoked bool   `json:"agent_token_revoked"`
@@ -290,7 +294,7 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]nodeJSON, 0, len(nodes))
 	for _, n := range nodes {
-		item := toNodeJSON(n)
+		item := s.nodeJSONFor(n)
 		if role, ok := s.teamRole(user, n.OwnerID); ok {
 			item.Role = role
 			item.Shared = role != store.TeamRoleOwner
