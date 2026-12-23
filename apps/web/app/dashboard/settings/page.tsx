@@ -4,6 +4,7 @@ import { useAuth } from "@/lib/auth-context";
 import SettingsPhase3 from "@/components/SettingsPhase3";
 import SecuritySettings from "@/components/SecuritySettings";
 import TeamSettings from "@/components/TeamSettings";
+import DeveloperSettings from "@/components/DeveloperSettings";
 
 export default function SettingsPage() {
   const { user, plan } = useAuth();
@@ -49,18 +50,7 @@ export default function SettingsPage() {
 
       <TeamSettings />
 
-      <section className="card">
-        <h2>
-          API keys <span className="badge badge-muted">planned</span>
-        </h2>
-        <p className="muted">
-          Personal API keys for automating your VPS and apps are planned
-          alongside public API documentation.
-        </p>
-        <button type="button" className="btn btn-ghost" disabled>
-          Create API key — planned
-        </button>
-      </section>
+      <DeveloperSettings />
 
       <SettingsPhase3 />
     </>

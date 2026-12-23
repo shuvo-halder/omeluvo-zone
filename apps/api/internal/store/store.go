@@ -346,6 +346,22 @@ type Store interface {
 	// TeamInviteOwner resolves a pending invite's owner (for plan limit).
 	TeamInviteOwner(tokenHash string) (string, bool)
 
+	// Developer API keys + outbound webhooks (migration 0011).
+	CreateAPIKey(k APIKey) error
+	ListAPIKeysByUser(userID string) []APIKey
+	APIKeyByHash(hash string) (APIKey, bool)
+	RevokeAPIKey(userID, id string, now time.Time) bool
+	TouchAPIKey(id string, now time.Time)
+	CreateWebhook(v Webhook) error
+	ListWebhooksByUser(userID string) []Webhook
+	WebhookByID(id string) (Webhook, bool)
+	UpdateWebhook(v Webhook) error
+	DeleteWebhook(userID, id string) bool
+	CreateWebhookDelivery(d WebhookDelivery) error
+	ListWebhookDeliveries(webhookID string, limit int) []WebhookDelivery
+	ListDueWebhookDeliveries(now time.Time, limit int) []WebhookDelivery
+	UpdateWebhookDelivery(d WebhookDelivery) error
+
 	// Aggregates for the admin overview.
 	Counts() (users, nodesTotal, nodesOnline, servers int)
 	// Ping checks backend health (deep /healthz).
@@ -400,6 +416,9 @@ type MemoryStore struct {
 	billingReminders map[string]bool      // dunning dedupe keys sent
 	teamMembersByID  map[string]TeamMember
 	deploymentsByID  map[string]Deployment
+	apiKeysByID      map[string]APIKey
+	webhooksByID     map[string]Webhook
+	deliveriesByID   map[string]WebhookDelivery
 	teamInvitesByID  map[string]TeamInvite
 	invoiceSeq       int64
 }

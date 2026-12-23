@@ -460,6 +460,7 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.audit(user.ID, "server.create", srv.ID+" "+name+" node="+node.ID+" template="+tpl.Slug)
+	s.emitWebhook(owner.ID, "app.created", map[string]any{"app_id": srv.ID, "name": srv.Name, "node_id": node.ID, "template": tpl.Slug})
 	if gitCfg != nil {
 		dep := s.startDeployment(user, srv)
 		resp := map[string]any{"server": s.toServerJSONFor(user, srv), "app": s.toServerJSONFor(user, srv),
@@ -641,6 +642,7 @@ func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
 		s.syncProxy(srv.NodeID, "")
 	}
 	s.audit(user.ID, "server.delete", fmt.Sprintf("%s %s agent_notified=%v", srv.ID, srv.Name, sent))
+	s.emitWebhook(srv.OwnerID, "app.deleted", map[string]any{"app_id": srv.ID, "name": srv.Name, "node_id": srv.NodeID})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent_notified": sent})
 }
 

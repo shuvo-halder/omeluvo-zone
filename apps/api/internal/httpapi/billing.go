@@ -332,6 +332,8 @@ func (s *Server) applyPaidInvoice(invoice store.Invoice, payment store.Payment, 
 	_ = s.store.SaveSubscription(sub)
 	_ = s.store.UpdateUserPlan(user.ID, invoice.PlanSlug)
 	s.audit(user.ID, "billing.invoice_paid", invoice.Number+" plan="+invoice.PlanSlug)
+	s.emitWebhook(user.ID, "payment.succeeded", map[string]any{"invoice_id": invoice.ID, "invoice_number": invoice.Number, "amount_minor": invoice.AmountMinor, "currency": invoice.Currency, "gateway": payment.Gateway, "plan": invoice.PlanSlug})
+	s.emitWebhook(user.ID, "subscription.changed", map[string]any{"plan": invoice.PlanSlug, "status": "active"})
 }
 
 func (s *Server) failPayment(payment store.Payment, raw string) {
@@ -814,4 +816,5 @@ func (s *Server) downgradeToFree(sub store.Subscription, user store.User, now ti
 	_ = s.store.SaveSubscription(sub)
 	_ = s.store.UpdateUserPlan(user.ID, "free")
 	s.audit(user.ID, "billing.downgraded_to_free", status)
+	s.emitWebhook(user.ID, "subscription.changed", map[string]any{"plan": "free", "status": status})
 }
