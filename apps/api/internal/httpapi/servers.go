@@ -62,14 +62,14 @@ type serverJSON struct {
 	OwnerID      string            `json:"owner_id"`
 	// Shared/Role (audit #11): set when the caller is a team member of
 	// the owner account; Role is the caller's role (owner|admin|member|viewer).
-	Shared    bool   `json:"shared"`
-	Role      string `json:"role"`
+	Shared bool   `json:"shared"`
+	Role   string `json:"role"`
 	// Git deploy (audit #13) + degraded reason.
-	StatusReason string           `json:"status_reason,omitempty"`
-	Git          *gitConfigJSON   `json:"git,omitempty"`
-	Services     []serviceJSON    `json:"services"`
-	CreatedAt string `json:"created_at"`
-	UpdatedAt string `json:"updated_at"`
+	StatusReason string         `json:"status_reason,omitempty"`
+	Git          *gitConfigJSON `json:"git,omitempty"`
+	Services     []serviceJSON  `json:"services"`
+	CreatedAt    string         `json:"created_at"`
+	UpdatedAt    string         `json:"updated_at"`
 }
 
 // toServerJSONFor renders an app for actor, marking shared team access

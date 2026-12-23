@@ -63,7 +63,8 @@ func (s *Server) withRateLimit(next http.Handler) http.Handler {
 		case path == "/api/v1/auth/login" || path == "/api/v1/auth/register" ||
 			path == "/api/v1/auth/verify-email" || path == "/api/v1/agent/register" ||
 			path == "/api/v1/auth/forgot-password" || path == "/api/v1/auth/reset-password" ||
-			path == "/api/v1/auth/change-password":
+			path == "/api/v1/auth/change-password" ||
+			path == "/api/v1/auth/resend-verification" || path == "/api/v1/admin/test-email":
 			limited = !s.limiter.allow("auth:"+ip, s.cfg.RateLimitAuthPerMinute, now)
 		case path == "/api/v1/nodes/join-token":
 			key := "join:" + ip

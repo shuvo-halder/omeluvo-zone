@@ -63,8 +63,39 @@ openssl req -x509 -new -key agent-ca.key -days 3650 \
   from Caddy (`TRUSTED_PROXIES`). If you enable the API CA but leave
   Caddy on the committed placeholder cert, agents presenting
   certificates are rejected at the TLS handshake.
-- [ ] SMTP (`SMTP_HOST` etc.) for email verification + alerts. Without
-      it, verification links only appear in the API log.
+- [ ] SMTP for email verification, password reset, team invites,
+      alerts and billing reminders. Without it, links only appear in
+      the API log (dev only). Set in `.env.production` and restart the
+      API container:
+
+      ```ini
+      SMTP_HOST=smtp-relay.brevo.com
+      SMTP_PORT=587
+      SMTP_USER=<provider login>
+      SMTP_PASSWORD=<provider SMTP key / app password>
+      SMTP_FROM=no-reply@omeluvo.online
+      ```
+
+      Provider examples (any standard SMTP relay works; port 465 =
+      implicit TLS, 587 = STARTTLS — credentials are never sent in
+      cleartext to a remote relay):
+
+      | Provider | SMTP_HOST | Port | SMTP_USER |
+      |---|---|---|---|
+      | Brevo | `smtp-relay.brevo.com` | 587 | account login email; password = SMTP key |
+      | Gmail / Workspace | `smtp.gmail.com` | 587 | mailbox address; password = App Password (2FA required) |
+      | Resend | `smtp.resend.com` | 465 | literal `resend`; password = API key |
+
+      DNS for the sending domain (`omeluvo.online`) is required or
+      mail lands in spam / is rejected: add the provider's **SPF**
+      TXT record, **DKIM** CNAME/TXT records, and a **DMARC** TXT
+      record at `_dmarc` (start with `v=DMARC1; p=none;` and tighten
+      to `p=quarantine`/`p=reject` once aligned). `SMTP_FROM` must be
+      an address the provider lets you send from (verified domain /
+      sender). Verify after restart: `GET /healthz` shows
+      `"smtp_configured": true`, then as admin
+      `POST /api/v1/admin/test-email {"to":"you@example.com"}`
+      (audited; returns the relay error verbatim on failure).
 - [ ] Payment gateway keys — only for merchant accounts you actually
       have (see `docs/LAUNCH-CHECKLIST.md`). Empty = gateway disabled.
 
