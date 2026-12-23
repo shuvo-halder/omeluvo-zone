@@ -1164,3 +1164,9 @@ a:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid #00
 .public-tpl p{color:#9db1d4;margin:0;line-height:1.6;flex:1}
 .public-tpl-deploy{text-align:center;border:1px solid rgba(120,170,255,.3);border-radius:999px;padding:10px;color:#eef4ff;text-decoration:none;font-weight:700}
 .public-tpl-deploy:hover{background:linear-gradient(140deg,#087bff,#00d4ff);color:#02101f}
+
+.public-legal{max-width:760px;margin:0 auto;text-align:left}
+.public-legal section{margin:0 0 26px}
+.public-legal h2{font-family:'Silkscreen',monospace;font-size:19px;color:#fff;margin:0 0 8px}
+.public-legal p{color:#b9c6de;line-height:1.65;margin:0}
+.public-legal-note{font-family:'JetBrains Mono',monospace;font-size:12.5px;color:#7d8dab;margin-top:34px}

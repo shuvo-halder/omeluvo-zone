@@ -55,7 +55,12 @@ Domain: zone.omeluvo.online (DNS A record pre-existing).
 ## Still unverified
 
 - Per-app domain attach + HTTPS (needs DNS record above).
-- Agent mTLS issuance/rotation in production (needs AGENT_CA_* env).
+- Agent mTLS: configured 2026-12-23 (phase 6) — CA generated on the
+  panel VPS, `mtls_issuance:true`, agent rotated its client
+  certificate (expires 2027-12-23) and reconnected over WSS.
+- Panel DB backup: `scripts/backup-panel-db.sh` run verified (32K
+  dump) and installed in root cron daily 03:15 UTC. Off-VPS copy
+  still to arrange.
 - S3 backup storage, payment gateways (merchant accounts, issue #22).
 - Install script downloading the agent from GitHub Releases
   (needs release tag, issue #21).
