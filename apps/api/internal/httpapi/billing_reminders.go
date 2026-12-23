@@ -114,7 +114,7 @@ func (s *Server) sendBillingReminder(key string, user store.User, stage, subject
 			s.logger.Printf("billing reminder %s to %s failed (will retry): %v", stage, user.Email, err)
 			return
 		}
-	case s.cfg.SMTPHost != "":
+	case s.smtpConfigured():
 		if err := s.sendEmail(user.Email, subject, body); err != nil {
 			s.logger.Printf("billing reminder %s to %s failed (will retry): %v", stage, user.Email, err)
 			return

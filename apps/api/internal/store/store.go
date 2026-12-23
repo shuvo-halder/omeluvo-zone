@@ -302,6 +302,7 @@ type Store interface {
 	ListTicketReplies(ticketID string) []TicketReply
 	GetSetting(key string) (string, bool)
 	SetSetting(key, value string) error
+	DeleteSetting(key string) error
 
 	// Phase 5: account security, sessions, agent certs, secret rotation
 	UpdateUserSecurity(u User) error

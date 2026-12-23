@@ -65,8 +65,12 @@ openssl req -x509 -new -key agent-ca.key -days 3650 \
   certificates are rejected at the TLS handshake.
 - [ ] SMTP for email verification, password reset, team invites,
       alerts and billing reminders. Without it, links only appear in
-      the API log (dev only). Set in `.env.production` and restart the
-      API container:
+      the API log (dev only). Easiest: log in as admin and set it in
+      **Admin → Settings → Email (SMTP)** (preset buttons for
+      Gmail/Brevo/Resend, password stored AES-256-GCM encrypted,
+      "Send test email" button to verify; panel settings override
+      env and apply immediately, no restart). Alternatively set in
+      `.env.production` and restart the API container:
 
       ```ini
       SMTP_HOST=smtp-relay.brevo.com

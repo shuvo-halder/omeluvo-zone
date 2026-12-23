@@ -651,6 +651,11 @@ func (s *PostgresStore) SetSetting(key, value string) error {
 	return err
 }
 
+func (s *PostgresStore) DeleteSetting(key string) error {
+	_, err := s.db.Exec(`DELETE FROM settings WHERE key=$1`, key)
+	return err
+}
+
 // --- Billing reminders (audit #9 dunning dedupe) ---------------------------
 
 func (s *PostgresStore) HasBillingReminder(dedupeKey string) bool {

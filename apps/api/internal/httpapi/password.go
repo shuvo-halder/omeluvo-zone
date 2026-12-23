@@ -70,9 +70,9 @@ func (s *Server) sendPasswordResetEmail(user store.User) {
 		return
 	}
 	link := s.cfg.PanelPublicURL + "/reset-password?token=" + url.QueryEscape(token)
-	if s.cfg.SMTPHost == "" {
+	if !s.smtpConfigured() {
 		if s.cfg.IsProduction() {
-			s.logger.Printf("password reset requested for %s but SMTP is unset; reset email cannot be sent (configure SMTP_HOST)", user.Email)
+			s.logger.Printf("password reset requested for %s but SMTP is unset; reset email cannot be sent (configure SMTP in Admin → Settings)", user.Email)
 			return
 		}
 		s.logger.Printf("password reset for %s (SMTP unset, dev link): %s", user.Email, link)

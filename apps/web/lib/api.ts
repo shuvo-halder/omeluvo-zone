@@ -396,6 +396,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** Parse the API's `{"error":{"code","message"}}` envelope defensively. */
 function toApiError(status: number, body: unknown): ApiError {
+  if (isRecord(body) && typeof body.error === "string" && body.error) {
+    // Flat {"error": "..."} shape (e.g. admin test-email relay errors).
+    return new ApiError("request_failed", body.error, status);
+  }
   if (isRecord(body) && isRecord(body.error)) {
     const code =
       typeof body.error.code === "string" ? body.error.code : "unknown_error";
@@ -1071,6 +1075,38 @@ export function adminSettings(): Promise<Record<string, any>> {
 
 export function adminUpdateSettings(body: Record<string, unknown>): Promise<Record<string, any>> {
   return apiFetch("/api/v1/admin/settings", { method: "PUT", body });
+}
+
+export interface AdminSMTPSettings {
+  host: string;
+  port: number;
+  user: string;
+  from: string;
+  password_set: boolean;
+  source: "db" | "env" | "none";
+  configured: boolean;
+}
+
+export function adminSMTP(): Promise<AdminSMTPSettings> {
+  return apiFetch("/api/v1/admin/smtp");
+}
+
+export function adminUpdateSMTP(body: {
+  host: string;
+  port: number;
+  user: string;
+  from: string;
+  password?: string;
+}): Promise<AdminSMTPSettings> {
+  return apiFetch("/api/v1/admin/smtp", { method: "PUT", body });
+}
+
+export function adminClearSMTP(): Promise<AdminSMTPSettings> {
+  return apiFetch("/api/v1/admin/smtp", { method: "DELETE" });
+}
+
+export function adminTestEmail(to: string): Promise<{ ok: boolean; smtp_configured: boolean; to?: string; error?: string }> {
+  return apiFetch("/api/v1/admin/test-email", { method: "POST", body: { to } });
 }
 
 export function formatMoney(minor: number, currency: string): string {

@@ -311,9 +311,9 @@ func (s *Server) sendTeamInviteEmail(owner store.User, inv store.TeamInvite, tok
 		if err := s.mailer(inv.Email, subject, body); err != nil {
 			s.logger.Printf("send team invite email to %s: %v", inv.Email, err)
 		}
-	case s.cfg.SMTPHost == "":
+	case !s.smtpConfigured():
 		if s.cfg.IsProduction() {
-			s.logger.Printf("team invite for %s created but SMTP is unset; invite email cannot be sent (configure SMTP_HOST)", inv.Email)
+			s.logger.Printf("team invite for %s created but SMTP is unset; invite email cannot be sent (configure SMTP in Admin → Settings)", inv.Email)
 			return
 		}
 		s.logger.Printf("team invite for %s (SMTP unset, dev link): %s", inv.Email, link)

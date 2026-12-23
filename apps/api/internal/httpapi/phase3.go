@@ -539,7 +539,7 @@ func (s *Server) handleGetAlertSettings(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"alerts": map[string]any{
 		"telegram_chat_id": v.TelegramChatID, "telegram_token_set": v.TelegramBotTokenEnc != "",
 		"email": v.Email, "enabled": enabled,
-		"smtp_configured": s.cfg.SMTPHost != "",
+		"smtp_configured": s.smtpConfigured(),
 	}})
 }
 
@@ -638,7 +638,7 @@ func (s *Server) fireAlert(ownerID, nodeID, serverID, kind, message string, forc
 			}
 		}
 	}
-	if settings.Email != "" && s.cfg.SMTPHost != "" {
+	if settings.Email != "" && s.smtpConfigured() {
 		if err := s.sendEmail(settings.Email, "Omeluvo Zone alert: "+kind, message); err == nil {
 			via = append(via, "email")
 		} else {
