@@ -265,6 +265,18 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	s.mux.HandleFunc("GET /api/v1/admin/smtp", s.handleAdminGetSMTP)
 	s.mux.HandleFunc("PUT /api/v1/admin/smtp", s.handleAdminUpdateSMTP)
 	s.mux.HandleFunc("DELETE /api/v1/admin/smtp", s.handleAdminDeleteSMTP)
+	s.mux.HandleFunc("GET /api/v1/admin/gateways", s.handleAdminGetGateways)
+	s.mux.HandleFunc("PUT /api/v1/admin/gateways", s.handleAdminUpdateGateways)
+	s.mux.HandleFunc("DELETE /api/v1/admin/gateways", s.handleAdminDeleteGateways)
+	s.mux.HandleFunc("POST /api/v1/admin/nodes/{id}/terminal-ticket", s.handleAdminNodeTerminalTicket)
+	s.mux.HandleFunc("GET /api/v1/admin/nodes/{id}/host/terminal", s.handleAdminHostTerminalWS)
+	s.mux.HandleFunc("POST /api/v1/admin/apps/{id}/power", s.handleAdminAppPower)
+	s.mux.HandleFunc("DELETE /api/v1/admin/apps/{id}", s.handleAdminDeleteApp)
+	s.mux.HandleFunc("DELETE /api/v1/admin/nodes/{id}", s.handleAdminDeleteNode)
+	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/verify-email", s.handleAdminVerifyUserEmail)
+	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/role", s.handleAdminSetUserRole)
+	s.mux.HandleFunc("POST /api/v1/admin/users/{id}/revoke-sessions", s.handleAdminRevokeUserSessions)
+	s.mux.HandleFunc("DELETE /api/v1/admin/users/{id}", s.handleAdminDeleteUser)
 
 	return s
 }

@@ -369,6 +369,15 @@ type Store interface {
 	ListDueWebhookDeliveries(now time.Time, limit int) []WebhookDelivery
 	UpdateWebhookDelivery(d WebhookDelivery) error
 
+	// Superadmin full control (admin.go / postgres_admin.go).
+	SetUserRole(userID, role string) error
+	SetUserEmailVerified(userID string, now time.Time) error
+	// DeleteUser cascades account-scoped rows; caller refuses when
+	// the user still owns nodes/apps.
+	DeleteUser(userID string) error
+	// DeleteNode removes the node; caller handles apps on it first.
+	DeleteNode(nodeID string) error
+
 	// Aggregates for the admin overview.
 	Counts() (users, nodesTotal, nodesOnline, servers int)
 	// Ping checks backend health (deep /healthz).

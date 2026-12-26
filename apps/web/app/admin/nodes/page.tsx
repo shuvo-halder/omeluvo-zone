@@ -1,6 +1,10 @@
 "use client";
 import { useEffect, useMemo, useState } from "react";
-import { ApiError, adminApps, adminUpdateAgent, adminVps } from "@/lib/api";
+import {
+  ApiError, adminAppPower, adminApps, adminDeleteApp, adminDeleteNode,
+  adminHostTerminalSocketUrl, adminUpdateAgent, adminVps,
+} from "@/lib/api";
+import { HostConsole } from "@/components/HostConsole";
 import { EmptyState, SkeletonRows, StatusBadge, useConfirm, useToast } from "@/components/ui";
 
 export default function AdminVpsPage() {
@@ -12,6 +16,41 @@ export default function AdminVpsPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState("all");
+  const [consoleNode, setConsoleNode] = useState<Record<string, any> | null>(null);
+
+  async function reload() {
+    const [v, a] = await Promise.all([adminVps(), adminApps()]);
+    setVps(v.vps); setApps(a.apps);
+  }
+  async function appAction(a: Record<string, any>, action: string) {
+    if (action === "delete" && !(await confirm({
+      title: "Delete app?", danger: true, confirmLabel: "Delete app",
+      message: `${a.name} (${a.owner_email}) will be removed from ${a.vps_name}, including its volumes.`,
+    }))) return;
+    setBusy(a.id);
+    try {
+      if (action === "delete") { await adminDeleteApp(a.id); toast(`App ${a.name} deleted.`); }
+      else { await adminAppPower(a.id, action); toast(`${action} sent to ${a.name}.`); }
+      await reload();
+    } catch (e) {
+      toast(e instanceof ApiError ? e.message : "Action failed.", "error");
+    } finally { setBusy(null); }
+  }
+  async function deleteNode(row: Record<string, any>) {
+    if (!(await confirm({
+      title: "Delete VPS?", danger: true, confirmLabel: "Delete VPS",
+      message: `${row.node.name} (${row.owner_email}) will be removed from the panel. Apps on it must be deleted first. The agent on the server will stop connecting.`,
+    }))) return;
+    setBusy(row.node.id);
+    try {
+      await adminDeleteNode(row.node.id);
+      if (consoleNode?.node.id === row.node.id) setConsoleNode(null);
+      toast(`VPS ${row.node.name} deleted.`);
+      await reload();
+    } catch (e) {
+      toast(e instanceof ApiError ? e.message : "Delete failed.", "error");
+    } finally { setBusy(null); }
+  }
 
   async function handleUpdate(row: Record<string, any>): Promise<void> {
     if (!(await confirm({
@@ -74,25 +113,53 @@ export default function AdminVpsPage() {
                 <td className="mono">{row.node.agent_version || "—"}
                   {row.node.agent_update_available ? <> → {row.node.latest_agent_version}</> : null}</td>
                 <td>{row.app_count}</td><td className="mono">{row.node.public_ip || "—"}</td>
-                <td>{row.node.agent_update_available ? (
-                  <button type="button" className="btn btn-primary btn-sm" disabled={busy === row.node.id || !row.agent_online}
-                    title={row.agent_online ? "" : "Agent offline"}
-                    onClick={() => void handleUpdate(row)}>
-                    {busy === row.node.id ? "Sending…" : "Update agent"}
-                  </button>) : null}</td>
+                <td style={{ whiteSpace: "nowrap" }}>
+                  <button type="button" className="btn btn-ghost btn-sm" disabled={!row.agent_online}
+                    title={row.agent_online ? "Superadmin root console" : "Agent offline"}
+                    onClick={() => setConsoleNode(consoleNode?.node.id === row.node.id ? null : row)}>
+                    Console
+                  </button>{" "}
+                  {row.node.agent_update_available ? (
+                    <button type="button" className="btn btn-primary btn-sm" disabled={busy === row.node.id || !row.agent_online}
+                      title={row.agent_online ? "" : "Agent offline"}
+                      onClick={() => void handleUpdate(row)}>
+                      {busy === row.node.id ? "Sending…" : "Update agent"}
+                    </button>) : null}{" "}
+                  <button type="button" className="btn btn-danger btn-sm" disabled={busy === row.node.id}
+                    onClick={() => void deleteNode(row)}>Delete</button>
+                </td>
               </tr>))}
             </tbody></table></div>)}
       </section>
+      {consoleNode ? (
+        <section className="card" style={{ marginTop: "1.25rem" }}>
+          <h2>Console — {consoleNode.node.name} <span className="small muted">({consoleNode.owner_email})</span></h2>
+          <p className="small muted">Superadmin root shell on the customer VPS. Session start/stop is audited.</p>
+          <HostConsole key={consoleNode.node.id}
+            socketUrl={() => adminHostTerminalSocketUrl(consoleNode.node.id)}
+            label={`admin root shell · ${consoleNode.node.name}`} />
+        </section>
+      ) : null}
       <section className="card" style={{ marginTop: "1.25rem" }}><h2>Apps</h2>
         {vps === null ? <SkeletonRows />
           : shownApps.length === 0 ? <EmptyState title="No apps match" body="Apps customers deploy will appear here." />
           : (
           <div className="table-wrap"><table>
-            <thead><tr><th>Name</th><th>Template</th><th>Owner</th><th>VPS</th><th>Status</th></tr></thead>
+            <thead><tr><th>Name</th><th>Template</th><th>Owner</th><th>VPS</th><th>Status</th><th>Actions</th></tr></thead>
             <tbody>{shownApps.map((a) => (
               <tr key={a.id}><td>{a.name}</td><td>{a.template_slug}</td>
                 <td className="mono">{a.owner_email}</td><td>{a.vps_name}</td>
-                <td><StatusBadge status={a.status} /></td></tr>))}
+                <td><StatusBadge status={a.status} /></td>
+                <td style={{ whiteSpace: "nowrap" }}>
+                  {["start", "restart", "stop"].map((act) => (
+                    <span key={act}>
+                      <button type="button" className="btn btn-ghost btn-sm" disabled={busy === a.id}
+                        onClick={() => void appAction(a, act)} style={{ textTransform: "capitalize" }}>{act}</button>{" "}
+                    </span>
+                  ))}
+                  <button type="button" className="btn btn-danger btn-sm" disabled={busy === a.id}
+                    onClick={() => void appAction(a, "delete")}>Delete</button>
+                </td></tr>))}
             </tbody></table></div>)}
       </section>
     </>

@@ -2,12 +2,16 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   ApiError,
+  adminClearGateways,
   adminClearSMTP,
+  adminGateways,
+  adminUpdateGateways,
   adminSMTP,
   adminSettings,
   adminTestEmail,
   adminUpdateSMTP,
   adminUpdateSettings,
+  type AdminGatewaysView,
   type AdminSMTPSettings,
 } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
@@ -173,6 +177,143 @@ function SMTPSection() {
   );
 }
 
+const GATEWAY_FIELDS: Record<string, Array<{ key: string; label: string; secret?: boolean; textarea?: boolean; options?: string[] }>> = {
+  stripe: [
+    { key: "stripe_secret_key", label: "Secret key", secret: true },
+    { key: "stripe_webhook_secret", label: "Webhook secret", secret: true },
+  ],
+  bkash: [
+    { key: "bkash_username", label: "Username" },
+    { key: "bkash_password", label: "Password", secret: true },
+    { key: "bkash_app_key", label: "App key" },
+    { key: "bkash_app_secret", label: "App secret", secret: true },
+    { key: "bkash_base_url", label: "Base URL (blank = env/default)" },
+  ],
+  nagad: [
+    { key: "nagad_merchant_id", label: "Merchant ID" },
+    { key: "nagad_public_key_pem", label: "Nagad public key PEM", secret: true, textarea: true },
+    { key: "nagad_private_key_pem", label: "Merchant private key PEM", secret: true, textarea: true },
+    { key: "nagad_base_url", label: "Base URL (blank = env/default)" },
+  ],
+  lemonsqueezy: [
+    { key: "lemonsqueezy_api_key", label: "API key", secret: true },
+    { key: "lemonsqueezy_store_id", label: "Store ID" },
+    { key: "lemonsqueezy_variant_pro", label: "Variant ID (Pro)" },
+    { key: "lemonsqueezy_variant_team", label: "Variant ID (Team)" },
+    { key: "lemonsqueezy_webhook_secret", label: "Webhook secret", secret: true },
+  ],
+  paddle: [
+    { key: "paddle_api_key", label: "API key", secret: true },
+    { key: "paddle_price_pro", label: "Price ID (Pro)" },
+    { key: "paddle_price_team", label: "Price ID (Team)" },
+    { key: "paddle_webhook_secret", label: "Webhook secret", secret: true },
+    { key: "paddle_env", label: "Environment", options: ["sandbox", "production"] },
+  ],
+};
+
+function GatewaysSection() {
+  const toast = useToast();
+  const confirm = useConfirm();
+  const [view, setView] = useState<AdminGatewaysView | null>(null);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const apply = useCallback((v: AdminGatewaysView) => {
+    setView(v);
+    const next: Record<string, string> = {};
+    for (const g of v.gateways) {
+      for (const f of GATEWAY_FIELDS[g.name] ?? []) {
+        if (!f.secret) next[f.key] = String(g.fields[f.key] ?? "");
+        else next[f.key] = "";
+      }
+    }
+    setValues(next);
+  }, []);
+
+  useEffect(() => {
+    adminGateways().then(apply)
+      .catch((e) => setError(e instanceof ApiError ? e.message : "Could not load gateway settings."));
+  }, [apply]);
+
+  return (
+    <section className="card" style={{ marginTop: "1.25rem" }}>
+      <h2>Payment gateways</h2>
+      <p className="small muted">
+        Configure merchant credentials here — panel settings override server env per field and apply
+        immediately (no restart). Secrets are stored encrypted and never shown again; leave a secret
+        blank to keep the saved one.
+      </p>
+      {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
+      {view === null ? <SkeletonRows /> : (
+        <form onSubmit={async (e) => {
+          e.preventDefault();
+          if (busy) return; setBusy(true); setError(null);
+          try {
+            apply(await adminUpdateGateways(values));
+            toast("Gateway settings saved.");
+          } catch (err) {
+            setError(err instanceof ApiError ? err.message : "Save failed.");
+          } finally { setBusy(false); }
+        }}>
+          {view.gateways.map((g) => (
+            <fieldset key={g.name} style={{ border: "1px solid var(--border)", borderRadius: 8, margin: "0 0 1rem", padding: "0.75rem 1rem" }}>
+              <legend style={{ padding: "0 0.4rem" }}>
+                <strong style={{ textTransform: "capitalize" }}>{g.name}</strong>{" "}
+                <span className={g.configured ? "badge badge-online" : "badge badge-muted"}>
+                  {g.configured ? "configured" : "not configured"}
+                </span>{" "}
+                <span className="small muted">{g.currency} · source: {g.source === "db" ? "panel" : g.source}</span>
+              </legend>
+              {(GATEWAY_FIELDS[g.name] ?? []).map((f) => (
+                <p key={f.key}><label>{f.label}<br />
+                  {f.options ? (
+                    <select value={values[f.key] || "sandbox"}
+                      onChange={(e) => setValues({ ...values, [f.key]: e.target.value })}>
+                      {f.options.map((o) => <option key={o} value={o}>{o}</option>)}
+                    </select>
+                  ) : f.textarea ? (
+                    <textarea rows={4} value={values[f.key] ?? ""} autoComplete="off"
+                      placeholder={g.fields[f.key + "_set"] ? "•••••• (saved — blank keeps it)" : "-----BEGIN ...-----"}
+                      onChange={(e) => setValues({ ...values, [f.key]: e.target.value })}
+                      style={{ width: "100%" }} />
+                  ) : (
+                    <input type={f.secret ? "password" : "text"} value={values[f.key] ?? ""}
+                      autoComplete={f.secret ? "new-password" : "off"}
+                      placeholder={f.secret && g.fields[f.key + "_set"] ? "•••••• (saved — blank keeps it)" : ""}
+                      onChange={(e) => setValues({ ...values, [f.key]: e.target.value })}
+                      style={{ width: "100%" }} />
+                  )}
+                </label></p>
+              ))}
+            </fieldset>
+          ))}
+          <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>Save gateway settings</button>{" "}
+          {view.has_panel ? (
+            <button type="button" className="btn btn-danger btn-sm" disabled={busy} onClick={async () => {
+              if (!(await confirm({ title: "Remove gateway settings?", danger: true, confirmLabel: "Remove",
+                message: "All panel gateway credentials will be deleted; server env (if any) takes over." }))) return;
+              setBusy(true); setError(null);
+              try { apply(await adminClearGateways()); toast("Panel gateway settings removed."); }
+              catch (err) { setError(err instanceof ApiError ? err.message : "Clear failed."); }
+              finally { setBusy(false); }
+            }}>Remove panel settings</button>
+          ) : null}
+          <h3>Webhook URLs (register these)</h3>
+          <dl className="kv-grid">
+            {Object.entries(view.webhook_urls).map(([k, v]) => (
+              <span key={k} style={{ display: "contents" }}>
+                <dt className="mono">{k}</dt><dd className="mono small">{v}</dd>
+              </span>
+            ))}
+          </dl>
+          <p className="small muted">Setup steps: docs/PHASE4.md in the repo.</p>
+        </form>
+      )}
+    </section>
+  );
+}
+
 export default function AdminSettingsPage() {
   const toast = useToast();
   const [settings, setSettings] = useState<Record<string, any> | null>(null);
@@ -190,7 +331,7 @@ export default function AdminSettingsPage() {
   return (
     <>
       <div className="page-head"><h1>System Settings</h1>
-        <p>Email (SMTP) is editable below; gateway credentials live in server env (masked here); banner/site name are editable.</p></div>
+        <p>SMTP and payment gateways are configurable below (panel settings override env); banner/site name are editable.</p></div>
       {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
       {notice ? <div className="alert alert-success" role="status">{notice}</div> : null}
       <section className="card"><h2>Panel</h2>
@@ -208,6 +349,7 @@ export default function AdminSettingsPage() {
         </form>
       </section>
       <SMTPSection />
+      <GatewaysSection />
       {settings === null ? <section className="card" style={{ marginTop: "1.25rem" }}><SkeletonRows /></section> : (
         <>
         <section className="card" style={{ marginTop: "1.25rem" }}>
@@ -221,33 +363,6 @@ export default function AdminSettingsPage() {
             <dt>SMTP</dt><dd><span className={settings.system?.smtp_configured ? "badge badge-online" : "badge badge-error"}>{settings.system?.smtp_configured ? "configured" : "not configured"}</span></dd>
             <dt>Latest agent</dt><dd className="mono">{settings.system?.agent_latest_version || "not set (AGENT_LATEST_VERSION)"}</dd>
           </dl>
-        </section>
-        <section className="card" style={{ marginTop: "1.25rem" }}>
-          <h2>Payment gateways (env-configured)</h2>
-          <div className="table-wrap"><table>
-            <thead><tr><th>Gateway</th><th>Currency</th><th>Status</th></tr></thead>
-            <tbody>{(settings.gateways ?? []).map((g: any) => (
-              <tr key={g.name}><td>{g.name}</td><td>{g.currency || "BDT/USD"}</td>
-                <td><span className={g.configured ? "badge badge-online" : "badge badge-muted"}>{g.configured ? "configured" : "not configured"}</span></td></tr>
-            ))}</tbody>
-          </table></div>
-          <h3>Masked credentials</h3>
-          <dl className="kv-grid">
-            {Object.entries(settings.gateway_config_masked ?? {}).map(([k, v]) => (
-              <span key={k} style={{ display: "contents" }}>
-                <dt className="mono">{k}</dt><dd className="mono">{String(v) || "—"}</dd>
-              </span>
-            ))}
-          </dl>
-          <h3>Webhook URLs (register these)</h3>
-          <dl className="kv-grid">
-            {Object.entries(settings.webhook_urls ?? {}).map(([k, v]) => (
-              <span key={k} style={{ display: "contents" }}>
-                <dt className="mono">{k}</dt><dd className="mono small">{String(v)}</dd>
-              </span>
-            ))}
-          </dl>
-          <p className="small muted">Setup steps: docs/PHASE4.md in the repo.</p>
         </section>
         </>
       )}

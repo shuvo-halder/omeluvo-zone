@@ -155,7 +155,7 @@ func (s *Server) handleBilling(w http.ResponseWriter, r *http.Request) {
 			"nodes": s.store.CountNodesByOwner(user.ID), "node_limit": plan.NodeLimit,
 			"servers": s.store.CountServersByOwner(user.ID), "server_limit": plan.ServerLimit,
 		},
-		"gateways":         s.gateways.Statuses(),
+		"gateways":         s.gatewayRegistry().Statuses(),
 		"invoices":         invOut,
 		"payments":         payOut,
 		"suspended":        user.Suspended(),
@@ -189,7 +189,7 @@ func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "validation_error", "Free plan needs no checkout. Use downgrade to schedule it.")
 		return
 	}
-	gw, found := s.gateways.Get(strings.ToLower(strings.TrimSpace(req.Gateway)))
+	gw, found := s.gatewayRegistry().Get(strings.ToLower(strings.TrimSpace(req.Gateway)))
 	if !found {
 		writeError(w, http.StatusBadRequest, "validation_error", "Unknown payment gateway.")
 		return
@@ -400,7 +400,7 @@ func (s *Server) handleMockComplete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	gw, _ := s.gateways.Get("mock")
+	gw, _ := s.gatewayRegistry().Get("mock")
 	if gw == nil || !gw.Configured() {
 		writeError(w, http.StatusServiceUnavailable, "gateway_not_configured", "Mock gateway is disabled.")
 		return
@@ -450,7 +450,7 @@ func (s *Server) gatewayCallback(w http.ResponseWriter, r *http.Request, gateway
 	if !ok {
 		return
 	}
-	gw, ok := s.gateways.Get(gateway)
+	gw, ok := s.gatewayRegistry().Get(gateway)
 	if !ok || !gw.Configured() {
 		return
 	}
@@ -473,7 +473,7 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := billing.VerifyWebhookSignature(body, r.Header.Get("Stripe-Signature"),
-		s.cfg.StripeWebhookSecret, time.Now()); err != nil {
+		s.effectiveGatewayConfig().StripeWebhookSecret, time.Now()); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_signature", "Webhook signature verification failed.")
 		return
 	}
@@ -992,7 +992,7 @@ func (s *Server) handleLemonSqueezyWebhook(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := billing.VerifyLemonSqueezySignature(body, r.Header.Get("X-Signature"),
-		s.cfg.LemonSqueezyWebhookSecret); err != nil {
+		s.effectiveGatewayConfig().LemonSqueezyWebhookSecret); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_signature", "Webhook signature verification failed.")
 		return
 	}
@@ -1077,7 +1077,7 @@ func (s *Server) handlePaddleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := billing.VerifyPaddleSignature(body, r.Header.Get("Paddle-Signature"),
-		s.cfg.PaddleWebhookSecret, time.Now()); err != nil {
+		s.effectiveGatewayConfig().PaddleWebhookSecret, time.Now()); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_signature", "Webhook signature verification failed.")
 		return
 	}

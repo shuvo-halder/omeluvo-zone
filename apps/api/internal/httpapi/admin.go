@@ -115,7 +115,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		"mrr_minor": mrr, "active_subscriptions": activeSubs,
 		"open_invoices": openInvoices, "open_invoice_amount_minor": openAmount,
 		"suspended_users": suspended, "open_tickets": openTickets,
-		"gateways": s.gateways.Statuses(),
+		"gateways": s.gatewayRegistry().Statuses(),
 	})
 }
 
@@ -127,6 +127,7 @@ func adminUserJSON(s *Server, u store.User) map[string]any {
 		"plan_slug": u.PlanSlug, "suspended": u.Suspended(),
 		"suspension_reason": u.SuspensionReason,
 		"created_at":        u.CreatedAt.UTC().Format(time.RFC3339),
+		"email_verified":    u.EmailVerifiedAt != nil,
 		"vps_count":         s.store.CountNodesByOwner(u.ID),
 		"app_count":         s.store.CountServersByOwner(u.ID),
 	}
@@ -666,7 +667,7 @@ func (s *Server) handleAdminRefundRecord(w http.ResponseWriter, r *http.Request)
 	manualReason := "gateway has no refund API in this integration; refund the customer outside the panel"
 	var refunder billing.Refunder
 	if !req.Manual {
-		if gw, found := s.gateways.Get(payment.Gateway); found {
+		if gw, found := s.gatewayRegistry().Get(payment.Gateway); found {
 			if rf, isRefunder := gw.(billing.Refunder); isRefunder && gw.Configured() {
 				refunder = rf
 			}
@@ -992,6 +993,7 @@ func (s *Server) adminSettingsView() map[string]any {
 	if siteName == "" {
 		siteName = "Omeluvo Zone"
 	}
+	eff := s.effectiveGatewayConfig()
 	return map[string]any{
 		"site_name":           siteName,
 		"announcement_banner": banner,
@@ -1002,17 +1004,19 @@ func (s *Server) adminSettingsView() map[string]any {
 			"mtls_issuance": s.ca != nil, "smtp_configured": s.smtpConfigured(),
 			"agent_latest_version": s.cfg.AgentLatestVersion,
 		},
-		"gateways":            s.gateways.Statuses(),
+		"gateways":            s.gatewayRegistry().Statuses(),
 		"gateway_config_masked": map[string]any{
-			"stripe_secret_key":       maskSecret(s.cfg.StripeSecretKey),
-			"stripe_webhook_secret":   maskSecret(s.cfg.StripeWebhookSecret),
-			"bkash_app_key":           maskSecret(s.cfg.BkashAppKey),
-			"bkash_username":          maskSecret(s.cfg.BkashUsername),
-			"nagad_merchant_id":       maskSecret(s.cfg.NagadMerchantID),
+			"stripe_secret_key":       maskSecret(eff.StripeSecretKey),
+			"stripe_webhook_secret":   maskSecret(eff.StripeWebhookSecret),
+			"bkash_app_key":           maskSecret(eff.BkashAppKey),
+			"bkash_username":          maskSecret(eff.BkashUsername),
+			"nagad_merchant_id":       maskSecret(eff.NagadMerchantID),
 			"manual_instructions_set": s.cfg.ManualPaymentInstructions != "",
 		},
 		"webhook_urls": map[string]any{
 			"stripe":         s.cfg.APIPublicURL + "/api/v1/webhooks/stripe",
+			"lemonsqueezy":   s.cfg.APIPublicURL + "/api/v1/webhooks/lemonsqueezy",
+			"paddle":         s.cfg.APIPublicURL + "/api/v1/webhooks/paddle",
 			"bkash_callback": s.cfg.APIPublicURL + "/api/v1/billing/bkash/callback",
 			"nagad_callback": s.cfg.APIPublicURL + "/api/v1/billing/nagad/callback",
 		},
