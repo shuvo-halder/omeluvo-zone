@@ -612,6 +612,9 @@ func resolvePlaceholders(value string, srv store.Server, domain string) string {
 	for k, v := range srv.Env {
 		out = strings.ReplaceAll(out, "${ENV:"+k+"}", v)
 	}
+	if domain == "" {
+		domain = "localhost" // templates like Ghost reject an empty url host
+	}
 	out = strings.ReplaceAll(out, "${DOMAIN}", domain)
 	out = strings.ReplaceAll(out, "${APP_NAME}", srv.Name)
 	return out
