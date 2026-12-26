@@ -16,6 +16,7 @@ export default function AdminAnnouncementsPage() {
   const [kind, setKind] = useState("announcement");
   const [status, setStatus] = useState("investigating");
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const load = useCallback(async () => {
     try { setList((await adminAnnouncements()).announcements); }
     catch (e) { setError(e instanceof ApiError ? e.message : "Could not load announcements."); }
@@ -28,13 +29,15 @@ export default function AdminAnnouncementsPage() {
       <section className="card"><h2>New announcement</h2>
         <form onSubmit={async (e) => {
           e.preventDefault();
+          if (busy) return; setBusy(true);
           try {
             await adminCreateAnnouncement({ title, body, active: true, kind, status: kind === "announcement" ? "" : status });
             setTitle(""); setBody(""); await load(); toast("Announcement published.");
           } catch (err) { setError(err instanceof ApiError ? err.message : "Create failed."); }
+          finally { setBusy(false); }
         }}>
           <p><input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Title" required style={{ width: "100%" }} /></p>
-          <p><textarea value={body} onChange={(e) => setBody(e.target.value)} placeholder="Body" rows={3} style={{ width: "100%" }} /></p>
+          <p><textarea value={body} onChange={(e) => setBody(e.target.value)} placeholder="Body" required rows={3} style={{ width: "100%" }} /></p>
           <p style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap" }}>
             <label>Kind{" "}
               <select value={kind} onChange={(e) => setKind(e.target.value)}>
@@ -54,7 +57,7 @@ export default function AdminAnnouncementsPage() {
               </label>
             ) : null}
           </p>
-          <button type="submit" className="btn btn-primary btn-sm">Publish</button>
+          <button type="submit" disabled={busy} className="btn btn-primary btn-sm">Publish</button>
         </form>
         {title || body ? (
           <div style={{ marginTop: "1rem" }}>
