@@ -1,17 +1,20 @@
 "use client";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  ApiError, adminSetUserPlan, adminSuspendUser, adminUnsuspendUser,
+  ApiError, adminDeleteUser, adminRevokeUserSessions, adminSetUserPlan,
+  adminSetUserRole, adminSuspendUser, adminUnsuspendUser, adminVerifyUserEmail,
   adminUserDetail, adminUserResetLink, adminUsers, formatDateTime, formatMoney,
   type AdminUser,
 } from "@/lib/api";
 import { EmptyState, SkeletonRows, StatusBadge, useConfirm, useToast } from "@/components/ui";
+import { useAuth } from "@/lib/auth-context";
 
 type Detail = Awaited<ReturnType<typeof adminUserDetail>>;
 
 export default function AdminUsersPage() {
   const toast = useToast();
   const confirm = useConfirm();
+  const { user: me } = useAuth();
   const [list, setList] = useState<AdminUser[] | null>(null);
   const [detail, setDetail] = useState<Detail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -102,6 +105,9 @@ export default function AdminUsersPage() {
               <dt>Status</dt><dd><StatusBadge status={detail.user.suspended ? "suspended" : "active"} />
                 {detail.user.suspension_reason ? ` — ${detail.user.suspension_reason}` : ""}</dd>
               <dt>Joined</dt><dd>{formatDateTime(detail.user.created_at)}</dd>
+              <dt>Email verified</dt><dd>{detail.user.email_verified
+                ? <span className="badge badge-online">verified</span>
+                : <span className="badge badge-error">not verified</span>}</dd>
               {detail.user.subscription ? (<>
                 <dt>Subscription</dt><dd>{detail.user.subscription.plan_slug} · {detail.user.subscription.status}
                   {detail.user.subscription.current_period_end ? ` · until ${formatDateTime(detail.user.subscription.current_period_end)}` : ""}</dd>
@@ -135,6 +141,42 @@ export default function AdminUsersPage() {
                   <span className="muted"> · {formatDateTime(a.created_at)}</span></li>
               ))}</ul>)}
 
+            <h3>Superadmin controls</h3>
+            <p style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+              {!detail.user.email_verified ? (
+                <button type="button" className="btn btn-ghost btn-sm" onClick={async () => {
+                  await act(() => adminVerifyUserEmail(detail.user.id), "Email marked verified.");
+                  await openDetail(detail.user);
+                }}>Verify email</button>
+              ) : null}
+              {detail.user.id !== me?.id ? (
+                <button type="button" className="btn btn-ghost btn-sm" onClick={async () => {
+                  const next = detail.user.role === "admin" ? "customer" : "admin";
+                  if (!(await confirm({ title: next === "admin" ? "Promote to admin?" : "Demote to customer?",
+                    danger: next === "admin", confirmLabel: next === "admin" ? "Promote" : "Demote",
+                    message: next === "admin"
+                      ? `${detail.user.email} will get full superadmin control.`
+                      : `${detail.user.email} will lose admin access.` }))) return;
+                  await act(() => adminSetUserRole(detail.user.id, next), `Role changed to ${next}.`);
+                  await openDetail(detail.user);
+                }}>{detail.user.role === "admin" ? "Demote to customer" : "Promote to admin"}</button>
+              ) : null}
+              <button type="button" className="btn btn-ghost btn-sm" onClick={async () => {
+                if (!(await confirm({ title: "Revoke all sessions?", danger: true, confirmLabel: "Force logout",
+                  message: `${detail.user.email} will be logged out everywhere immediately.` }))) return;
+                await act(() => adminRevokeUserSessions(detail.user.id), "All sessions revoked.");
+              }}>Force logout (revoke sessions)</button>
+              {detail.user.id !== me?.id ? (
+                <button type="button" className="btn btn-danger btn-sm" onClick={async () => {
+                  if (!(await confirm({ title: "Delete user?", danger: true, confirmLabel: "Delete user",
+                    message: `${detail.user.email} and their account data will be permanently deleted. Refused while they own VPS/apps.` }))) return;
+                  try {
+                    await adminDeleteUser(detail.user.id);
+                    toast("User deleted."); setDetail(null); await load();
+                  } catch (e) { toast(e instanceof ApiError ? e.message : "Delete failed.", "error"); }
+                }}>Delete user</button>
+              ) : null}
+            </p>
             {detail.user.role !== "admin" ? (
               <>
                 <h3>Support actions</h3>

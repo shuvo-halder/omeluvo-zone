@@ -367,6 +367,7 @@ export interface AdminUser {
   plan_slug: string;
   suspended?: boolean;
   suspension_reason?: string;
+  email_verified?: boolean;
   vps_count?: number;
   app_count?: number;
   subscription?: Subscription;
@@ -1045,6 +1046,70 @@ export function adminUnsuspendUser(id: string): Promise<{ user: AdminUser }> {
 
 export function adminUserResetLink(id: string): Promise<{ reset_link: string; expires_at: string }> {
   return apiFetch(`/api/v1/admin/users/${id}/reset-link`, { method: "POST", body: {} });
+}
+
+export function adminVerifyUserEmail(id: string): Promise<{ user: AdminUser }> {
+  return apiFetch(`/api/v1/admin/users/${id}/verify-email`, { method: "POST", body: {} });
+}
+
+export function adminSetUserRole(id: string, role: string): Promise<{ user: AdminUser }> {
+  return apiFetch(`/api/v1/admin/users/${id}/role`, { method: "POST", body: { role } });
+}
+
+export function adminRevokeUserSessions(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/v1/admin/users/${id}/revoke-sessions`, { method: "POST", body: {} });
+}
+
+export function adminDeleteUser(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/v1/admin/users/${id}`, { method: "DELETE" });
+}
+
+export function adminAppPower(id: string, action: string): Promise<{ ok: boolean; status: string }> {
+  return apiFetch(`/api/v1/admin/apps/${id}/power`, { method: "POST", body: { action } });
+}
+
+export function adminDeleteApp(id: string): Promise<{ ok: boolean; agent_notified: boolean }> {
+  return apiFetch(`/api/v1/admin/apps/${id}`, { method: "DELETE" });
+}
+
+export function adminDeleteNode(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/v1/admin/nodes/${id}`, { method: "DELETE" });
+}
+
+/** Superadmin console socket URL for any customer node. */
+export async function adminHostTerminalSocketUrl(nodeId: string): Promise<string> {
+  const base = API_BASE_URL.replace(/^http/, "ws");
+  const r = await apiFetch<{ ticket: string }>(
+    `/api/v1/admin/nodes/${encodeURIComponent(nodeId)}/terminal-ticket`,
+    { method: "POST", body: {} },
+  );
+  return `${base}/api/v1/admin/nodes/${encodeURIComponent(nodeId)}/host/terminal?ticket=${encodeURIComponent(r.ticket)}`;
+}
+
+export interface AdminGateway {
+  name: string;
+  currency: string;
+  configured: boolean;
+  source: "db" | "env" | "none";
+  fields: Record<string, string | boolean>;
+}
+
+export interface AdminGatewaysView {
+  gateways: AdminGateway[];
+  has_panel: boolean;
+  webhook_urls: Record<string, string>;
+}
+
+export function adminGateways(): Promise<AdminGatewaysView> {
+  return apiFetch("/api/v1/admin/gateways");
+}
+
+export function adminUpdateGateways(fields: Record<string, string>): Promise<AdminGatewaysView> {
+  return apiFetch("/api/v1/admin/gateways", { method: "PUT", body: { fields } });
+}
+
+export function adminClearGateways(): Promise<AdminGatewaysView> {
+  return apiFetch("/api/v1/admin/gateways", { method: "DELETE" });
 }
 
 export function adminWebhooks(): Promise<{ webhooks: Array<Record<string, any>> }> {

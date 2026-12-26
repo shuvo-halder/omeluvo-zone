@@ -39,6 +39,9 @@ const (
 	wsPurposeConsole      = "console"
 	wsPurposeTerminal     = "terminal"
 	wsPurposeHostTerminal = "host-terminal" // server_id field carries the node ID
+	// Superadmin console on any node (admin route only; a customer
+	// host-terminal ticket can never open the admin socket).
+	wsPurposeAdminHostTerminal = "admin-host-terminal"
 )
 
 type wsTicket struct {
@@ -235,6 +238,30 @@ func (s *Server) authenticateBrowserWS(w http.ResponseWriter, r *http.Request, p
 		return store.User{}, false
 	}
 	return user, true
+}
+
+// storeWSTicket creates + stores a single-use ticket, returning raw.
+func (s *Server) storeWSTicket(userID, purpose, serverID string) (string, error) {
+	raw, err := auth.GenerateToken()
+	if err != nil {
+		return "", err
+	}
+	now := time.Now().UTC()
+	s.wsTicketsMu.Lock()
+	if s.wsTickets == nil {
+		s.wsTickets = map[string]wsTicket{}
+	}
+	for hash, t := range s.wsTickets {
+		if !now.Before(t.expiresAt) {
+			delete(s.wsTickets, hash)
+		}
+	}
+	s.wsTickets[auth.HashToken(raw)] = wsTicket{
+		userID: userID, purpose: purpose, serverID: serverID,
+		expiresAt: now.Add(wsTicketTTL),
+	}
+	s.wsTicketsMu.Unlock()
+	return raw, nil
 }
 
 // issueHostTerminalTicket binds a ticket to (user, host-terminal, node)

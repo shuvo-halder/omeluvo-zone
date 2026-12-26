@@ -296,8 +296,23 @@ func (s *Server) handleHostSSHKeyRemove(w http.ResponseWriter, r *http.Request) 
 // Output routes back through hub.termSubs by session ID, same as the
 // container terminal. 30-minute session cap, audited start/stop.
 func (s *Server) handleHostTerminalWS(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.authenticateBrowserWS(w, r, wsPurposeHostTerminal, r.PathValue("id"))
+	s.hostTerminalWS(w, r, false)
+}
+
+// hostTerminalWS serves the VPS PTY socket. admin=true is the
+// superadmin console: platform-admin role required, owner/host-tools
+// gates bypassed, audit detail flagged "admin".
+func (s *Server) hostTerminalWS(w http.ResponseWriter, r *http.Request, admin bool) {
+	purpose := wsPurposeHostTerminal
+	if admin {
+		purpose = wsPurposeAdminHostTerminal
+	}
+	user, ok := s.authenticateBrowserWS(w, r, purpose, r.PathValue("id"))
 	if !ok {
+		return
+	}
+	if admin && user.Role != store.RoleAdmin {
+		writeError(w, http.StatusForbidden, "forbidden", "Admin access required.")
 		return
 	}
 	node, ok := s.store.NodeByID(r.PathValue("id"))
@@ -305,18 +320,20 @@ func (s *Server) handleHostTerminalWS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "VPS not found.")
 		return
 	}
-	role, related := s.teamRole(user, node.OwnerID)
-	if !related {
-		writeError(w, http.StatusNotFound, "not_found", "VPS not found.")
-		return
-	}
-	if !requireRole(w, role, store.TeamRoleAdmin) {
-		return
-	}
-	if !node.HostToolsEnabled {
-		writeError(w, http.StatusForbidden, "host_tools_disabled",
-			"Host tools are not enabled for this VPS. The owner can enable them on the VPS page.")
-		return
+	if !admin {
+		role, related := s.teamRole(user, node.OwnerID)
+		if !related {
+			writeError(w, http.StatusNotFound, "not_found", "VPS not found.")
+			return
+		}
+		if !requireRole(w, role, store.TeamRoleAdmin) {
+			return
+		}
+		if !node.HostToolsEnabled {
+			writeError(w, http.StatusForbidden, "host_tools_disabled",
+				"Host tools are not enabled for this VPS. The owner can enable them on the VPS page.")
+			return
+		}
 	}
 	if !s.hub.AgentOnline(node.ID) {
 		writeError(w, http.StatusServiceUnavailable, "agent_offline", "The VPS agent is offline.")
@@ -339,7 +356,7 @@ func (s *Server) handleHostTerminalWS(w http.ResponseWriter, r *http.Request) {
 		raw, _ := json.Marshal(map[string]any{"session_id": sessionID})
 		s.hub.SendCommand(node.ID, AgentCommand{Action: "host_terminal_close", Payload: raw})
 		_ = ws.Close()
-		s.audit(user.ID, "host.console.stop", node.ID)
+		s.audit(user.ID, "host.console.stop", node.ID+adminFlag(admin))
 	}()
 
 	raw, _ := json.Marshal(map[string]any{"session_id": sessionID, "cols": 120, "rows": 32})
@@ -351,7 +368,7 @@ func (s *Server) handleHostTerminalWS(w http.ResponseWriter, r *http.Request) {
 			Error: "could not start VPS console: " + msg.Error})
 		return
 	}
-	s.audit(user.ID, "host.console.start", node.ID)
+	s.audit(user.ID, "host.console.start", node.ID+adminFlag(admin))
 	sub.send(AgentMessage{Type: "event", Event: "terminal_ready", SessionID: sessionID})
 
 	ws.SetReadLimit(1 << 20)
@@ -381,4 +398,11 @@ func (s *Server) handleHostTerminalWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+func adminFlag(admin bool) string {
+	if admin {
+		return " admin"
+	}
+	return ""
 }

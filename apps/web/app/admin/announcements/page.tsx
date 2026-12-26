@@ -17,6 +17,12 @@ export default function AdminAnnouncementsPage() {
   const [status, setStatus] = useState("investigating");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState<Announcement | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editBody, setEditBody] = useState("");
+  const [editKind, setEditKind] = useState("announcement");
+  const [editStatus, setEditStatus] = useState("investigating");
+  const [editActive, setEditActive] = useState(true);
   const load = useCallback(async () => {
     try { setList((await adminAnnouncements()).announcements); }
     catch (e) { setError(e instanceof ApiError ? e.message : "Could not load announcements."); }
@@ -69,6 +75,50 @@ export default function AdminAnnouncementsPage() {
           </div>
         ) : null}
       </section>
+      {editing ? (
+        <section className="card" style={{ marginTop: "1.25rem" }}>
+          <h2>Edit announcement</h2>
+          <form onSubmit={async (e) => {
+            e.preventDefault();
+            if (busy) return; setBusy(true);
+            try {
+              await adminUpdateAnnouncement(editing.id, {
+                title: editTitle, body: editBody, kind: editKind,
+                status: editKind === "announcement" ? "" : editStatus, active: editActive,
+              });
+              setEditing(null); await load(); toast("Announcement updated.");
+            } catch (err) { setError(err instanceof ApiError ? err.message : "Update failed."); }
+            finally { setBusy(false); }
+          }}>
+            <p><input value={editTitle} onChange={(e) => setEditTitle(e.target.value)} placeholder="Title" required style={{ width: "100%" }} /></p>
+            <p><textarea value={editBody} onChange={(e) => setEditBody(e.target.value)} placeholder="Body" required rows={3} style={{ width: "100%" }} /></p>
+            <p style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap", alignItems: "center" }}>
+              <label>Kind{" "}
+                <select value={editKind} onChange={(e) => setEditKind(e.target.value)}>
+                  <option value="announcement">Announcement</option>
+                  <option value="incident">Incident (status page)</option>
+                  <option value="maintenance">Maintenance (status page)</option>
+                </select>
+              </label>
+              {editKind !== "announcement" ? (
+                <label>Status{" "}
+                  <select value={editStatus} onChange={(e) => setEditStatus(e.target.value)}>
+                    <option value="investigating">Investigating</option>
+                    <option value="identified">Identified</option>
+                    <option value="monitoring">Monitoring</option>
+                    <option value="resolved">Resolved</option>
+                  </select>
+                </label>
+              ) : null}
+              <label>
+                <input type="checkbox" checked={editActive} onChange={(e) => setEditActive(e.target.checked)} /> Active
+              </label>
+            </p>
+            <button type="submit" disabled={busy} className="btn btn-primary btn-sm">Save changes</button>{" "}
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditing(null)}>Cancel</button>
+          </form>
+        </section>
+      ) : null}
       <section className="card" style={{ marginTop: "1.25rem" }}>
         {list === null ? <SkeletonRows />
           : list.length === 0 ? <EmptyState title="No announcements" body="Publish one above; incidents also appear on the public status page." />
@@ -92,6 +142,11 @@ export default function AdminAnnouncementsPage() {
                       <option value="resolved">Resolved</option>
                     </select>
                   ) : null}{" "}
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => {
+                    setEditing(a); setEditTitle(a.title); setEditBody(a.body);
+                    setEditKind(a.kind ?? "announcement"); setEditStatus(a.status ?? "investigating");
+                    setEditActive(a.active);
+                  }}>Edit</button>{" "}
                   <button type="button" className="btn btn-ghost btn-sm" onClick={async () => {
                     await adminUpdateAnnouncement(a.id, { title: a.title, body: a.body, active: !a.active });
                     await load();
