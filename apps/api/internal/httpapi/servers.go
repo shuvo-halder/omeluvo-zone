@@ -382,10 +382,9 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 	port := 0
 	publicPort := req.PublicPort
 	if !isDatabase || publicPort {
+		// Databases also get a 20000+ host port: the native port (3306…)
+		// often collides with a host-installed database.
 		preferred := 20000
-		if isDatabase {
-			preferred = containerPort
-		}
 		allocated, ok := allocatePort(s.store.UsedPortsByNode(node.ID), preferred)
 		if !ok {
 			writeError(w, http.StatusConflict, "no_allocation", "No free port available on this VPS.")

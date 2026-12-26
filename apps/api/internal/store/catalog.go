@@ -161,13 +161,25 @@ func SeedTemplates() []Template {
 		},
 		{
 			ID: GhostTemplateID, Slug: "ghost", Name: "Ghost",
-			Description: "Ghost publishing platform (SQLite storage). Attach a domain for HTTPS.",
-			Category:    CategoryWebsite, Active: true, NeedsDomain: true, DefaultMemoryMB: 512,
+			Description: "Ghost publishing platform with its own MySQL database. Attach a domain for HTTPS.",
+			Category:    CategoryWebsite, Active: true, NeedsDomain: true, DefaultMemoryMB: 1024,
 			DockerImage: "ghost:latest", DefaultPort: 2368,
+			Variables: []TemplateVariable{secretVar("db_password", "Database password"), secretVar("db_root_password", "Database root password")},
 			Stack: StackDefinition{Services: []ServiceDef{
-				{Name: "ghost", Image: "ghost:latest", Main: true, ContainerPort: 2368,
+				{Name: "db", Image: "mysql:8", ContainerPort: 3306,
+					Volumes: []VolumeDef{{Name: "db-data", Mount: "/var/lib/mysql"}},
+					Env: map[string]string{
+						"MYSQL_DATABASE": "ghost", "MYSQL_USER": "ghost",
+						"MYSQL_PASSWORD": "${SECRET:db_password}", "MYSQL_ROOT_PASSWORD": "${SECRET:db_root_password}",
+					}},
+				{Name: "ghost", Image: "ghost:latest", Main: true, ContainerPort: 2368, DependsOn: []string{"db"},
 					Volumes: []VolumeDef{{Name: "ghost-content", Mount: "/var/lib/ghost/content"}},
-					Env:     map[string]string{"url": "https://${DOMAIN}"}},
+					Env: map[string]string{
+						"url": "https://${DOMAIN}",
+						"database__client": "mysql", "database__connection__host": "db",
+						"database__connection__user": "ghost", "database__connection__password": "${SECRET:db_password}",
+						"database__connection__database": "ghost",
+					}},
 			}},
 		},
 		{
