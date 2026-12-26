@@ -18,6 +18,7 @@ export default function SupportPage() {
   const [reply, setReply] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
   const [statusFilter, setStatusFilter] = useState<"all" | "open" | "closed">("all");
   const toast = useToast();
 
@@ -41,14 +42,16 @@ export default function SupportPage() {
         <h2>{t("support.newTicket")}</h2>
         <form onSubmit={async (e) => {
           e.preventDefault();
+          if (busy) return; setBusy(true);
           try {
             const created = await createTicket(subject, body);
             setSubject(""); setBody(""); setSelected(created.ticket); toast("Ticket opened."); await load();
           } catch (err) { setError(err instanceof ApiError ? err.message : "Could not create ticket."); }
+          finally { setBusy(false); }
         }}>
           <p><input value={subject} onChange={(e) => setSubject(e.target.value)} placeholder={t("support.subject")} required className="input" /></p>
           <p><textarea value={body} onChange={(e) => setBody(e.target.value)} placeholder={t("support.describe")} required rows={4} className="input" /></p>
-          <button type="submit" className="btn btn-primary btn-sm">{t("support.openTicket")}</button>
+          <button type="submit" disabled={busy} className="btn btn-primary btn-sm">{t("support.openTicket")}</button>
         </form>
       </section>
       <section className="card" style={{ marginTop: "1.25rem" }}>
@@ -89,13 +92,15 @@ export default function SupportPage() {
           {selected.status !== "closed" ? (
             <form onSubmit={async (e) => {
               e.preventDefault();
+              if (busy) return; setBusy(true);
               try {
                 setSelected((await replyTicket(selected.id, reply)).ticket);
                 setReply(""); await load();
               } catch (err) { setError(err instanceof ApiError ? err.message : "Reply failed."); }
+              finally { setBusy(false); }
             }}>
               <p><textarea value={reply} onChange={(e) => setReply(e.target.value)} required rows={3} className="input" placeholder={t("support.reply")} /></p>
-              <button type="submit" className="btn btn-primary btn-sm">{t("support.sendReply")}</button>{" "}
+              <button type="submit" disabled={busy} className="btn btn-primary btn-sm">{t("support.sendReply")}</button>{" "}
               <button type="button" className="btn btn-ghost btn-sm" onClick={async () => {
                 setSelected((await closeTicket(selected.id)).ticket); await load();
               }}>{t("support.closeTicket")}</button>

@@ -12,6 +12,7 @@ export default function AdminTicketsPage() {
   const [list, setList] = useState<Ticket[] | null>(null);
   const [selected, setSelected] = useState<Ticket | null>(null);
   const [reply, setReply] = useState("");
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState("open");
@@ -67,14 +68,16 @@ export default function AdminTicketsPage() {
           {selected.status !== "closed" ? (
             <form onSubmit={async (e) => {
               e.preventDefault();
+              if (busy) return; setBusy(true);
               try {
                 setSelected((await adminReplyTicket(selected.id, reply)).ticket);
                 setReply(""); await load(); toast("Reply sent.");
               } catch (err) { toast(err instanceof ApiError ? err.message : "Reply failed.", "error"); }
+              finally { setBusy(false); }
             }}>
               <p><textarea value={reply} onChange={(e) => setReply(e.target.value)} required rows={3}
                 style={{ width: "100%" }} placeholder="Write a reply…" aria-label="Reply" /></p>
-              <button type="submit" className="btn btn-primary btn-sm">Send reply</button>{" "}
+              <button type="submit" disabled={busy} className="btn btn-primary btn-sm">Send reply</button>{" "}
               <button type="button" className="btn btn-danger btn-sm" onClick={async () => {
                 if (!(await confirm({ title: "Close ticket?", danger: true, confirmLabel: "Close ticket",
                   message: `"${selected.subject}" will be marked closed.` }))) return;

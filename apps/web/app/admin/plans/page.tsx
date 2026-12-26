@@ -96,8 +96,8 @@ export default function AdminPlansPage() {
           <p>
             <input name="slug" placeholder="slug" required />{" "}
             <input name="name" placeholder="Name" required />{" "}
-            <input name="node_limit" type="number" placeholder="VPS" required style={{ width: 80 }} />{" "}
-            <input name="server_limit" type="number" placeholder="Apps" required style={{ width: 80 }} />{" "}
+            <input name="node_limit" type="number" min="0" placeholder="VPS" required style={{ width: 80 }} />{" "}
+            <input name="server_limit" type="number" min="0" placeholder="Apps" required style={{ width: 80 }} />{" "}
             <input name="price_usd" type="number" step="0.01" placeholder="USD" required style={{ width: 90 }} />{" "}
             <input name="price_bdt" type="number" step="0.01" placeholder="BDT" required style={{ width: 90 }} />{" "}
             <button type="submit" className="btn btn-primary btn-sm">Create</button>

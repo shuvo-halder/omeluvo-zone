@@ -1369,3 +1369,21 @@ tbody tr:hover td{background:rgba(8,123,255,.06)}
 .shell-customer .input,.shell-customer select.input,.shell-customer textarea.input{background:rgba(3,8,20,.85);border-color:rgba(0,212,255,.3);border-radius:4px;font-family:var(--font-mono)}
 .shell-customer .input:focus{border-color:var(--cyan);box-shadow:0 0 0 2px rgba(0,212,255,.25)}
 .shell-customer .table-wrap{border-color:rgba(0,212,255,.22);border-radius:6px;background:rgba(6,17,38,.6)}
+
+/* Bare form controls inside panels (admin search/filter/inline inputs
+   without .input) — dark terminal style instead of browser white. */
+.shell input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+.shell select,.shell textarea{
+  background:var(--bg-inset);color:var(--text);
+  border:1px solid var(--border-strong);border-radius:var(--radius-sm);
+  padding:.5rem .7rem;font:inherit;outline:none;max-width:100%;
+}
+.shell input:focus,.shell select:focus,.shell textarea:focus{
+  border-color:var(--cyan);box-shadow:0 0 0 3px rgba(0,212,255,.18);
+}
+.shell input::placeholder,.shell textarea::placeholder{color:var(--text-faint)}
+.shell select option{background:#0a1d3d;color:#fff}
+.shell button:disabled{opacity:.55;cursor:not-allowed}
+@media (max-width:640px){
+  .shell input,.shell select,.shell textarea{font-size:16px} /* no iOS zoom */
+}
