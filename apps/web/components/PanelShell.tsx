@@ -34,6 +34,7 @@ export interface NavSection {
 interface PanelShellProps {
   sections: NavSection[];
   requireAdmin?: boolean;
+  variant?: "customer" | "admin";
   children: ReactNode;
 }
 
@@ -61,6 +62,7 @@ export default function PanelShell(props: PanelShellProps) {
 function PanelShellInner({
   sections,
   requireAdmin = false,
+  variant,
   children,
 }: PanelShellProps) {
   const { status, user, plan, signOut } = useAuth();
@@ -106,7 +108,7 @@ function PanelShellInner({
   }
 
   return (
-    <div className="shell">
+    <div className={`shell${(variant ?? (requireAdmin ? "admin" : "customer")) === "customer" ? " shell-customer" : ""}`}>
       <aside className="sidebar">
         <BrandMark />
         <nav className="sidebar-nav" aria-label="Panel">
@@ -128,7 +130,10 @@ function PanelShellInner({
             </div>
           ))}
         </nav>
-        <p className="sidebar-foot mono">zone.omeluvo.online</p>
+        <div className="sidebar-foot mono">
+          <span className="sidebar-ascii" aria-hidden="true">{"┌─[ zone ]─┐\n│ ● online │\n└──────────┘"}</span>
+          zone.omeluvo.online
+        </div>
       </aside>
 
       <div className="shell-main">
