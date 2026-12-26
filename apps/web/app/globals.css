@@ -1320,3 +1320,52 @@ tbody tr:hover td{background:rgba(8,123,255,.06)}
 .kv-grid dt{color:var(--muted,#9db1d4)}
 .kv-grid dd{margin:0;word-break:break-all}
 @media (max-width:640px){.admin-count{margin-left:0}}
+
+/* Customer panel — homepage design family (pixel font, glitch, stars).
+   Admin panel keeps the regular look. Body text stays Inter like the
+   homepage; headings/brand/buttons/nav use Silkscreen. */
+.shell-customer{
+  background:
+    radial-gradient(900px 480px at 85% -10%, rgba(8,123,255,.28), transparent 60%),
+    radial-gradient(700px 420px at -10% 110%, rgba(0,212,255,.16), transparent 60%),
+    #04070f;
+  position:relative;
+}
+.shell-customer::before{
+  content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
+  background-image:
+    radial-gradient(2px 2px at 12% 18%, rgba(255,255,255,.85) 50%, transparent 51%),
+    radial-gradient(2px 2px at 78% 9%, rgba(0,212,255,.8) 50%, transparent 51%),
+    radial-gradient(2px 2px at 34% 64%, rgba(255,255,255,.55) 50%, transparent 51%),
+    radial-gradient(2px 2px at 62% 82%, rgba(255,255,255,.7) 50%, transparent 51%),
+    radial-gradient(2px 2px at 90% 46%, rgba(255,255,255,.5) 50%, transparent 51%),
+    radial-gradient(2px 2px at 5% 88%, rgba(0,212,255,.6) 50%, transparent 51%);
+}
+.shell-customer .sidebar,.shell-customer .shell-main{position:relative;z-index:1}
+.shell-customer .sidebar{background:rgba(6,11,24,.72);backdrop-filter:blur(14px);border-right-color:rgba(0,212,255,.22)}
+.shell-customer .brand{font-family:var(--font-pixel);font-size:1rem;letter-spacing:.01em}
+.shell-customer .brand-mark{font-family:var(--font-pixel);border-radius:4px;box-shadow:4px 4px 0 rgba(0,212,255,.35)}
+.shell-customer .nav-heading{font-family:var(--font-pixel);font-size:.68rem;color:var(--cyan)}
+.shell-customer .nav-link{border-radius:4px}
+.shell-customer .nav-link:hover{background:rgba(8,123,255,.16)}
+.shell-customer .nav-link-active{background:linear-gradient(90deg,rgba(8,123,255,.4),rgba(0,212,255,.14));border-color:rgba(0,212,255,.45);box-shadow:inset 3px 0 0 var(--cyan)}
+.shell-customer .sidebar-ascii{display:none;white-space:pre;font-family:var(--font-mono);font-size:.66rem;line-height:1.35;color:rgba(0,212,255,.75);margin-bottom:.5rem}
+.shell-customer .sidebar-foot .sidebar-ascii{display:block}
+.shell-customer .topbar{background:rgba(6,11,24,.72);backdrop-filter:blur(14px);border-bottom-color:rgba(0,212,255,.22)}
+.shell-customer h1,.shell-customer h2,.shell-customer h3{font-family:var(--font-pixel);font-weight:400;letter-spacing:.01em}
+.shell-customer .page-head h1{font-size:1.5rem;animation:oz-panel-glitch 4.5s infinite}
+@keyframes oz-panel-glitch{
+  0%,91%,100%{text-shadow:none;transform:none}
+  92%{text-shadow:2px 0 rgba(255,60,120,.8),-2px 0 rgba(0,212,255,.8);transform:translateX(1px) skewX(-2deg)}
+  94%{text-shadow:-2px 0 rgba(255,60,120,.8),2px 0 rgba(0,212,255,.8);transform:translateX(-1px)}
+  96%{text-shadow:none;transform:none}
+}
+@media (prefers-reduced-motion: reduce){.shell-customer .page-head h1{animation:none}}
+.shell-customer .card{background:linear-gradient(160deg,rgba(11,33,72,.72),rgba(6,17,38,.78));border-color:rgba(0,212,255,.24);border-radius:6px;box-shadow:0 10px 34px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.05);backdrop-filter:blur(8px)}
+.shell-customer .btn{font-family:var(--font-pixel);font-size:.82rem;border-radius:4px}
+.shell-customer .btn-primary{background:linear-gradient(90deg,var(--blue),var(--cyan));color:#04122b;box-shadow:3px 3px 0 rgba(0,212,255,.35)}
+.shell-customer .btn-primary:hover:not(:disabled){filter:brightness(1.1)}
+.shell-customer .badge{font-family:var(--font-mono);border-radius:3px}
+.shell-customer .input,.shell-customer select.input,.shell-customer textarea.input{background:rgba(3,8,20,.85);border-color:rgba(0,212,255,.3);border-radius:4px;font-family:var(--font-mono)}
+.shell-customer .input:focus{border-color:var(--cyan);box-shadow:0 0 0 2px rgba(0,212,255,.25)}
+.shell-customer .table-wrap{border-color:rgba(0,212,255,.22);border-radius:6px;background:rgba(6,17,38,.6)}
