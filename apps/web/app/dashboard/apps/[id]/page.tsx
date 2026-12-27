@@ -27,6 +27,7 @@ import {
   appStats,
   deleteApp,
   formatDateTime,
+  normalizeDomain,
   removeAppDomain,
   setAppPublicPort,
   updateAppEnv,
@@ -80,6 +81,9 @@ export default function AppDetailPage() {
   const [envDirty, setEnvDirty] = useState(false);
   const socketRef = useRef<WebSocket | null>(null);
   const consoleRef = useRef<HTMLDivElement | null>(null);
+  // Issue #68: only autoscroll when the reader is already at (near)
+  // the bottom, so scrolling up to read history is not yanked away.
+  const consoleAtBottomRef = useRef(true);
 
   const load = useCallback(async () => {
     try {
@@ -170,7 +174,7 @@ export default function AppDetailPage() {
 
   useEffect(() => {
     const el = consoleRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (el && consoleAtBottomRef.current) el.scrollTop = el.scrollHeight;
   }, [lines]);
 
   function fail(err: unknown, fallback: string): void {
@@ -222,7 +226,7 @@ export default function AppDetailPage() {
 
   async function onAttachDomain(event: FormEvent) {
     event.preventDefault();
-    const hostname = newDomain.trim().toLowerCase();
+    const hostname = normalizeDomain(newDomain);
     if (!hostname) return;
     setBusy("domain-add");
     setError(null);
@@ -459,7 +463,17 @@ export default function AppDetailPage() {
 
       <section className="card" aria-label="Live logs">
         <h2>{t("apps.logs")}</h2>
-        <div className="console-box mono" ref={consoleRef} role="log" aria-live="polite">
+        <div
+          className="console-box mono"
+          ref={consoleRef}
+          role="log"
+          aria-live="polite"
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            consoleAtBottomRef.current =
+              el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+          }}
+        >
           {lines.length === 0 ? (
             <span className="muted">Waiting for log output…</span>
           ) : (
@@ -471,14 +485,24 @@ export default function AppDetailPage() {
             className="input mono"
             value={command}
             onChange={(e) => setCommand(e.target.value)}
-            placeholder="Send a command to the container"
+            placeholder={
+              connected
+                ? "Send a command to the container"
+                : "Disconnected — reconnecting, input is disabled"
+            }
             aria-label="Console command"
+            aria-describedby="console-connection-state"
             disabled={!connected}
           />
           <button type="submit" className="btn btn-primary" disabled={!connected || !command.trim()}>
             Send
           </button>
         </form>
+        <p id="console-connection-state" className="small muted" role="status">
+          {connected
+            ? "Console connected."
+            : "Console disconnected — reconnecting automatically. Commands are not queued; input unlocks when the connection is back."}
+        </p>
       </section>
 
       <section className="card" aria-label="Domains">
@@ -534,6 +558,7 @@ export default function AppDetailPage() {
               className="input mono"
               value={newDomain}
               onChange={(event) => setNewDomain(event.target.value)}
+              onBlur={(event) => setNewDomain(normalizeDomain(event.target.value))}
               placeholder="e.g. blog.example.com"
               required
             />

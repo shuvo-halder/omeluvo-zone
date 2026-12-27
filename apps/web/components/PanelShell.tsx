@@ -10,7 +10,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useAuth } from "@/lib/auth-context";
 import { LanguageToggle, useT } from "@/lib/i18n";
 import { PanelUIProvider } from "@/components/ui";
@@ -189,7 +189,12 @@ function CommandPalette({ sections }: { sections: NavSection[] }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [remote, setRemote] = useState<PaletteItem[]>([]);
+  // Issue #68: keyboard navigation state + focus management.
+  const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const pages = useMemo<PaletteItem[]>(
     () =>
@@ -223,13 +228,20 @@ function CommandPalette({ sections }: { sections: NavSection[] }) {
     setRemote(items);
   }, []);
 
+  const close = useCallback((restoreFocus = true) => {
+    setOpen(false);
+    if (restoreFocus) {
+      // Return focus to the trigger so keyboard users keep their place.
+      window.setTimeout(() => triggerRef.current?.focus(), 0);
+    }
+  }, []);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setOpen((prev) => !prev);
       }
-      if (e.key === "Escape") setOpen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -238,6 +250,7 @@ function CommandPalette({ sections }: { sections: NavSection[] }) {
   useEffect(() => {
     if (open) {
       setQuery("");
+      setActiveIndex(0);
       void loadRemote();
       window.setTimeout(() => inputRef.current?.focus(), 30);
     }
@@ -249,53 +262,129 @@ function CommandPalette({ sections }: { sections: NavSection[] }) {
     )
     .slice(0, 12);
 
+  // Keep the active row in range as results shrink/grow while typing.
+  useEffect(() => {
+    setActiveIndex((prev) =>
+      results.length === 0 ? 0 : Math.min(prev, results.length - 1),
+    );
+  }, [results.length]);
+
+  const choose = useCallback(
+    (item: PaletteItem | undefined) => {
+      if (!item) return;
+      close(false);
+      router.push(item.href);
+    },
+    [close, router],
+  );
+
+  /**
+   * Dialog key handling (issue #68): ArrowUp/Down move the active
+   * row (wrapping), Enter opens it, Esc closes, and Tab is trapped
+   * inside the card (input + result buttons cycle).
+   */
+  function onCardKeyDown(e: ReactKeyboardEvent<HTMLDivElement>) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+      return;
+    }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (results.length === 0) return;
+      e.preventDefault();
+      const delta = e.key === "ArrowDown" ? 1 : -1;
+      const next =
+        (activeIndex + delta + results.length) % results.length;
+      setActiveIndex(next);
+      itemRefs.current[next]?.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    if (e.key === "Enter" && document.activeElement === inputRef.current) {
+      e.preventDefault();
+      choose(results[activeIndex]);
+      return;
+    }
+    if (e.key === "Tab" && cardRef.current) {
+      const focusable = Array.from(
+        cardRef.current.querySelectorAll<HTMLElement>(
+          'input, button:not([disabled])',
+        ),
+      );
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const current = document.activeElement as HTMLElement | null;
+      if (e.shiftKey && (current === first || !cardRef.current.contains(current))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (current === last || !cardRef.current.contains(current))) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  }
+
   return (
     <>
       <button
+        ref={triggerRef}
         type="button"
         className="btn btn-ghost btn-sm palette-trigger"
         onClick={() => setOpen(true)}
         aria-label={t("ui.searchHint")}
+        aria-haspopup="dialog"
+        aria-expanded={open}
       >
         <span aria-hidden="true">⌕</span>
         <span className="palette-trigger-text">{t("ui.search")}</span>
         <kbd>Ctrl K</kbd>
       </button>
       {open ? (
-        <div className="modal-backdrop palette-backdrop" role="presentation" onClick={() => setOpen(false)}>
+        <div className="modal-backdrop palette-backdrop" role="presentation" onClick={() => close()}>
           <div
+            ref={cardRef}
             className="palette-card"
             role="dialog"
             aria-modal="true"
             aria-label={t("ui.searchHint")}
             onClick={(e) => e.stopPropagation()}
+            onKeyDown={onCardKeyDown}
           >
             <input
               ref={inputRef}
               className="input palette-input"
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={t("ui.searchHint")}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && results[0]) {
-                  setOpen(false);
-                  router.push(results[0].href);
-                }
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setActiveIndex(0);
               }}
+              placeholder={t("ui.searchHint")}
+              role="combobox"
+              aria-expanded={results.length > 0}
+              aria-controls="palette-results"
+              aria-activedescendant={
+                results.length > 0 ? `palette-item-${activeIndex}` : undefined
+              }
             />
-            <div className="palette-results">
+            <div className="palette-results" id="palette-results" role="listbox">
               {results.length === 0 ? (
                 <p className="muted palette-empty">{t("apps.noMatch")}</p>
               ) : (
-                results.map((item) => (
+                results.map((item, index) => (
                   <button
                     key={`${item.href}-${item.label}`}
-                    type="button"
-                    className="palette-item"
-                    onClick={() => {
-                      setOpen(false);
-                      router.push(item.href);
+                    ref={(el) => {
+                      itemRefs.current[index] = el;
                     }}
+                    id={`palette-item-${index}`}
+                    type="button"
+                    role="option"
+                    aria-selected={index === activeIndex}
+                    className={`palette-item${index === activeIndex ? " palette-item-active" : ""}`}
+                    onMouseEnter={() => setActiveIndex(index)}
+                    onFocus={() => setActiveIndex(index)}
+                    onClick={() => choose(item)}
                   >
                     <span>{item.label}</span>
                     <span className="small muted mono">{item.hint}</span>

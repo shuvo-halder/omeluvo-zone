@@ -102,10 +102,104 @@ func Archive(w io.Writer, volumes map[string]string, extra map[string][]byte) er
 	return gz.Close()
 }
 
-// Extract restores an archive into volumes (name -> host dir). Existing
-// contents of each volume dir are wiped first. Entries escaping their
+// Restore safety caps (audit #69): a crafted archive must not fill
+// the disk (gzip bomb) or exhaust memory with entry metadata.
+var (
+	maxRestoreUncompressedBytes int64 = 20 << 30 // 20 GiB total
+	maxRestoreEntries                 = 1_000_000
+)
+
+// validateArchive walks the whole tar listing without extracting:
+// gzip/tar must parse to EOF, no entry may traverse outside its
+// volume (absolute or ".." names, escaping symlink targets), and the
+// total uncompressed size (actual bytes read, not just header claims)
+// and entry count must stay under the caps. Entries for unknown
+// volumes and _dumps/ are allowed (skipped at extract) but still
+// counted and traversal-checked.
+func validateArchive(r io.Reader) error {
+	gz, err := gzip.NewReader(r)
+	if err != nil {
+		return fmt.Errorf("backup is not gzip: %w", err)
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	var total int64
+	entries := 0
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("backup archive is corrupt: %w", err)
+		}
+		entries++
+		if entries > maxRestoreEntries {
+			return fmt.Errorf("backup has too many entries (max %d)", maxRestoreEntries)
+		}
+		name := filepath.ToSlash(hdr.Name)
+		if strings.HasPrefix(name, "/") {
+			return fmt.Errorf("backup entry has absolute path: %s", hdr.Name)
+		}
+		for _, seg := range strings.Split(name, "/") {
+			if seg == ".." {
+				return fmt.Errorf("backup entry escapes volume: %s", hdr.Name)
+			}
+		}
+		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
+			if filepath.IsAbs(hdr.Linkname) || strings.Contains(filepath.ToSlash(hdr.Linkname), "../") ||
+				strings.HasSuffix(filepath.ToSlash(hdr.Linkname), "/..") || hdr.Linkname == ".." {
+				return fmt.Errorf("backup entry has escaping link target: %s -> %s", hdr.Name, hdr.Linkname)
+			}
+		}
+		if hdr.Size < 0 {
+			return fmt.Errorf("backup entry has negative size: %s", hdr.Name)
+		}
+		// Read the entry body so a truncated/lying archive fails here,
+		// before any volume is wiped, and count actual bytes.
+		n, err := io.Copy(io.Discard, io.LimitReader(tr, maxRestoreUncompressedBytes-total+1))
+		total += n
+		if err != nil {
+			return fmt.Errorf("backup archive is corrupt: %w", err)
+		}
+		if total > maxRestoreUncompressedBytes {
+			return fmt.Errorf("backup uncompressed size exceeds %d bytes", maxRestoreUncompressedBytes)
+		}
+	}
+}
+
+// Extract restores an archive into volumes (name -> host dir). The
+// archive is fully validated first (validateArchive) and only then
+// are existing volume contents wiped, so a corrupt or malicious
+// backup never destroys the current data (audit #69). The stream is
+// spooled to a temp file because validation needs a full pass before
+// extraction and S3 sources are not seekable. Entries escaping their
 // volume (absolute, "..", symlink/hardlink tricks) are rejected.
 func Extract(r io.Reader, volumes map[string]string) error {
+	tmp, err := os.CreateTemp("", "oz-restore-*.tar.gz")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	// Compressed spool cap: a valid archive under the uncompressed cap
+	// is never materially larger than that cap.
+	if _, err := io.Copy(tmp, io.LimitReader(r, maxRestoreUncompressedBytes+(1<<30)+1)); err != nil {
+		return fmt.Errorf("read backup: %w", err)
+	}
+	if info, err := tmp.Stat(); err == nil && info.Size() > maxRestoreUncompressedBytes+(1<<30) {
+		return fmt.Errorf("backup archive too large")
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if err := validateArchive(tmp); err != nil {
+		return err
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	r = tmp
 	for _, dir := range volumes {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -128,6 +222,7 @@ func Extract(r io.Reader, volumes map[string]string) error {
 		return fmt.Errorf("backup is not gzip: %w", err)
 	}
 	tr := tar.NewReader(gz)
+	var extracted int64
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -173,11 +268,16 @@ func Extract(r io.Reader, volumes map[string]string) error {
 			if err != nil {
 				return err
 			}
-			if _, err := io.Copy(f, io.LimitReader(tr, 10<<30)); err != nil {
-				f.Close()
+			// Defense in depth: validation already capped the total.
+			n, err := io.Copy(f, io.LimitReader(tr, maxRestoreUncompressedBytes-extracted+1))
+			extracted += n
+			f.Close()
+			if err != nil {
 				return err
 			}
-			f.Close()
+			if extracted > maxRestoreUncompressedBytes {
+				return fmt.Errorf("backup uncompressed size exceeds %d bytes", maxRestoreUncompressedBytes)
+			}
 		case tar.TypeSymlink:
 			if filepath.IsAbs(hdr.Linkname) || strings.Contains(hdr.Linkname, "..") {
 				continue

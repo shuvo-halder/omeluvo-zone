@@ -50,31 +50,52 @@ func (s *Server) decryptSecretsMap(in map[string]string) map[string]string {
 	return out
 }
 
+// App env vars are encrypted at rest exactly like generated secrets
+// (audit #69): stored Server.Env values are "enc:v1:..." (or the dev
+// "plain:" fallback). Legacy plaintext rows pass through decrypt and
+// are re-encrypted by MigratePlaintextSecrets at startup.
+func (s *Server) encryptEnvMap(in map[string]string) (map[string]string, error) {
+	return s.encryptSecretsMap(in)
+}
+
+func (s *Server) decryptEnvMap(in map[string]string) map[string]string {
+	return s.decryptSecretsMap(in)
+}
+
 func isEncryptedSecret(v string) bool {
 	return strings.HasPrefix(v, "enc:v1:") || strings.HasPrefix(v, "plain:")
 }
 
 // MigratePlaintextSecrets re-encrypts any pre-Phase 5 plaintext app
-// secrets in place. Called once at API startup; returns rows updated.
+// secrets and any plaintext app env vars (audit #69) in place. Called
+// once at API startup; returns rows updated.
 func (s *Server) MigratePlaintextSecrets() int {
 	updated := 0
 	for _, srv := range s.store.ListAllServers() {
-		needs := false
+		changed := false
 		for _, v := range srv.Secrets {
 			if v != "" && !isEncryptedSecret(v) {
-				needs = true
+				enc, err := s.encryptSecretsMap(srv.Secrets)
+				if err != nil {
+					s.logger.Printf("migrate plaintext secrets for server %s: %v", srv.ID, err)
+				} else if err := s.store.UpdateServerSecrets(srv.ID, enc); err == nil {
+					changed = true
+				}
 				break
 			}
 		}
-		if !needs {
-			continue
+		for _, v := range srv.Env {
+			if v != "" && !isEncryptedSecret(v) {
+				enc, err := s.encryptEnvMap(srv.Env)
+				if err != nil {
+					s.logger.Printf("migrate plaintext env for server %s: %v", srv.ID, err)
+				} else if err := s.store.UpdateServerEnv(srv.ID, enc); err == nil {
+					changed = true
+				}
+				break
+			}
 		}
-		enc, err := s.encryptSecretsMap(srv.Secrets)
-		if err != nil {
-			s.logger.Printf("migrate plaintext secrets for server %s: %v", srv.ID, err)
-			continue
-		}
-		if err := s.store.UpdateServerSecrets(srv.ID, enc); err == nil {
+		if changed {
 			updated++
 		}
 	}
@@ -233,7 +254,10 @@ func (s *Server) handleTwoFactorVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secret, err := s.decryptSecret(user.TOTPSecret)
+	// No step claim here (see verifyAndClaimTOTP): enrollment is an
+	// authenticated possession proof; the code stays single-use for login.
 	if err != nil || !auth.VerifyTOTP(secret, req.Code, time.Now().UTC()) {
+		s.audit(user.ID, "auth.two_factor_verify_failed", user.Email)
 		writeError(w, http.StatusUnauthorized, "invalid_totp", "That code is not correct. Check your authenticator app and try again.")
 		return
 	}
@@ -272,15 +296,14 @@ func (s *Server) handleTwoFactorDisable(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if !auth.VerifyPassword(req.Password, user.PasswordHash) {
+		s.audit(user.ID, "auth.two_factor_disable_failed", user.Email+" bad_password")
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "Password is incorrect.")
 		return
 	}
-	if user.TOTPEnabled {
-		secret, err := s.decryptSecret(user.TOTPSecret)
-		if err != nil || !auth.VerifyTOTP(secret, req.Code, time.Now().UTC()) {
-			writeError(w, http.StatusUnauthorized, "invalid_totp", "A valid authenticator code is required to disable 2FA.")
-			return
-		}
+	if user.TOTPEnabled && !s.verifyAndClaimTOTP(user, req.Code) {
+		s.audit(user.ID, "auth.two_factor_disable_failed", user.Email+" bad_code")
+		writeError(w, http.StatusUnauthorized, "invalid_totp", "A valid authenticator code is required to disable 2FA.")
+		return
 	}
 	user.TOTPSecret = ""
 	user.TOTPEnabled = false
@@ -293,6 +316,33 @@ func (s *Server) handleTwoFactorDisable(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"enabled": false})
 }
 
+// verifyAndClaimTOTP verifies a TOTP code and atomically claims its
+// time-step so the same code cannot be replayed within its validity
+// window (audit #69). Used for login, password change and 2FA
+// disable. Enrollment confirmation deliberately does not claim: it is
+// an authenticated possession proof, and the code remains usable
+// exactly once for the first login.
+func (s *Server) verifyAndClaimTOTP(user store.User, code string) bool {
+	secret, err := s.decryptSecret(user.TOTPSecret)
+	if err != nil {
+		s.logger.Printf("decrypt totp secret for %s: %v", user.ID, err)
+		return false
+	}
+	step, ok := auth.VerifyTOTPStep(secret, code, time.Now().UTC())
+	if !ok {
+		return false
+	}
+	claimed, err := s.store.ClaimTOTPStep(user.ID, step)
+	if err != nil {
+		s.logger.Printf("claim totp step for %s: %v", user.ID, err)
+		return false
+	}
+	if !claimed {
+		s.audit(user.ID, "auth.totp_replay_rejected", user.Email)
+	}
+	return claimed
+}
+
 // checkSecondFactor validates a login's TOTP or recovery code. Recovery
 // codes are consumed. Returns an error code ("" = ok).
 func (s *Server) checkSecondFactor(user store.User, totpCode, recoveryCode string) string {
@@ -300,8 +350,7 @@ func (s *Server) checkSecondFactor(user store.User, totpCode, recoveryCode strin
 		return ""
 	}
 	if strings.TrimSpace(totpCode) != "" {
-		secret, err := s.decryptSecret(user.TOTPSecret)
-		if err == nil && auth.VerifyTOTP(secret, totpCode, time.Now().UTC()) {
+		if s.verifyAndClaimTOTP(user, totpCode) {
 			return ""
 		}
 		return "invalid_totp"

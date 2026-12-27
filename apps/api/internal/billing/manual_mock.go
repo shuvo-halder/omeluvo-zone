@@ -23,7 +23,7 @@ func (g *Manual) CreateCheckout(ctx context.Context, req CheckoutRequest) (Check
 			"An admin will confirm the payment and activate your plan."
 	}
 	return CheckoutResult{
-		GatewayTxnID: "manual-" + req.InvoiceNumber,
+		GatewayTxnID: "manual-" + merchantOrderID(req),
 		Instructions: fmt.Sprintf("%s\nReference: %s\nAmount: %s %s",
 			instructions, req.InvoiceNumber, AmountDecimal(req.AmountMinor), req.Currency),
 	}, nil

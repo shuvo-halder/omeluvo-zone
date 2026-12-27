@@ -321,3 +321,60 @@ func TestPostgresStoreLive(t *testing.T) {
 		t.Fatalf("git branch update: %+v", got)
 	}
 }
+
+// Audit #69: checksum policy — backfill for pre-checksum databases,
+// hard failure on a modified applied migration.
+func TestDecideMigrationChecksum(t *testing.T) {
+	sum := migrationChecksum([]byte("select 1;"))
+	if sum == "" || sum != migrationChecksum([]byte("select 1;")) {
+		t.Fatal("checksum not deterministic")
+	}
+	cases := []struct {
+		applied bool
+		stored  string
+		want    migrationAction
+	}{
+		{false, "", migrationApply},
+		{true, "", migrationBackfillChecksum}, // existing prod DB
+		{true, sum, migrationSkip},
+		{true, "deadbeef", migrationChecksumMismatch},
+	}
+	for _, tc := range cases {
+		if got := decideMigration(tc.applied, tc.stored, sum); got != tc.want {
+			t.Errorf("decideMigration(%v,%q)=%v want %v", tc.applied, tc.stored, got, tc.want)
+		}
+	}
+}
+
+// Audit #69: TOTP step claiming is monotonic (replay rejected).
+func TestClaimTOTPStepMemory(t *testing.T) {
+	st := NewMemoryStore()
+	u := User{ID: "u1", Email: "u@example.com", CreatedAt: time.Now().UTC()}
+	if err := st.CreateUser(u); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.ClaimTOTPStep("u1", 100); !ok || err != nil {
+		t.Fatalf("first claim: %v %v", ok, err)
+	}
+	if ok, _ := st.ClaimTOTPStep("u1", 100); ok {
+		t.Fatal("replay of same step claimed")
+	}
+	if ok, _ := st.ClaimTOTPStep("u1", 99); ok {
+		t.Fatal("older step claimed")
+	}
+	if ok, _ := st.ClaimTOTPStep("u1", 101); !ok {
+		t.Fatal("newer step rejected")
+	}
+	if _, err := st.ClaimTOTPStep("missing", 102); err == nil {
+		t.Fatal("missing user claim should error")
+	}
+	// UpdateUserSecurity must not reset the claimed step.
+	got, _ := st.UserByID("u1")
+	got.TOTPEnabled = true
+	if err := st.UpdateUserSecurity(got); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := st.ClaimTOTPStep("u1", 101); ok {
+		t.Fatal("step reset by UpdateUserSecurity")
+	}
+}

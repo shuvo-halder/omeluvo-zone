@@ -93,3 +93,27 @@ func TestSessionRevokeAndNodeHeartbeat(t *testing.T) {
 		t.Fatal("node count mismatch")
 	}
 }
+
+// #70: hello/heartbeat OS refresh replaces bare "linux"; empty fields
+// keep stored values.
+func TestUpdateNodeOS(t *testing.T) {
+	st := NewMemoryStore()
+	_ = st.CreateNode(Node{ID: "n1", OwnerID: "u1", Name: "vps", OS: "linux", Arch: "amd64", AgentTokenHash: "ah"})
+	if err := st.UpdateNodeOS("n1", "vps-1", "Ubuntu 24.04", "amd64"); err != nil {
+		t.Fatal(err)
+	}
+	node, _ := st.NodeByAgentTokenHash("ah")
+	if node.OS != "Ubuntu 24.04" || node.Hostname != "vps-1" || node.Arch != "amd64" {
+		t.Fatalf("node after OS update: %+v", node)
+	}
+	if err := st.UpdateNodeOS("n1", "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	node, _ = st.NodeByAgentTokenHash("ah")
+	if node.OS != "Ubuntu 24.04" {
+		t.Fatalf("empty OS update erased stored value: %+v", node)
+	}
+	if err := st.UpdateNodeOS("missing", "h", "Ubuntu 24.04", "amd64"); err == nil {
+		t.Fatal("missing node must error")
+	}
+}

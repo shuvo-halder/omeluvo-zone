@@ -225,7 +225,7 @@ func (s *Server) handleRotateAgentToken(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	disconnected := s.hub.DisconnectAgent(node.ID)
-	s.audit(user.ID, "agent.token_rotated", node.ID)
+	s.audit(user.ID, "agent.token_rotated", node.ID+" "+node.Name+" ip="+s.clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"node_id":      node.ID,
 		"agent_token":  token,
@@ -247,7 +247,7 @@ func (s *Server) handleRevokeAgentToken(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	disconnected := s.hub.DisconnectAgent(node.ID)
-	s.audit(user.ID, "agent.token_revoked", node.ID)
+	s.audit(user.ID, "agent.token_revoked", node.ID+" "+node.Name+" ip="+s.clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
 		"node_id":      node.ID,

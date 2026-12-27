@@ -89,26 +89,31 @@ type Stats struct {
 
 // Message is an agent -> panel message.
 type Message struct {
-	Type         string           `json:"type"`
-	Event        string           `json:"event,omitempty"`
-	AgentVersion string           `json:"agent_version,omitempty"`
-	Capacity     sysinfo.Capacity `json:"capacity,omitempty"`
-	ServerID     string           `json:"server_id,omitempty"`
-	Status       string           `json:"status,omitempty"`
-	ContainerID  string           `json:"container_id,omitempty"`
-	Line         string           `json:"line,omitempty"`
-	Stats        *Stats           `json:"stats,omitempty"`
-	CommandID    string           `json:"command_id,omitempty"`
-	OK           *bool            `json:"ok,omitempty"`
-	Error        string           `json:"error,omitempty"`
-	Domain       string           `json:"domain,omitempty"`
-	ProxyStatus  string           `json:"proxy_status,omitempty"`
-	Data         json.RawMessage  `json:"data,omitempty"`     // Phase 3 result payload
-	DataB64      string           `json:"data_b64,omitempty"` // terminal/backup stream chunk
-	Seq          int64            `json:"seq,omitempty"`      // backup download chunk sequence
-	SessionID    string           `json:"session_id,omitempty"`
-	Metrics      *sysinfo.Metrics `json:"metrics,omitempty"`
-	AppMetrics   []AppMetric      `json:"app_metrics,omitempty"`
+	Type         string `json:"type"`
+	Event        string `json:"event,omitempty"`
+	AgentVersion string `json:"agent_version,omitempty"`
+	// OS/Arch/Hostname ride hello+heartbeat so existing nodes stop
+	// reporting bare "linux" after an agent upgrade (#70).
+	OS          string           `json:"os,omitempty"`
+	Arch        string           `json:"arch,omitempty"`
+	Hostname    string           `json:"hostname,omitempty"`
+	Capacity    sysinfo.Capacity `json:"capacity,omitempty"`
+	ServerID    string           `json:"server_id,omitempty"`
+	Status      string           `json:"status,omitempty"`
+	ContainerID string           `json:"container_id,omitempty"`
+	Line        string           `json:"line,omitempty"`
+	Stats       *Stats           `json:"stats,omitempty"`
+	CommandID   string           `json:"command_id,omitempty"`
+	OK          *bool            `json:"ok,omitempty"`
+	Error       string           `json:"error,omitempty"`
+	Domain      string           `json:"domain,omitempty"`
+	ProxyStatus string           `json:"proxy_status,omitempty"`
+	Data        json.RawMessage  `json:"data,omitempty"`     // Phase 3 result payload
+	DataB64     string           `json:"data_b64,omitempty"` // terminal/backup stream chunk
+	Seq         int64            `json:"seq,omitempty"`      // backup download chunk sequence
+	SessionID   string           `json:"session_id,omitempty"`
+	Metrics     *sysinfo.Metrics `json:"metrics,omitempty"`
+	AppMetrics  []AppMetric      `json:"app_metrics,omitempty"`
 }
 
 // AppMetric is one app's stats sample in a heartbeat.
@@ -320,7 +325,9 @@ func (m *Manager) createStack(ctx context.Context, spec ServerSpec) (string, err
 				}
 			}
 		}
-		if err := m.docker.EnsureImage(ctx, svc.Image); err != nil {
+		// Pull policy always (#70): redeploy must fetch the current
+		// digest for mutable tags, not reuse a stale local image.
+		if err := m.docker.PullImage(ctx, svc.Image); err != nil {
 			return mainID, err
 		}
 		id, err := m.docker.Create(ctx, m.dockerSpec(spec, svc))
@@ -623,6 +630,12 @@ func (m *Manager) attachLogs(serverID, containerID string) {
 	m.mu.Unlock()
 	go func() {
 		err := m.docker.StreamLogs(ctx, containerID, 100, func(line string) {
+			// Cap one console line well under the WS read limit
+			// (audit #69): a container printing a huge single line
+			// must not drop the agent connection.
+			if len(line) > 64<<10 {
+				line = line[:64<<10] + "…[truncated]"
+			}
 			m.emit(Message{Type: "event", Event: "console", ServerID: serverID, Line: line})
 		})
 		if err != nil && ctx.Err() == nil {
@@ -824,7 +837,8 @@ func serveOnce(ctx context.Context, cfg Config, logger *slog.Logger) error {
 
 	info := sysinfo.Collect()
 	helloMetrics := sysinfo.SampleMetrics()
-	emit(Message{Type: "hello", AgentVersion: cfg.AgentVersion, Capacity: info.Capacity, Metrics: &helloMetrics})
+	emit(Message{Type: "hello", AgentVersion: cfg.AgentVersion, OS: info.OS, Arch: info.Arch,
+		Hostname: info.Hostname, Capacity: info.Capacity, Metrics: &helloMetrics})
 
 	done := make(chan struct{})
 	defer close(done)
@@ -853,13 +867,18 @@ func serveOnce(ctx context.Context, cfg Config, logger *slog.Logger) error {
 			case <-ticker.C:
 				info := sysinfo.Collect()
 				metrics := sysinfo.SampleMetrics()
-				emit(Message{Type: "heartbeat", AgentVersion: cfg.AgentVersion, Capacity: info.Capacity,
+				emit(Message{Type: "heartbeat", AgentVersion: cfg.AgentVersion, OS: info.OS, Arch: info.Arch,
+					Hostname: info.Hostname, Capacity: info.Capacity,
 					Metrics: &metrics, AppMetrics: manager.AppMetrics(ctx)})
 			}
 		}
 	}()
 
-	ws.SetReadLimit(96 << 20)
+	// 8 MiB read limit (audit #69), matching the panel. Large
+	// payloads are chunked below this: file upload 768 KiB chunks
+	// (backup download is agent->panel, also chunked); everything
+	// else (specs, proxy routes, terminal input) is far smaller.
+	ws.SetReadLimit(8 << 20)
 	for {
 		var cmd Command
 		if err := ws.ReadJSON(&cmd); err != nil {

@@ -61,12 +61,16 @@ func (m *Manager) volumeRoot(ctx context.Context, spec ServerSpec, volume string
 }
 
 type fileOpPayload struct {
-	Op      string `json:"op"`
-	Volume  string `json:"volume"`
-	Path    string `json:"path"`
-	To      string `json:"to"`
-	Content string `json:"content"`
-	DataB64 string `json:"data_b64"`
+	Op       string `json:"op"`
+	Volume   string `json:"volume"`
+	Path     string `json:"path"`
+	To       string `json:"to"`
+	Content  string `json:"content"`
+	DataB64  string `json:"data_b64"`
+	UploadID string `json:"upload_id"`
+	Offset   int64  `json:"offset"`
+	Limit    int64  `json:"limit"`
+	Final    bool   `json:"final"`
 }
 
 func (m *Manager) handleFileOp(ctx context.Context, cmd Command) {
@@ -96,15 +100,42 @@ func (m *Manager) handleFileOp(ctx context.Context, cmd Command) {
 			err = root.Upload(p.Path, data)
 		}
 		m.resultData(cmd, map[string]any{"ok": true, "size": len(data)}, err)
+	case "upload_chunk":
+		// Chunked upload (audit #69): 768 KiB chunks appended to a
+		// temp file, renamed into place on the final chunk.
+		data, err := base64.StdEncoding.DecodeString(p.DataB64)
+		var total int64
+		if err == nil {
+			total, err = root.UploadChunk(p.Path, p.UploadID, p.Offset, data, p.Final)
+		}
+		m.resultData(cmd, map[string]any{"ok": true, "size": total}, err)
+	case "upload_abort":
+		m.resultData(cmd, map[string]any{"ok": true}, root.AbortUpload(p.Path, p.UploadID))
 	case "download":
-		data, err := root.Download(p.Path)
+		// Chunked download (audit #69): the panel loops offset/limit
+		// until eof. A request without limit is a legacy panel asking
+		// for the whole file (capped by files.MaxUploadBytes).
+		if p.Limit <= 0 && p.Offset == 0 {
+			data, err := root.Download(p.Path)
+			if err != nil {
+				m.resultData(cmd, nil, err)
+				return
+			}
+			m.resultData(cmd, map[string]any{
+				"data_b64": base64.StdEncoding.EncodeToString(data),
+				"filename": filepath.Base(p.Path), "size": len(data),
+			}, nil)
+			return
+		}
+		data, total, eof, err := root.DownloadChunk(p.Path, p.Offset, p.Limit)
 		if err != nil {
 			m.resultData(cmd, nil, err)
 			return
 		}
 		m.resultData(cmd, map[string]any{
 			"data_b64": base64.StdEncoding.EncodeToString(data),
-			"filename": filepath.Base(p.Path), "size": len(data),
+			"filename": filepath.Base(p.Path), "size": total,
+			"offset": p.Offset, "eof": eof,
 		}, nil)
 	case "delete":
 		m.resultData(cmd, map[string]any{"ok": true}, root.Delete(p.Path))

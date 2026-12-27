@@ -94,6 +94,9 @@ type AgentMessage struct {
 	Type         string          `json:"type"`
 	Event        string          `json:"event,omitempty"`
 	AgentVersion string          `json:"agent_version,omitempty"`
+	OS           string          `json:"os,omitempty"`
+	Arch         string          `json:"arch,omitempty"`
+	Hostname     string          `json:"hostname,omitempty"`
 	Capacity     store.Capacity  `json:"capacity,omitempty"`
 	ServerID     string          `json:"server_id,omitempty"`
 	Status       string          `json:"status,omitempty"`
@@ -313,6 +316,10 @@ func (h *Hub) broadcast(serverID string, msg AgentMessage) {
 	}
 }
 
+// agentWSReadLimit bounds one agent->panel WebSocket message
+// (audit #69). See handleAgentWS for the chunked large-payload paths.
+const agentWSReadLimit = 8 << 20
+
 // agentWSUpgrader is for the agent channel only: agents are
 // non-browser clients authenticated by their Bearer agent token, so
 // Origin is not applicable. Browser sockets use browserWSUpgrader
@@ -367,7 +374,11 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		s.logger.Printf("agent disconnected node=%s", node.ID)
 	}()
 
-	ws.SetReadLimit(96 << 20)
+	// 8 MiB read limit (audit #69). Large payloads are chunked well
+	// below this: backup download 512 KiB chunks, file download
+	// 768 KiB chunks, terminal/console/exec outputs are capped far
+	// smaller. A single oversized message drops the connection.
+	ws.SetReadLimit(agentWSReadLimit)
 	_ = ws.SetReadDeadline(time.Now().Add(60 * time.Second))
 	ws.SetPongHandler(func(string) error {
 		return ws.SetReadDeadline(time.Now().Add(60 * time.Second))
@@ -400,6 +411,10 @@ func (s *Server) handleAgentMessage(node store.Node, msg AgentMessage) {
 	switch msg.Type {
 	case "hello", "heartbeat":
 		_ = s.store.UpdateNodeHeartbeat(node.ID, strings.TrimSpace(msg.AgentVersion), msg.Capacity, now)
+		if msg.OS != "" || msg.Arch != "" || msg.Hostname != "" {
+			_ = s.store.UpdateNodeOS(node.ID, strings.TrimSpace(msg.Hostname),
+				strings.TrimSpace(msg.OS), strings.TrimSpace(msg.Arch))
+		}
 		s.ingestMetrics(node, msg, now)
 	case "event":
 		if msg.Event == "agent_update_status" {
@@ -641,6 +656,7 @@ func resolvePlaceholders(value string, srv store.Server, domain string) string {
 // specFor builds the resolved agent stack spec for a stored app.
 func (s *Server) specFor(srv store.Server) ServerSpec {
 	srv.Secrets = s.decryptSecretsMap(srv.Secrets)
+	srv.Env = s.decryptEnvMap(srv.Env) // encrypted at rest (audit #69)
 	stack := srv.Stack
 	if len(stack.Services) == 0 {
 		// Phase 1 rows: synthesize a single-service stack from the template.

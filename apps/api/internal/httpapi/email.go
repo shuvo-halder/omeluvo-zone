@@ -300,8 +300,10 @@ func (s *Server) handleAdminTestEmail(w http.ResponseWriter, r *http.Request) {
 		"reset, invite, alert and billing emails will be delivered.\n"
 	if err := s.sendEmail(to, "Omeluvo Zone SMTP test", body); err != nil {
 		s.audit(admin.ID, "admin.test_email_failed", to)
+		s.logger.Printf("admin test email to %s failed: %v", to, err)
 		writeJSON(w, http.StatusBadGateway, map[string]any{
-			"ok": false, "smtp_configured": true, "error": err.Error(),
+			"ok": false, "smtp_configured": true,
+			"error": "SMTP test failed. Check the SMTP settings; details are in the server log.",
 		})
 		return
 	}
@@ -404,7 +406,7 @@ func (s *Server) handleAdminUpdateSMTP(w http.ResponseWriter, r *http.Request) {
 	case req.Password != "":
 		enc, err := s.encryptSecret(req.Password)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "encrypt_failed", err.Error())
+			s.internalError(w, http.StatusInternalServerError, "encrypt_failed", "Could not store the secret. Check the server encryption key configuration.", err)
 			return
 		}
 		passwordEnc = enc

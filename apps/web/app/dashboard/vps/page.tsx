@@ -15,6 +15,7 @@ import {
 } from "react";
 import { useAuth } from "@/lib/auth-context";
 import { useT } from "@/lib/i18n";
+import { useVisiblePolling } from "@/lib/useVisiblePolling";
 import HostToolsPanel from "@/components/HostToolsPanel";
 import { useConfirm } from "@/components/ui";
 import {
@@ -75,23 +76,30 @@ export default function VpsPage() {
   const [updateBusy, setUpdateBusy] = useState<string | null>(null);
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
 
-  const load = useCallback(async (): Promise<void> => {
+  const load = useCallback(async (quiet = false): Promise<void> => {
     try {
       const result = await fetchVps();
       setVpsList(result.vps ?? result.nodes ?? []);
       setLoadError(null);
     } catch (err) {
-      setLoadError(
-        err instanceof ApiError
-          ? err.message
-          : "Could not load your VPS list. Please try again.",
-      );
+      // Quiet (poll) failures keep the last good list on screen.
+      if (!quiet) {
+        setLoadError(
+          err instanceof ApiError
+            ? err.message
+            : "Could not load your VPS list. Please try again.",
+        );
+      }
     }
   }, []);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  // Issue #68: keep agent online/offline state fresh without a manual
+  // refresh; pauses while the tab is hidden.
+  useVisiblePolling(() => load(true), 20_000);
 
   async function handleCreate(
     event: FormEvent<HTMLFormElement>,

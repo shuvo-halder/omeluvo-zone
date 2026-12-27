@@ -197,14 +197,40 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := normalizeEmail(req.Email)
+	now := time.Now().UTC()
+	// Per-account backoff (audit #69) on top of the per-IP limiter.
+	// Keyed by email whether or not the account exists.
+	if wait := s.loginGuard.retryAfter(email, now); wait > 0 {
+		s.audit("", "auth.login_locked", email+" ip="+s.clientIP(r))
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(wait.Seconds())+1))
+		writeError(w, http.StatusTooManyRequests, "login_locked",
+			"Too many failed login attempts for this account. Wait and try again.")
+		return
+	}
 	user, ok := s.store.UserByEmail(email)
-	if !ok || !auth.VerifyPassword(req.Password, user.PasswordHash) {
-		s.audit("", "auth.login_failed", email)
+	// Constant-time-ish: unknown accounts verify against a dummy hash
+	// so response timing does not reveal whether the email exists.
+	hash := auth.DummyPasswordHash
+	if ok {
+		hash = user.PasswordHash
+	}
+	if !auth.VerifyPassword(req.Password, hash) || !ok {
+		s.loginGuard.recordFailure(email, now)
+		actor := ""
+		if ok {
+			actor = user.ID
+		}
+		s.audit(actor, "auth.login_failed", email+" ip="+s.clientIP(r))
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "Email or password is incorrect.")
 		return
 	}
 	if code := s.checkSecondFactor(user, req.TOTPCode, req.RecoveryCode); code != "" {
-		s.audit(user.ID, "auth.login_totp_failed", email)
+		// totp_required is the normal first step of the 2FA UI flow,
+		// not a failure; a wrong/replayed code counts toward backoff.
+		if code == "invalid_totp" {
+			s.loginGuard.recordFailure(email, now)
+		}
+		s.audit(user.ID, "auth.login_totp_failed", email+" ip="+s.clientIP(r)+" code="+code)
 		msg := "Enter the 6-digit code from your authenticator app."
 		if code == "invalid_totp" {
 			msg = "That authenticator or recovery code is not correct."
@@ -212,7 +238,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, code, msg)
 		return
 	}
-	s.audit(user.ID, "auth.login", email)
+	s.loginGuard.recordSuccess(email)
+	s.audit(user.ID, "auth.login", email+" ip="+s.clientIP(r))
 
 	token, err := s.issueSession(w, r, user)
 	if err != nil {

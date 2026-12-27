@@ -468,19 +468,100 @@ export function clearToken(): void {
 /* Core fetch helper                                                   */
 /* ------------------------------------------------------------------ */
 
+/** #67: no API request may hang forever; 30s unless a call overrides it. */
+export const DEFAULT_API_TIMEOUT_MS = 30_000;
+
+/** Backup/restore/redeploy can legitimately run for minutes. */
+const LONG_OPERATION_TIMEOUT_MS = 10 * 60_000;
+
 interface ApiFetchOptions {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   /** JSON-serialisable request body. */
   body?: unknown;
+  /**
+   * Abort the request after this many ms (headers + body). Defaults to
+   * DEFAULT_API_TIMEOUT_MS; pass 0/Infinity only for a call that must
+   * not be timed out.
+   */
+  timeoutMs?: number;
+  /** Caller cancellation, combined with the timeout signal. */
+  signal?: AbortSignal;
   /** Attach the stored Bearer token. Defaults to true. */
   auth?: boolean;
+}
+
+interface TimeoutSignal {
+  signal: AbortSignal;
+  /** True when our timer (not the caller) aborted the request. */
+  timedOut: () => boolean;
+  /** Clear the timer + caller listener. Always call in a finally. */
+  cleanup: () => void;
+}
+
+/**
+ * An AbortSignal that fires after `timeoutMs` (unless disabled) or when
+ * the caller's signal fires, whichever comes first (#67).
+ */
+function createTimeoutSignal(
+  timeoutMs: number,
+  callerSignal?: AbortSignal,
+): TimeoutSignal {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const onCallerAbort = () => controller.abort(callerSignal?.reason);
+  if (callerSignal) {
+    if (callerSignal.aborted) controller.abort(callerSignal.reason);
+    else callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  }
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+
+  return {
+    signal: controller.signal,
+    timedOut: () => timedOut,
+    cleanup: () => {
+      if (timer !== undefined) clearTimeout(timer);
+      callerSignal?.removeEventListener("abort", onCallerAbort);
+    },
+  };
+}
+
+/** Map a fetch/body-read rejection to a typed ApiError (status 0). */
+function toNetworkError(err: unknown, timeout: TimeoutSignal): ApiError {
+  if (timeout.timedOut()) {
+    return new ApiError(
+      "request_timeout",
+      "The request timed out. Check your connection and try again.",
+      0,
+    );
+  }
+  if (err instanceof DOMException && err.name === "AbortError") {
+    return new ApiError("request_aborted", "The request was cancelled.", 0);
+  }
+  return new ApiError(
+    "network_error",
+    "Could not reach the Omeluvo Zone API. Check your connection and try again.",
+    0,
+  );
 }
 
 export async function apiFetch<T>(
   path: string,
   options: ApiFetchOptions = {},
 ): Promise<T> {
-  const { method = "GET", body, auth = true } = options;
+  const {
+    method = "GET",
+    body,
+    auth = true,
+    timeoutMs = DEFAULT_API_TIMEOUT_MS,
+    signal,
+  } = options;
 
   const headers: Record<string, string> = { Accept: "application/json" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -489,22 +570,24 @@ export async function apiFetch<T>(
     if (token) headers["Authorization"] = `Bearer ${token}`;
   }
 
+  // #67: the timer covers headers AND body read, and is always cleared.
+  const timeout = createTimeoutSignal(timeoutMs, signal);
   let response: Response;
+  let text: string;
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: timeout.signal,
     });
-  } catch {
-    throw new ApiError(
-      "network_error",
-      "Could not reach the Omeluvo Zone API. Check your connection and try again.",
-      0,
-    );
+    text = await response.text();
+  } catch (err) {
+    throw toNetworkError(err, timeout);
+  } finally {
+    timeout.cleanup();
   }
 
-  const text = await response.text();
   let parsed: unknown = null;
   if (text) {
     try {
@@ -569,8 +652,8 @@ export function logout(): void {
   clearToken();
 }
 
-export function me(): Promise<MeResponse> {
-  return apiFetch<MeResponse>("/api/v1/me");
+export function me(timeoutMs?: number): Promise<MeResponse> {
+  return apiFetch<MeResponse>("/api/v1/me", { timeoutMs });
 }
 
 export function updateProfile(name: string): Promise<{ user: User }> {
@@ -590,6 +673,49 @@ export function activity(): Promise<{ activity: ActivityEntry[] }> {
 
 export function plans(): Promise<PlansResponse> {
   return apiFetch<PlansResponse>("/api/v1/plans");
+}
+
+/**
+ * Public (no-auth) catalog for the marketing pages (issue #68).
+ * GET /plans is already public; templates have a sanitized public
+ * variant so stack definitions / variables stay behind auth.
+ * Callers keep a static fallback and only swap in API data on success.
+ */
+export function publicPlans(): Promise<PlansResponse> {
+  return apiFetch<PlansResponse>("/api/v1/plans", { auth: false });
+}
+
+export interface PublicTemplate {
+  slug: string;
+  name: string;
+  description: string;
+  category: string;
+  needs_domain: boolean;
+  default_memory_mb: number;
+  default_port: number;
+}
+
+export function publicTemplates(): Promise<{ templates: PublicTemplate[] }> {
+  return apiFetch<{ templates: PublicTemplate[] }>(
+    "/api/v1/public/templates",
+    { auth: false },
+  );
+}
+
+/**
+ * Normalize a user-typed domain (issue #68): strip scheme, path,
+ * query/fragment, port and trailing dot(s), and lowercase — so
+ * "HTTPS://Blog.Example.com.:8443/post" becomes "blog.example.com".
+ * The API applies the same normalization in validHostname; this is
+ * the client half so the field shows/sends the clean value.
+ */
+export function normalizeDomain(raw: string): string {
+  let host = raw.trim().toLowerCase();
+  host = host.replace(/^[a-z][a-z0-9+.-]*:\/\//, "");
+  host = host.split(/[/?#]/)[0] ?? "";
+  host = host.replace(/:\d+$/, "");
+  host = host.replace(/\.+$/, "");
+  return host;
 }
 
 export function nodes(): Promise<NodesResponse> {
@@ -733,9 +859,12 @@ export function apps(): Promise<AppsResponse> {
 }
 
 export function createApp(input: CreateAppInput): Promise<CreateAppResponse> {
+  const body = input.domain
+    ? { ...input, domain: normalizeDomain(input.domain) }
+    : input;
   return apiFetch<CreateAppResponse>("/api/v1/apps", {
     method: "POST",
-    body: input,
+    body,
   });
 }
 
@@ -778,7 +907,7 @@ export function addAppDomain(
 ): Promise<{ app: PanelApp; dns: DnsGuidance }> {
   return apiFetch(`/api/v1/apps/${id}/domains`, {
     method: "POST",
-    body: { hostname },
+    body: { hostname: normalizeDomain(hostname) },
   });
 }
 
@@ -915,6 +1044,9 @@ export interface CheckoutResponse {
   redirect_url?: string;
   instructions?: string;
   gateway: string;
+  /** Unused-current-plan credit applied to a mid-cycle upgrade. */
+  proration_credit_minor?: number;
+  idempotent_replay?: boolean;
 }
 
 export interface Announcement {
@@ -952,15 +1084,83 @@ export function billing(): Promise<BillingResponse> {
   return apiFetch<BillingResponse>("/api/v1/billing");
 }
 
-export function checkout(planSlug: string, gateway: string): Promise<CheckoutResponse> {
-  return apiFetch<CheckoutResponse>("/api/v1/billing/checkout", {
-    method: "POST",
-    body: {
-      plan_slug: planSlug,
-      gateway,
-      idempotency_key: `web-${planSlug}-${gateway}-${Date.now()}`,
-    },
-  });
+export interface CheckoutOptions {
+  /** Manual/mock only: "USD" | "BDT" (server default BDT). */
+  currency?: string;
+  /** Set when paying a specific open invoice, so the idempotency
+   * intent is scoped to that invoice. */
+  invoiceId?: string;
+}
+
+// Checkout idempotency keys are stable per intent (#66): one key per
+// plan+gateway+currency+invoice combination, kept in sessionStorage
+// so a double-click, a retry after a network error, or returning from
+// the gateway replays the same server-side attempt instead of
+// creating duplicate payments. The key is reset after a successful
+// checkout (and after a definitive server rejection, where the
+// attempt is known dead), so the next deliberate purchase is a fresh
+// attempt. A network error keeps the key: the server may have
+// created the attempt, and the retry must replay it, not duplicate.
+const CHECKOUT_KEY_PREFIX = "oz_checkout_idem:";
+
+function checkoutIntentKey(planSlug: string, gateway: string, opts: CheckoutOptions): string {
+  return [planSlug, gateway, opts.currency ?? "", opts.invoiceId ?? ""].join("|");
+}
+
+function storedCheckoutKey(intent: string): string {
+  const storageKey = CHECKOUT_KEY_PREFIX + intent;
+  try {
+    const existing = window.sessionStorage.getItem(storageKey);
+    if (existing) return existing;
+    const fresh = `web-${intent.replace(/[^a-zA-Z0-9]+/g, "-")}-${
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+    }`;
+    window.sessionStorage.setItem(storageKey, fresh);
+    return fresh;
+  } catch {
+    // sessionStorage unavailable (SSR/private mode): fall back to a
+    // per-call key; the server still dedupes within the attempt.
+    return `web-${intent.replace(/[^a-zA-Z0-9]+/g, "-")}-${Date.now()}`;
+  }
+}
+
+function resetCheckoutKey(intent: string): void {
+  try {
+    window.sessionStorage.removeItem(CHECKOUT_KEY_PREFIX + intent);
+  } catch {
+    // Nothing stored; nothing to reset.
+  }
+}
+
+export async function checkout(
+  planSlug: string,
+  gateway: string,
+  opts: CheckoutOptions = {},
+): Promise<CheckoutResponse> {
+  const intent = checkoutIntentKey(planSlug, gateway, opts);
+  try {
+    const result = await apiFetch<CheckoutResponse>("/api/v1/billing/checkout", {
+      method: "POST",
+      body: {
+        plan_slug: planSlug,
+        gateway,
+        ...(opts.currency ? { currency: opts.currency } : {}),
+        idempotency_key: storedCheckoutKey(intent),
+      },
+    });
+    resetCheckoutKey(intent);
+    return result;
+  } catch (err) {
+    // Definitive rejections (validation, gateway error, failed prior
+    // attempt) end this intent; ambiguous failures (network, 5xx
+    // other than gateway_error) keep the key for a safe replay.
+    if (err instanceof ApiError && (err.status < 500 || err.code === "gateway_error")) {
+      resetCheckoutKey(intent);
+    }
+    throw err;
+  }
 }
 
 export function mockComplete(paymentId: string): Promise<{ ok: boolean; invoice: Invoice }> {
@@ -1354,11 +1554,15 @@ export function createBackup(
   return apiFetch(`/api/v1/apps/${appId}/backups`, {
     method: "POST",
     body: { storage },
+    timeoutMs: LONG_OPERATION_TIMEOUT_MS,
   });
 }
 
 export function restoreBackup(appId: string, backupId: string): Promise<{ ok: boolean }> {
-  return apiFetch(`/api/v1/apps/${appId}/backups/${backupId}/restore`, { method: "POST" });
+  return apiFetch(`/api/v1/apps/${appId}/backups/${backupId}/restore`, {
+    method: "POST",
+    timeoutMs: LONG_OPERATION_TIMEOUT_MS,
+  });
 }
 
 export function deleteBackup(appId: string, backupId: string): Promise<{ ok: boolean }> {
@@ -1395,10 +1599,23 @@ export async function startBackupDownload(
   backupId: string,
 ): Promise<void> {
   const token = getToken();
-  const response = await fetch(
-    `${API_BASE_URL}/api/v1/apps/${appId}/backups/${backupId}/download`,
-    { headers: token ? { Authorization: `Bearer ${token}` } : {} },
-  );
+  // #67: bound the wait for response headers, but clear the timer once
+  // they arrive so a large backup transfer is not cut off mid-download.
+  const timeout = createTimeoutSignal(DEFAULT_API_TIMEOUT_MS);
+  let response: Response;
+  try {
+    response = await fetch(
+      `${API_BASE_URL}/api/v1/apps/${appId}/backups/${backupId}/download`,
+      {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal: timeout.signal,
+      },
+    );
+  } catch (err) {
+    throw toNetworkError(err, timeout);
+  } finally {
+    timeout.cleanup();
+  }
   const contentType = response.headers.get("Content-Type") ?? "";
   if (contentType.includes("application/json")) {
     const body = (await response.json()) as {
@@ -1801,6 +2018,8 @@ export function hostExec(
   return apiFetch(`/api/v1/vps/${encodeURIComponent(nodeId)}/host/exec`, {
     method: "POST",
     body: { command, timeout_seconds: timeoutSeconds },
+    // Client timeout must outlast the server-side command timeout.
+    timeoutMs: (timeoutSeconds + 15) * 1000,
   });
 }
 
@@ -1855,7 +2074,10 @@ export function hostSSHKeyRemove(
 
 /** Git deploy (audit #13): redeploy, deployment history, services. */
 export function redeployApp(id: string): Promise<{ deployment: Deployment }> {
-  return apiFetch(`/api/v1/apps/${id}/redeploy`, { method: "POST" });
+  return apiFetch(`/api/v1/apps/${id}/redeploy`, {
+    method: "POST",
+    timeoutMs: LONG_OPERATION_TIMEOUT_MS,
+  });
 }
 
 export function fetchDeployments(id: string): Promise<{ deployments: Deployment[] }> {
@@ -1991,7 +2213,15 @@ export interface PublicStatus {
   incidents: StatusIncident[];
 }
 export async function publicStatus(): Promise<PublicStatus> {
-  const res = await fetch(`${API_BASE_URL}/api/v1/status`, { cache: "no-store" });
-  if (!res.ok) throw new Error(`status ${res.status}`);
-  return (await res.json()) as PublicStatus;
+  const timeout = createTimeoutSignal(DEFAULT_API_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${API_BASE_URL}/api/v1/status`, {
+      cache: "no-store",
+      signal: timeout.signal,
+    });
+    if (!res.ok) throw new Error(`status ${res.status}`);
+    return (await res.json()) as PublicStatus;
+  } finally {
+    timeout.cleanup();
+  }
 }

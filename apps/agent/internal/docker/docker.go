@@ -152,21 +152,52 @@ func (c *Client) Ping(ctx context.Context) error {
 	return check(resp, http.StatusOK)
 }
 
+// imagePresent reports whether the image exists in the local store.
+func (c *Client) imagePresent(ctx context.Context, image string) bool {
+	resp, err := c.do(ctx, http.MethodGet, "/images/"+url.PathEscape(image)+"/json", nil)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode == http.StatusOK
+}
+
 // EnsureImage pulls the image when it is not present locally.
 func (c *Client) EnsureImage(ctx context.Context, image string) error {
-	resp, err := c.do(ctx, http.MethodGet, "/images/"+url.PathEscape(image)+"/json", nil)
-	if err == nil {
-		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			return nil
-		}
+	if c.imagePresent(ctx, image) {
+		return nil
 	}
+	return c.pullImage(ctx, image)
+}
+
+// PullImage implements pull policy "always" for deploy/redeploy (#70):
+// a mutable tag (wordpress:latest) must pick up the new digest instead
+// of silently reusing the stale local copy. Two exceptions keep deploys
+// working: locally built git-deploy images (oz-git-*) exist only on
+// this host, and when the registry is unreachable but a local copy
+// exists the deploy proceeds on the local copy rather than failing.
+func (c *Client) PullImage(ctx context.Context, image string) error {
+	if strings.HasPrefix(image, "oz-git-") {
+		return c.EnsureImage(ctx, image)
+	}
+	if err := c.pullImage(ctx, image); err != nil {
+		if c.imagePresent(ctx, image) {
+			return nil // registry down: fall back to the local copy
+		}
+		return err
+	}
+	return nil
+}
+
+// pullImage unconditionally pulls the image from its registry.
+func (c *Client) pullImage(ctx context.Context, image string) error {
 	name, tag := image, "latest"
 	if i := strings.LastIndex(image, ":"); i > strings.LastIndex(image, "/") {
 		name, tag = image[:i], image[i+1:]
 	}
 	q := url.Values{"fromImage": {name}, "tag": {tag}}
-	resp, err = c.do(ctx, http.MethodPost, "/images/create?"+q.Encode(), nil)
+	resp, err := c.do(ctx, http.MethodPost, "/images/create?"+q.Encode(), nil)
 	if err != nil {
 		return err
 	}
@@ -267,11 +298,15 @@ func CreatePayload(spec Spec) map[string]any {
 			"Binds":        binds,
 			"PortBindings": portBindings,
 			"Memory":       int64(spec.MemoryMB) * 1024 * 1024,
-			"NanoCpus":     int64(spec.CPULimit) * 10_000_000, // 100% = 1e9
-			"PidsLimit":    pids,
-			"CapDrop":      []string{"ALL"},
-			"CapAdd":       []string{"CHOWN", "DAC_OVERRIDE", "SETUID", "SETGID", "NET_BIND_SERVICE"},
-			"SecurityOpt":  []string{"no-new-privileges:true"},
+			// MemorySwap == Memory: no swap beyond the RAM limit
+			// (#70; Docker's default allows 2x, so a runaway app
+			// swaps the whole VPS instead of OOMing in its cgroup).
+			"MemorySwap":  int64(spec.MemoryMB) * 1024 * 1024,
+			"NanoCpus":    int64(spec.CPULimit) * 10_000_000, // 100% = 1e9
+			"PidsLimit":   pids,
+			"CapDrop":     []string{"ALL"},
+			"CapAdd":      []string{"CHOWN", "DAC_OVERRIDE", "SETUID", "SETGID", "NET_BIND_SERVICE"},
+			"SecurityOpt": []string{"no-new-privileges:true"},
 			"LogConfig": map[string]any{
 				"Type":   "json-file",
 				"Config": map[string]string{"max-size": "10m", "max-file": "3"},
@@ -535,10 +570,31 @@ func (c *Client) Stats(ctx context.Context, id string) (Stats, error) {
 	if err := check(resp, http.StatusOK); err != nil {
 		return Stats{}, err
 	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return Stats{}, err
+	}
+	return parseStats(body)
+}
+
+// parseStats converts one Docker stats payload (cgroup v1 or v2, #70).
+//
+// Memory: v1 reports page cache as stats.cache, v2 as
+// stats.inactive_file; like `docker stats`, subtract whichever is
+// present so reclaimable cache is not counted as app memory.
+//
+// CPU: v1 gives system_cpu_usage for the delta ratio. On cgroup v2
+// system_cpu_usage is often 0 and online_cpus absent, so fall back to
+// cpu_delta / wall-clock between the read/preread timestamps (percent
+// of one core, same scale as the ratio formula).
+func parseStats(body []byte) (Stats, error) {
 	var raw struct {
+		Read     string `json:"read"`
+		PreRead  string `json:"preread"`
 		CPUStats struct {
 			CPUUsage struct {
-				TotalUsage uint64 `json:"total_usage"`
+				TotalUsage  uint64   `json:"total_usage"`
+				PercpuUsage []uint64 `json:"percpu_usage"`
 			} `json:"cpu_usage"`
 			SystemCPUUsage uint64 `json:"system_cpu_usage"`
 			OnlineCPUs     int    `json:"online_cpus"`
@@ -553,7 +609,8 @@ func (c *Client) Stats(ctx context.Context, id string) (Stats, error) {
 			Usage uint64 `json:"usage"`
 			Limit uint64 `json:"limit"`
 			Stats struct {
-				Cache uint64 `json:"cache"`
+				Cache        uint64 `json:"cache"`
+				InactiveFile uint64 `json:"inactive_file"`
 			} `json:"stats"`
 		} `json:"memory_stats"`
 		Networks map[string]struct {
@@ -561,22 +618,39 @@ func (c *Client) Stats(ctx context.Context, id string) (Stats, error) {
 			TxBytes uint64 `json:"tx_bytes"`
 		} `json:"networks"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+	if err := json.Unmarshal(body, &raw); err != nil {
 		return Stats{}, err
 	}
 	var out Stats
 	cpuDelta := float64(raw.CPUStats.CPUUsage.TotalUsage) - float64(raw.PreCPUStats.CPUUsage.TotalUsage)
 	sysDelta := float64(raw.CPUStats.SystemCPUUsage) - float64(raw.PreCPUStats.SystemCPUUsage)
-	if sysDelta > 0 && cpuDelta > 0 {
+	switch {
+	case cpuDelta > 0 && sysDelta > 0:
 		cpus := raw.CPUStats.OnlineCPUs
+		if cpus == 0 {
+			cpus = len(raw.CPUStats.CPUUsage.PercpuUsage)
+		}
 		if cpus == 0 {
 			cpus = 1
 		}
 		out.CPUPercent = (cpuDelta / sysDelta) * float64(cpus) * 100
+	case cpuDelta > 0:
+		// cgroup v2: no system_cpu_usage; use read/preread wall clock.
+		read, err1 := time.Parse(time.RFC3339Nano, raw.Read)
+		pre, err2 := time.Parse(time.RFC3339Nano, raw.PreRead)
+		if err1 == nil && err2 == nil {
+			if elapsed := read.Sub(pre).Nanoseconds(); elapsed > 0 {
+				out.CPUPercent = cpuDelta / float64(elapsed) * 100
+			}
+		}
 	}
 	used := raw.MemoryStats.Usage
-	if raw.MemoryStats.Stats.Cache < used {
-		used -= raw.MemoryStats.Stats.Cache
+	cache := raw.MemoryStats.Stats.Cache
+	if cache == 0 {
+		cache = raw.MemoryStats.Stats.InactiveFile // cgroup v2
+	}
+	if cache < used {
+		used -= cache
 	}
 	out.MemoryMB = float64(used) / (1024 * 1024)
 	if raw.MemoryStats.Limit > 0 {
@@ -723,4 +797,3 @@ func (c *Client) BuildImage(ctx context.Context, image string, contextTar io.Rea
 	}
 	return nil
 }
-

@@ -17,12 +17,14 @@ import {
 } from "react";
 import { useAuth } from "@/lib/auth-context";
 import { useT } from "@/lib/i18n";
+import { useVisiblePolling } from "@/lib/useVisiblePolling";
 import {
   ApiError,
   appPower,
   apps as fetchApps,
   createApp,
   formatDateTime,
+  normalizeDomain,
   templates as fetchTemplates,
   vps as fetchVps,
   type CreateAppInput,
@@ -146,9 +148,20 @@ export default function AppsPage() {
 
   useEffect(() => {
     void load();
-    const timer = setInterval(() => void load(), 10000);
-    return () => clearInterval(timer);
   }, [load]);
+
+  // Issue #68: polling refetches ONLY the apps list (status changes),
+  // not VPS/templates — those load once and on explicit actions.
+  // Pauses while the tab is hidden.
+  const pollApps = useCallback(async () => {
+    try {
+      const result = await fetchApps();
+      setAppList(result.apps);
+    } catch {
+      // Keep the last good list; next tick retries.
+    }
+  }, []);
+  useVisiblePolling(pollApps, 10_000);
 
   const onlineVps = vpsList.filter((n) => n.status === "online");
   const appsUsed = usage?.apps ?? usage?.servers;
@@ -197,7 +210,7 @@ export default function AppsPage() {
     if (wizard.kind === "template") {
       input.template_slug = wizard.template.slug;
       if (wizard.template.needs_domain && domain.trim()) {
-        input.domain = domain.trim().toLowerCase();
+        input.domain = normalizeDomain(domain);
       }
       if (wizard.template.category === "database" && publicPort) {
         input.public_port = true;
@@ -220,7 +233,7 @@ export default function AppsPage() {
     } else {
       input.custom_image = customImage.trim();
       input.container_port = containerPort;
-      if (domain.trim()) input.domain = domain.trim().toLowerCase();
+      if (domain.trim()) input.domain = normalizeDomain(domain);
       if (publicPort) input.public_port = true;
       const env = rowsToEnv(customRows);
       if (Object.keys(env).length > 0) input.env = env;
@@ -483,6 +496,7 @@ export default function AppsPage() {
                       className="input mono"
                       value={domain}
                       onChange={(e) => setDomain(e.target.value)}
+                      onBlur={(e) => setDomain(normalizeDomain(e.target.value))}
                       placeholder="e.g. blog.example.com"
                     />
                     <p className="field-hint">

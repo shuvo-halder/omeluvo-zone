@@ -64,7 +64,7 @@ func (s *Server) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
 		}
 		presigned, err := s3PresignedGetURL(settings, secret, b.Path, backupPresignExpiry, time.Now().UTC())
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "storage_not_configured", err.Error())
+			s.internalError(w, http.StatusInternalServerError, "internal_error", "Could not prepare the backup download.", err)
 			return
 		}
 		s.audit(user.ID, "app.backup.download", srv.ID+" "+b.ID+" s3-presigned")

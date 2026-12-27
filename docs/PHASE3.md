@@ -26,6 +26,13 @@ JSON `payload`; agents reply `command_result` with `data`. Actions:
   upload/download limit 50 MB, binary files refused in the editor.
 - API: `POST /api/v1/apps/{id}/files` (owner-only, mutations audited).
   Panel: volume picker, breadcrumbs-by-path, text editor, upload/download.
+- Agent WebSocket messages are capped at 8 MiB both directions
+  (audit #69). Large payloads are chunked under the cap: file
+  upload/download in 768 KiB chunks (panel splits/reassembles, agent
+  appends to a temp file renamed into place; small uploads keep the
+  legacy single-message op for older agents, chunked transfer needs an
+  updated agent), backup download in 512 KiB chunks, terminal/console
+  streams in small frames with console lines truncated at 64 KiB.
 
 ### Web terminal
 Browser WS → API → agent WS → Docker exec (TTY) into the app's **main
@@ -48,8 +55,11 @@ shell is **deferred** — container shell is the safe default; the roadmap's
   (browser downloads straight from the bucket); local backups stream
   chunk-by-chunk agent → panel → browser with no size cap and no
   whole-file buffering (audit #10).
-- Restore stops the stack, wipes + extracts volumes (tar entries escaping
-  the volume are rejected; hardlinks/devices never restored), restarts.
+- Restore stops the stack, validates the whole archive first (tar
+  listing parses to EOF, no absolute/`..` traversal or escaping links,
+  total uncompressed size ≤ 20 GiB, ≤ 1M entries) and only then wipes +
+  extracts volumes (hardlinks/devices never restored), restarts. A
+  corrupt or malicious archive never destroys current data (audit #69).
 - Retention by plan (`plans.backup_limit`: Free 3 / Pro 10 / Team 30,
   migration 0004): oldest completed backups pruned after each success.
 - S3 secret key + Telegram token are encrypted at rest with AES-256-GCM

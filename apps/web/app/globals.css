@@ -1264,7 +1264,7 @@ a:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid #00
 .palette-input{font-size:1rem}
 .palette-results{display:flex;flex-direction:column;margin-top:.6rem;max-height:50vh;overflow:auto}
 .palette-item{display:flex;justify-content:space-between;gap:1rem;text-align:left;background:none;border:0;border-radius:var(--radius-sm);padding:.6rem .7rem;color:var(--text);font:inherit;cursor:pointer}
-.palette-item:hover,.palette-item:focus-visible{background:rgba(8,123,255,.16)}
+.palette-item:hover,.palette-item:focus-visible,.palette-item-active{background:rgba(8,123,255,.16)}
 .palette-empty{padding:.8rem}
 .palette-trigger kbd{font-family:var(--font-mono);font-size:.68rem;border:1px solid var(--border-strong);border-radius:5px;padding:.05rem .35rem;color:var(--text-muted)}
 .bell-wrap{position:relative}

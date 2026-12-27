@@ -139,7 +139,7 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 	// Revoke ALL sessions and any other outstanding reset links.
 	_ = s.store.RevokeAllSessions(user.ID, "")
 	_ = s.store.InvalidateAuthTokens(user.ID, passwordResetKind, now)
-	s.audit(user.ID, "auth.password_reset", user.Email)
+	s.audit(user.ID, "auth.password_reset", user.Email+" ip="+s.clientIP(r))
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookieName, Value: "", Path: "/", HttpOnly: true,
 		SameSite: http.SameSiteLaxMode, MaxAge: -1, Expires: time.Unix(0, 0),
@@ -172,12 +172,12 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		current = req.Password
 	}
 	if !auth.VerifyPassword(current, user.PasswordHash) {
-		s.audit(user.ID, "auth.password_change_failed", user.Email)
+		s.audit(user.ID, "auth.password_change_failed", user.Email+" ip="+s.clientIP(r))
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "Current password is incorrect.")
 		return
 	}
 	if code := s.checkSecondFactor(user, req.TOTPCode, req.RecoveryCode); code != "" {
-		s.audit(user.ID, "auth.password_change_failed", user.Email)
+		s.audit(user.ID, "auth.password_change_failed", user.Email+" ip="+s.clientIP(r))
 		msg := "Enter the 6-digit code from your authenticator app."
 		if code == "invalid_totp" {
 			msg = "That authenticator or recovery code is not correct."
@@ -207,7 +207,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	// outstanding reset links.
 	_ = s.store.RevokeAllSessions(user.ID, auth.HashToken(sessionToken(r)))
 	_ = s.store.InvalidateAuthTokens(user.ID, passwordResetKind, time.Now().UTC())
-	s.audit(user.ID, "auth.password_changed", user.Email)
+	s.audit(user.ID, "auth.password_changed", user.Email+" ip="+s.clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "other_sessions_revoked": true,
 	})

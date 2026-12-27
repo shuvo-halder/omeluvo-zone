@@ -332,10 +332,18 @@ func (s *Server) handleUpdateGitConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	srv.Stack = gitStack(srv.ID, git)
-	if srv.Env == nil {
-		srv.Env = map[string]string{}
+	// Env is encrypted at rest (audit #69): decrypt, update, re-encrypt.
+	env := s.decryptEnvMap(srv.Env)
+	if env == nil {
+		env = map[string]string{}
 	}
-	srv.Env["PORT"] = strconv.Itoa(git.Port)
+	env["PORT"] = strconv.Itoa(git.Port)
+	encEnv, err := s.encryptEnvMap(env)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Could not save git config.")
+		return
+	}
+	srv.Env = encEnv
 	if err := s.store.UpdateServerGit(srv); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Could not save git config.")
 		return

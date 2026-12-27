@@ -161,3 +161,19 @@ func (s *MemoryStore) UpdateUserName(userID, name string) error {
 	s.usersByID[userID] = u
 	return nil
 }
+
+// ClaimTOTPStep: see Store interface. One lock makes check+record atomic.
+func (s *MemoryStore) ClaimTOTPStep(userID string, step int64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.usersByID[userID]
+	if !ok {
+		return false, ErrNotFound
+	}
+	if step <= u.TOTPLastUsedStep {
+		return false, nil
+	}
+	u.TOTPLastUsedStep = step
+	s.usersByID[userID] = u
+	return true, nil
+}

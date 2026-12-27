@@ -694,8 +694,9 @@ func (s *Server) handleAdminRefundRecord(w http.ResponseWriter, r *http.Request)
 			payment.UpdatedAt = now
 			_ = s.store.UpdatePayment(payment)
 			s.audit(admin.ID, "admin.payment_refund_failed", payment.ID+" "+payment.Gateway+" "+err.Error())
+			s.logger.Printf("gateway refund failed payment=%s: %v", payment.ID, err)
 			writeError(w, http.StatusBadGateway, "gateway_error",
-				"Gateway refund failed (payment unchanged, safe to retry): "+err.Error())
+				"Gateway refund failed (payment unchanged, safe to retry). Details are in the server log and audit trail.")
 			return
 		default:
 			payment.RefundStatus = "gateway_refunded"

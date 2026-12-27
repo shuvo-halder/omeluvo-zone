@@ -48,7 +48,8 @@ taking money. Outlines:
   - Agent telemetry: heartbeat capacity/metrics only; file contents
     transit the panel only when the customer uses file manager/backup
     download.
-  - Cookies: session cookie only; no ad trackers on the panel.
+  - Cookies/storage: the panel session token is kept in browser
+    localStorage (see Known limitations); no ad trackers on the panel.
   - Sub-processors: payment gateways, SMTP provider, panel VPS host.
   - Deletion on account close; retention of invoices per tax law.
 - **Refund Policy**
@@ -85,6 +86,35 @@ taking money. Outlines:
       feedback, before public launch.
 - [ ] Git-deploy for Node.js apps (currently placeholder image) —
       post-launch roadmap item.
+
+## Known limitations (issue #68 — documented, not launch blockers)
+
+- **Bangla (BN) covers the shell, not the deep UI.** The `bn`
+  dictionary in `apps/web/lib/i18n.tsx` translates every key that
+  exists (nav, dashboard home, My VPS, apps list, billing headings,
+  support/settings chrome), and missing keys fall back to English.
+  But deep screens still hard-code English copy and never call
+  `t()`: the admin panel, app-detail panels (console, domains, env,
+  files/terminal/backups/cron), create-wizard and form labels,
+  error/toast messages, and the public marketing pages. A BN user
+  therefore gets a Bangla shell with English deep pages. Full BN
+  deep-UI means extracting those strings into the dictionary —
+  planned post-launch, not silently assumed done.
+- **Panel session token also lives in `localStorage`.** The API
+  already sets an httpOnly, SameSite=Lax `oz_session` cookie on
+  login, but the web client additionally stores the returned token
+  under `oz_token` in `localStorage` (`apps/web/lib/api.ts`) and
+  sends it as a Bearer token. Trade-off: any XSS bug in the panel
+  origin could read and exfiltrate that copy (the httpOnly cookie
+  alone would not be readable from JS). Mitigations today: no
+  third-party scripts/trackers in the panel, React escaping by
+  default, 7-day default session TTL (`SESSION_TTL_HOURS`) with
+  per-session revocation (Settings → Sessions), and API keys are
+  separate scoped credentials that cannot reach
+  billing/admin/host tools. Dropping the localStorage copy and
+  relying on the cookie (with CSRF handling) is the known
+  follow-up; until then, treat any XSS report as
+  session-compromise severity.
 
 ## Launch sequence
 
