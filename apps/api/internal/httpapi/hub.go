@@ -143,6 +143,9 @@ func (c *agentConn) send(v any) error {
 type consoleSub struct {
 	ws *websocket.Conn
 	mu sync.Mutex
+	// nodeID owns this terminal session (#63): agent terminal_data is
+	// only routed when it comes from that node.
+	nodeID string
 }
 
 func (c *consoleSub) send(v any) {
@@ -158,9 +161,9 @@ type Hub struct {
 	agents   map[string]*agentConn // nodeID -> conn
 	subs     map[string]map[*consoleSub]bool
 	stats    map[string]ServerStats
-	pending  map[string]chan AgentMessage // commandID -> waiter (Phase 3)
-	streams  map[string]*agentStream      // commandID -> chunk stream (audit #10)
-	termSubs map[string]*consoleSub       // terminal sessionID -> browser
+	pending  map[string]*pendingRequest // commandID -> waiter (Phase 3)
+	streams  map[string]*agentStream    // commandID -> chunk stream (audit #10)
+	termSubs map[string]*consoleSub     // terminal sessionID -> browser
 }
 
 func NewHub() *Hub {
@@ -168,7 +171,7 @@ func NewHub() *Hub {
 		agents:   map[string]*agentConn{},
 		subs:     map[string]map[*consoleSub]bool{},
 		stats:    map[string]ServerStats{},
-		pending:  map[string]chan AgentMessage{},
+		pending:  map[string]*pendingRequest{},
 		streams:  map[string]*agentStream{},
 		termSubs: map[string]*consoleSub{},
 	}
@@ -220,6 +223,12 @@ func (h *Hub) SendCommand(nodeID string, cmd AgentCommand) bool {
 	return conn.send(cmd) == nil
 }
 
+// pendingRequest is a SendRequest waiter bound to its node (#63).
+type pendingRequest struct {
+	nodeID string
+	ch     chan AgentMessage
+}
+
 // SendRequest sends a command and waits for its command_result.
 // Returns (result, delivered, timedOut).
 func (h *Hub) SendRequest(nodeID string, cmd AgentCommand, timeout time.Duration) (AgentMessage, bool, bool) {
@@ -228,7 +237,7 @@ func (h *Hub) SendRequest(nodeID string, cmd AgentCommand, timeout time.Duration
 	}
 	ch := make(chan AgentMessage, 1)
 	h.mu.Lock()
-	h.pending[cmd.CommandID] = ch
+	h.pending[cmd.CommandID] = &pendingRequest{nodeID: nodeID, ch: ch}
 	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()
@@ -251,14 +260,15 @@ func (h *Hub) SendRequest(nodeID string, cmd AgentCommand, timeout time.Duration
 // disconnect / handler exit) unblocks a producer waiting on a full
 // buffer so the agent read loop never wedges.
 type agentStream struct {
-	ch   chan AgentMessage
-	done chan struct{}
+	ch     chan AgentMessage
+	done   chan struct{}
+	nodeID string // owning node (#63)
 }
 
 // OpenStream registers a chunk stream for commandID. Call before
 // sending the command; CloseStream when done consuming.
-func (h *Hub) OpenStream(commandID string) *agentStream {
-	s := &agentStream{ch: make(chan AgentMessage, 16), done: make(chan struct{})}
+func (h *Hub) OpenStream(commandID, nodeID string) *agentStream {
+	s := &agentStream{ch: make(chan AgentMessage, 16), done: make(chan struct{}), nodeID: nodeID}
 	h.mu.Lock()
 	h.streams[commandID] = s
 	h.mu.Unlock()
@@ -402,6 +412,10 @@ func (s *Server) handleAgentMessage(node store.Node, msg AgentMessage) {
 			s.hub.mu.RLock()
 			sub := s.hub.termSubs[msg.SessionID]
 			s.hub.mu.RUnlock()
+			if sub != nil && sub.nodeID != "" && sub.nodeID != node.ID {
+				s.logger.Printf("agent terminal_data for foreign session node=%s session=%s", node.ID, msg.SessionID)
+				return
+			}
 			if sub != nil {
 				sub.send(msg)
 			}
@@ -411,7 +425,7 @@ func (s *Server) handleAgentMessage(node store.Node, msg AgentMessage) {
 		// the final command_result go to the registered stream.
 		if msg.CommandID != "" && (msg.Event == "backup_download_start" ||
 			msg.Event == "backup_chunk" || msg.Event == "command_result") {
-			if stream := s.hub.streamFor(msg.CommandID); stream != nil {
+			if stream := s.hub.streamFor(msg.CommandID); stream != nil && stream.nodeID == node.ID {
 				select {
 				case stream.ch <- msg:
 				case <-stream.done:
@@ -421,11 +435,15 @@ func (s *Server) handleAgentMessage(node store.Node, msg AgentMessage) {
 		}
 		if msg.Event == "command_result" && msg.CommandID != "" {
 			s.hub.mu.RLock()
-			ch := s.hub.pending[msg.CommandID]
+			pend := s.hub.pending[msg.CommandID]
 			s.hub.mu.RUnlock()
-			if ch != nil {
+			if pend != nil && pend.nodeID != node.ID {
+				s.logger.Printf("agent command_result for foreign command node=%s command=%s", node.ID, msg.CommandID)
+				return
+			}
+			if pend != nil {
 				select {
-				case ch <- msg:
+				case pend.ch <- msg:
 				default:
 				}
 				if msg.Status == "" {

@@ -47,10 +47,45 @@ var lookupIP = net.LookupIP
 
 var gitBranchRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`)
 
+// nonPublicCIDRs are special-purpose ranges net.IP helpers miss (#57):
+// CGNAT shared address space, documentation TEST-NETs, benchmarking,
+// IETF protocol assignments, 6to4 relay anycast (deprecated), and the
+// IPv6 documentation / discard / benchmarking prefixes.
+var nonPublicCIDRs = func() []*net.IPNet {
+	var out []*net.IPNet
+	for _, cidr := range []string{
+		"100.64.0.0/10",   // CGNAT shared address space
+		"192.0.0.0/24",    // IETF protocol assignments
+		"192.0.2.0/24",    // TEST-NET-1 documentation
+		"198.51.100.0/24", // TEST-NET-2 documentation
+		"203.0.113.0/24",  // TEST-NET-3 documentation
+		"198.18.0.0/15",   // benchmarking
+		"192.88.99.0/24",  // 6to4 relay anycast (deprecated)
+		"240.0.0.0/4",     // reserved (incl. broadcast)
+		"2001:db8::/32",   // IPv6 documentation
+		"100::/64",        // IPv6 discard-only
+		"2001:2::/48",     // IPv6 benchmarking
+		"fec0::/10",       // IPv6 site-local (deprecated)
+	} {
+		if _, n, err := net.ParseCIDR(cidr); err == nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}()
+
 func isPublicIP(ip net.IP) bool {
-	return ip != nil && !ip.IsLoopback() && !ip.IsPrivate() &&
-		!ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() &&
-		!ip.IsMulticast() && !ip.IsUnspecified()
+	if ip == nil || ip.IsLoopback() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	for _, n := range nonPublicCIDRs {
+		if n.Contains(ip) {
+			return false
+		}
+	}
+	return true
 }
 
 // validateGitConfig normalizes + validates git deploy config.

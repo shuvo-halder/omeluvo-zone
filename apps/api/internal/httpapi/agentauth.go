@@ -35,6 +35,7 @@ import (
 	"math/big"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/omeluvo-zone/api/internal/auth"
 	"github.com/omeluvo-zone/api/internal/store"
@@ -125,6 +126,12 @@ func serialMatches(presented, recorded string) bool {
 // It writes the 401 itself. The returned mode is "mtls-direct",
 // "mtls-forwarded" or "token-only" (for connect logging).
 func (s *Server) authenticateAgent(w http.ResponseWriter, r *http.Request) (store.Node, string, bool) {
+	return s.authenticateAgentMode(w, r, false)
+}
+
+// authenticateAgentMode: certRotate allows the token-only recovery
+// grace for an expired/expiring cert (see authenticateAgent docs).
+func (s *Server) authenticateAgentMode(w http.ResponseWriter, r *http.Request, certRotate bool) (store.Node, string, bool) {
 	token := bearerToken(r)
 	if token == "" {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "Agent token required.")
@@ -137,6 +144,15 @@ func (s *Server) authenticateAgent(w http.ResponseWriter, r *http.Request) (stor
 	}
 	identity := s.requestCertIdentity(r)
 	if !identity.present() {
+		if node.CertSerial != "" {
+			expired := node.CertExpiresAt != nil && time.Until(*node.CertExpiresAt) < 30*24*time.Hour
+			if !(certRotate && expired) {
+				s.audit(node.OwnerID, "agent.cert_required", node.ID+" token-only rejected (cert issued)")
+				writeError(w, http.StatusUnauthorized, "unauthorized",
+					"This node has an mTLS certificate; token-only agent auth is not accepted. Re-join the VPS or rotate the certificate.")
+				return store.Node{}, "", false
+			}
+		}
 		return node, "token-only", true
 	}
 	mismatch := ""

@@ -70,3 +70,42 @@ func TestConfinement(t *testing.T) {
 		t.Fatalf("download: %v %v", data, err)
 	}
 }
+
+// #58: a planted symlink at the old predictable temp path (and at the
+// target's sibling names) must not redirect the write outside.
+func TestWriteIgnoresPlantedTmpSymlink(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim")
+	if err := os.WriteFile(victim, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(dir, "app.conf.oz-tmp")); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteText("app.conf", "new content"); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Upload("up.bin", []byte("bytes")); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(victim)
+	if string(got) != "original" {
+		t.Fatalf("write escaped via planted symlink: victim = %q", got)
+	}
+	content, err := root.ReadText("app.conf")
+	if err != nil || content != "new content" {
+		t.Fatalf("app.conf = %q, %v", content, err)
+	}
+	// No temp litter left behind.
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".oz-tmp-") {
+			t.Fatalf("temp file left behind: %s", e.Name())
+		}
+	}
+}

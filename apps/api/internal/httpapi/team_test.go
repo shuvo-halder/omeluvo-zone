@@ -86,6 +86,9 @@ func (f *teamFixture) inviteAndAccept(t *testing.T, ownerToken, email, role stri
 	}
 	token := f.inviteToken(t)
 	actorToken, actorID := registerUser(t, f.h, email)
+	if err := f.st.SetUserEmailVerified(actorID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
 	code, body = doJSON(t, f.h, "POST", "/api/v1/team/invites/accept", actorToken,
 		map[string]any{"token": token})
 	if code != http.StatusCreated {
@@ -106,12 +109,22 @@ func TestTeamInviteAcceptExpiryReuseAndWrongEmail(t *testing.T) {
 	token := f.inviteToken(t)
 
 	// Wrong-email account cannot accept, and does not burn the token.
-	otherToken, _ := registerUser(t, f.h, "other@example.com")
+	otherToken, otherID := registerUser(t, f.h, "other@example.com")
+	_ = f.st.SetUserEmailVerified(otherID, time.Now().UTC())
 	code, _ = doJSON(t, f.h, "POST", "/api/v1/team/invites/accept", otherToken, map[string]any{"token": token})
 	if code != http.StatusBadRequest {
 		t.Fatalf("wrong-email accept: %d", code)
 	}
-	viewerToken, _ := registerUser(t, f.h, "viewer@example.com")
+	viewerToken, viewerID := registerUser(t, f.h, "viewer@example.com")
+	// #55: unverified account (possible impersonator) cannot accept,
+	// and the attempt does not burn the token.
+	code, _ = doJSON(t, f.h, "POST", "/api/v1/team/invites/accept", viewerToken, map[string]any{"token": token})
+	if code != http.StatusForbidden {
+		t.Fatalf("unverified accept: %d, want 403", code)
+	}
+	if err := f.st.SetUserEmailVerified(viewerID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
 	code, body = doJSON(t, f.h, "POST", "/api/v1/team/invites/accept", viewerToken, map[string]any{"token": token})
 	if code != http.StatusCreated {
 		t.Fatalf("accept: %d %v", code, body)
@@ -140,7 +153,8 @@ func TestTeamInviteAcceptExpiryReuseAndWrongEmail(t *testing.T) {
 	}, 10, now.Add(-8*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	lateToken, _ := registerUser(t, f.h, "late@example.com")
+	lateToken, lateID := registerUser(t, f.h, "late@example.com")
+	_ = f.st.SetUserEmailVerified(lateID, time.Now().UTC())
 	code, _ = doJSON(t, f.h, "POST", "/api/v1/team/invites/accept", lateToken, map[string]any{"token": expired})
 	if code != http.StatusBadRequest {
 		t.Fatalf("expired accept: %d", code)
@@ -177,7 +191,8 @@ func TestTeamSubuserLimitInviteAcceptAndDowngrade(t *testing.T) {
 		body := f.mails[idx]
 		raw := strings.Fields(body[strings.Index(body, "token=")+6:])[0]
 		token, _ := url.QueryUnescape(raw)
-		actorToken, _ := registerUser(t, f.h, email)
+		actorToken, actorID := registerUser(t, f.h, email)
+		_ = f.st.SetUserEmailVerified(actorID, time.Now().UTC())
 		code, resp := doJSON(t, f.h, "POST", "/api/v1/team/invites/accept", actorToken, map[string]any{"token": token})
 		if code != http.StatusCreated {
 			t.Fatalf("accept %s: %d %v", email, code, resp)
@@ -205,7 +220,8 @@ func TestTeamSubuserLimitInviteAcceptAndDowngrade(t *testing.T) {
 	}
 	eToken := f.inviteToken(t)
 	_ = f.st.UpdateUserPlan(f.ownerID, "free")
-	eActor, _ := registerUser(t, f.h, "e@example.com")
+	eActor, eID := registerUser(t, f.h, "e@example.com")
+	_ = f.st.SetUserEmailVerified(eID, time.Now().UTC())
 	code, _ = doJSON(t, f.h, "POST", "/api/v1/team/invites/accept", eActor, map[string]any{"token": eToken})
 	if code != http.StatusForbidden {
 		t.Fatalf("accept over limit: %d", code)

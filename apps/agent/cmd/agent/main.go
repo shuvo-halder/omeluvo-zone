@@ -170,7 +170,23 @@ func run(logger *slog.Logger) error {
 	dockerSocket := firstNonEmpty(*dockerFlag, os.Getenv("DOCKER_SOCKET"), "/var/run/docker.sock")
 	for {
 		logger.Info("starting panel channel", "docker_socket", dockerSocket)
-		err := channel.Run(ctx, channel.Config{
+		// #63: rotate the mTLS cert before expiry during runtime (not
+		// only at process start): hourly check, rotate via REST with
+		// the current identity, save, and reconnect on the new cert.
+		chanCtx, cancelChan := context.WithCancel(ctx)
+		rotated := make(chan struct{}, 1)
+		go watchCertRotation(chanCtx, logger, panelURL, statePath, &saved,
+			firstNonEmpty(*tlsCAFlag, os.Getenv("PANEL_TLS_CA")),
+			firstNonEmpty(*tlsCertFlag, os.Getenv("PANEL_TLS_CERT")),
+			firstNonEmpty(*tlsKeyFlag, os.Getenv("PANEL_TLS_KEY")),
+			func() {
+				select {
+				case rotated <- struct{}{}:
+				default:
+				}
+				cancelChan()
+			})
+		err := channel.Run(chanCtx, channel.Config{
 			PanelURL:     panelURL,
 			AgentToken:   saved.AgentToken,
 			AgentVersion: Version,
@@ -182,6 +198,13 @@ func run(logger *slog.Logger) error {
 			TLSCertPEM:   saved.CertPEM,
 			TLSKeyPEM:    saved.KeyPEM,
 		}, logger)
+		cancelChan()
+		select {
+		case <-rotated:
+			logger.Info("reconnecting with rotated mTLS certificate")
+			continue
+		default:
+		}
 		if err == nil || ctx.Err() != nil {
 			return err
 		}
@@ -254,4 +277,56 @@ func certExpiringSoon(expiresAt string) bool {
 		return true
 	}
 	return time.Until(exp) < 30*24*time.Hour
+}
+
+// watchCertRotation checks hourly (and immediately) whether the stored
+// cert expires within 30 days; if so it rotates via the panel REST API
+// using the current mTLS identity, persists the new material into
+// *saved + the state file, and calls onRotated to force a reconnect.
+func watchCertRotation(ctx context.Context, logger *slog.Logger, panelURL, statePath string, saved *state, caFile, certFile, keyFile string, onRotated func()) {
+	check := func() bool {
+		if saved.CertPEM == "" || !certExpiringSoon(saved.CertExpiresAt) {
+			return false
+		}
+		api, err := client.NewWithTLS(panelURL, client.TLSMaterial{
+			CAFile: caFile, CertFile: certFile, KeyFile: keyFile,
+			CAPEM: saved.CAPEM, CertPEM: saved.CertPEM, KeyPEM: saved.KeyPEM,
+		})
+		if err != nil {
+			logger.Warn("cert rotation: TLS client", "error", err)
+			return false
+		}
+		resp, err := api.RotateCert(ctx, saved.AgentToken)
+		if err != nil || resp.MTLS == nil {
+			logger.Warn("cert rotation failed; will retry", "error", err)
+			return false
+		}
+		saved.CertPEM = resp.MTLS.CertPEM
+		saved.KeyPEM = resp.MTLS.KeyPEM
+		saved.CAPEM = resp.MTLS.CAPEM
+		saved.CertExpiresAt = resp.MTLS.ExpiresAt
+		if err := saveState(statePath, *saved); err != nil {
+			logger.Warn("cert rotation: save state", "error", err)
+			return false
+		}
+		logger.Info("rotated mTLS client certificate", "expires_at", resp.MTLS.ExpiresAt)
+		return true
+	}
+	if check() {
+		onRotated()
+		return
+	}
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if check() {
+				onRotated()
+				return
+			}
+		}
+	}
 }

@@ -33,7 +33,7 @@ func TestLemonSqueezyCheckoutFakeServer(t *testing.T) {
 	defer srv.Close()
 	g := &LemonSqueezy{cfg: config.Config{
 		LemonSqueezyAPIKey: "ls_key", LemonSqueezyStoreID: "42",
-		LemonSqueezyVariantPro: "1001", LemonSqueezyVariantTeam: "1002",
+		LemonSqueezyVariantPro: "1001", LemonSqueezyVariantTeam: "1002", LemonSqueezyWebhookSecret: "ls_whsec",
 		LemonSqueezyAPIBase: srv.URL,
 	}, http: srv.Client()}
 	if !g.Configured() {
@@ -111,7 +111,7 @@ func TestLemonSqueezyRefundFakeServer(t *testing.T) {
 	defer srv.Close()
 	g := &LemonSqueezy{cfg: config.Config{
 		LemonSqueezyAPIKey: "k", LemonSqueezyStoreID: "1",
-		LemonSqueezyVariantPro: "2", LemonSqueezyVariantTeam: "3",
+		LemonSqueezyVariantPro: "2", LemonSqueezyVariantTeam: "3", LemonSqueezyWebhookSecret: "ls_whsec",
 		LemonSqueezyAPIBase: srv.URL,
 	}, http: srv.Client()}
 	res, err := g.Refund(context.Background(), RefundRequest{
@@ -142,7 +142,7 @@ func TestPaddleCheckoutFakeServer(t *testing.T) {
 	}))
 	defer srv.Close()
 	g := &Paddle{cfg: config.Config{
-		PaddleAPIKey: "pdl_key", PaddlePricePro: "pri_pro", PaddlePriceTeam: "pri_team",
+		PaddleAPIKey: "pdl_key", PaddlePricePro: "pri_pro", PaddlePriceTeam: "pri_team", PaddleWebhookSecret: "pdl_whsec",
 		PaddleEnv: "sandbox", PaddleAPIBase: srv.URL,
 	}, http: srv.Client()}
 	if !g.Configured() {
@@ -227,7 +227,7 @@ func TestPaddleRefundFakeServer(t *testing.T) {
 	}))
 	defer srv.Close()
 	g := &Paddle{cfg: config.Config{
-		PaddleAPIKey: "k", PaddlePricePro: "pri_pro", PaddlePriceTeam: "pri_team",
+		PaddleAPIKey: "k", PaddlePricePro: "pri_pro", PaddlePriceTeam: "pri_team", PaddleWebhookSecret: "pdl_whsec",
 		PaddleAPIBase: srv.URL,
 	}, http: srv.Client()}
 	res, err := g.Refund(context.Background(), RefundRequest{

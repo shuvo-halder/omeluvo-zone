@@ -36,7 +36,8 @@ func (g *Paddle) Name() string     { return "paddle" }
 func (g *Paddle) Currency() string { return "USD" }
 func (g *Paddle) Configured() bool {
 	return g.cfg.PaddleAPIKey != "" &&
-		g.cfg.PaddlePricePro != "" && g.cfg.PaddlePriceTeam != ""
+		g.cfg.PaddlePricePro != "" && g.cfg.PaddlePriceTeam != "" &&
+		g.cfg.PaddleWebhookSecret != "" // #64
 }
 
 func (g *Paddle) priceFor(planSlug string) string {

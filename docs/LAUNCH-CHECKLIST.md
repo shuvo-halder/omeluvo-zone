@@ -76,8 +76,9 @@ taking money. Outlines:
 ## Product decisions still open
 
 - [ ] Final one-click catalog for launch (current 10 + custom image).
-- [ ] Supported customer OS list confirmed: Ubuntu 22.04/24.04,
-      Debian 12, RHEL/Rocky/AlmaLinux/CentOS 9 (installer enforces).
+- [ ] Supported customer OS list confirmed: Ubuntu 20.04+, Debian
+      11/12/13, RHEL/Rocky/AlmaLinux/CentOS Stream 8/9/10, Fedora 39+
+      (installer enforces; EL10/Debian 13 Docker repos unverified live).
 - [ ] Backup storage: customer S3 only, or offer Omeluvo bucket quota
       on paid plans (cost + abuse implications)?
 - [ ] Beta invites: pick 5–10 friendly VPS owners, free Pro for

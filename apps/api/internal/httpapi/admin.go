@@ -747,6 +747,8 @@ func (s *Server) applyRefund(payment *store.Payment, amount int64, note string, 
 			invoice.UpdatedAt = now
 			_ = s.store.UpdateInvoice(invoice)
 		}
+		// #65: full refund schedules Free at period end.
+		s.downgradeForRefundOrDispute(*payment, now, false)
 	}
 }
 

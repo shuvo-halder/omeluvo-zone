@@ -28,7 +28,11 @@ type Stripe struct {
 
 func (g *Stripe) Name() string     { return "stripe" }
 func (g *Stripe) Currency() string { return "USD" }
-func (g *Stripe) Configured() bool { return g.cfg.StripeSecretKey != "" }
+func (g *Stripe) Configured() bool {
+	// #64: without the webhook secret payments succeed at Stripe but
+	// grants never land — report unconfigured instead.
+	return g.cfg.StripeSecretKey != "" && g.cfg.StripeWebhookSecret != ""
+}
 
 func (g *Stripe) CreateCheckout(ctx context.Context, req CheckoutRequest) (CheckoutResult, error) {
 	if !g.Configured() {

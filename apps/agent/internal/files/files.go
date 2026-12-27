@@ -4,6 +4,8 @@
 package files
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -196,11 +199,7 @@ func (r *Root) WriteText(rel, content string) error {
 	if err != nil {
 		return err
 	}
-	tmp := p + ".oz-tmp"
-	if err := os.WriteFile(tmp, []byte(content), mode); err != nil {
-		return err
-	}
-	return os.Rename(tmp, p)
+	return writeFileAtomic(p, []byte(content), mode)
 }
 
 // Upload writes raw bytes (size-capped by caller + here).
@@ -222,11 +221,7 @@ func (r *Root) Upload(rel string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	tmp := p + ".oz-tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, p)
+	return writeFileAtomic(p, data, 0o644)
 }
 
 // Download reads raw bytes (size-capped).
@@ -305,4 +300,64 @@ func (r *Root) Mkdir(rel string) error {
 	}
 	_, err = r.Resolve(rel)
 	return err
+}
+
+// writeFileAtomic writes via a random-named temp file in the target
+// directory and renames over the target. #58: the old predictable
+// "<path>.oz-tmp" name let a container process plant a symlink there
+// and redirect the root agent's write outside the volume (e.g.
+// /etc/cron.d). The temp is created O_EXCL|O_NOFOLLOW relative to an
+// O_NOFOLLOW directory fd (openat), so neither a planted symlink nor a
+// swapped parent directory can redirect it; renameat stays in that fd.
+func writeFileAtomic(p string, data []byte, mode fs.FileMode) error {
+	dir, base := filepath.Dir(p), filepath.Base(p)
+	dirFD, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(dirFD)
+	var tmpName string
+	var fd int
+	for attempt := 0; attempt < 16; attempt++ {
+		var rnd [12]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return err
+		}
+		tmpName = ".oz-tmp-" + hex.EncodeToString(rnd[:])
+		fd, err = syscall.Openat(dirFD, tmpName,
+			syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+		if err == nil {
+			break
+		}
+		if err != syscall.EEXIST {
+			return err
+		}
+	}
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), tmpName)
+	cleanup := func(err error) error {
+		f.Close()
+		_ = syscall.Unlinkat(dirFD, tmpName)
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Chmod(mode); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Sync(); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Close(); err != nil {
+		_ = syscall.Unlinkat(dirFD, tmpName)
+		return err
+	}
+	if err := syscall.Renameat(dirFD, tmpName, dirFD, base); err != nil {
+		_ = syscall.Unlinkat(dirFD, tmpName)
+		return err
+	}
+	return nil
 }

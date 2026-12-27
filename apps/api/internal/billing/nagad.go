@@ -22,7 +22,8 @@ import (
 // Nagad adapter: PG checkout initialize → complete → verify, with the
 // documented RSA scheme (sensitive data encrypted with the Nagad PG
 // public key, signed with the merchant private key; SHA256withRSA).
-// Default base URL is the Nagad sandbox. Merchant onboarding + key
+// Default base URL is Nagad production (#64); sandbox only when
+// NAGAD_BASE_URL is set explicitly. Merchant onboarding + key
 // exchange are owner steps (docs/PHASE4.md); without env credentials the
 // adapter reports not-configured instead of pretending to work.
 type Nagad struct {

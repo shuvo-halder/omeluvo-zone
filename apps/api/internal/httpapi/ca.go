@@ -157,7 +157,7 @@ func (s *Server) issueAgentCert(nodeID string) *issuedCert {
 // handleAgentCertRotate re-issues the caller's client certificate.
 // Authenticated by the agent bearer token, like heartbeat.
 func (s *Server) handleAgentCertRotate(w http.ResponseWriter, r *http.Request) {
-	node, _, ok := s.authenticateAgent(w, r)
+	node, _, ok := s.authenticateAgentMode(w, r, true)
 	if !ok {
 		return
 	}

@@ -98,6 +98,7 @@ func TestStripeGatewayRefundSuccessAndIdempotentRepeat(t *testing.T) {
 	defer fake.Close()
 	_, st, h := lifecycleServer(t, func(cfg *config.Config) {
 		cfg.StripeSecretKey = "sk_test_x"
+		cfg.StripeWebhookSecret = "whsec_test"
 		cfg.StripeAPIBase = fake.URL
 	})
 	_, invoiceID, paymentID := seedPaidPayment(t, st, "stripe", "cs_123", "pi_123")
@@ -147,6 +148,7 @@ func TestStripeGatewayRefundFailureLeavesPaymentPaid(t *testing.T) {
 	defer fake.Close()
 	_, st, h := lifecycleServer(t, func(cfg *config.Config) {
 		cfg.StripeSecretKey = "sk_test_x"
+		cfg.StripeWebhookSecret = "whsec_test"
 		cfg.StripeAPIBase = fake.URL
 	})
 	_, _, paymentID := seedPaidPayment(t, st, "stripe", "cs_9", "pi_9")
@@ -175,6 +177,7 @@ func TestStripeGatewayRefundFailureLeavesPaymentPaid(t *testing.T) {
 func TestManualLabelledRefunds(t *testing.T) {
 	_, st, h := lifecycleServer(t, func(cfg *config.Config) {
 		cfg.StripeSecretKey = "sk_test_x"
+		cfg.StripeWebhookSecret = "whsec_test"
 		cfg.StripeAPIBase = "http://127.0.0.1:1" // must not be called
 	})
 	token := adminToken(t, st, h)

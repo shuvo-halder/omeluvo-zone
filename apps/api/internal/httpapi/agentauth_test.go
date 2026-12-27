@@ -95,20 +95,20 @@ func TestForwardedCertBindingFromTrustedProxy(t *testing.T) {
 		"CN="+nodeID, "12345"); code != http.StatusUnauthorized {
 		t.Fatalf("cert serial mismatch: got %d, want 401", code)
 	}
-	// No certificate forwarded: token-only mode still works.
-	if code := heartbeatAs(t, h, agentToken, trusted, "", ""); code != http.StatusOK {
-		t.Fatalf("token-only via trusted proxy: got %d, want 200", code)
+	// #63: cert-issued node, no certificate forwarded: token-only rejected.
+	if code := heartbeatAs(t, h, agentToken, trusted, "", ""); code != http.StatusUnauthorized {
+		t.Fatalf("token-only cert-issued node: got %d, want 401", code)
 	}
 }
 
 func TestSpoofedCertHeadersFromUntrustedPeerIgnored(t *testing.T) {
 	_, h, _, nodeID, agentToken := agentAuthFixture(t)
-	// Direct (untrusted) peer spoofing a mismatched cert identity:
-	// headers are stripped/ignored, token auth decides -> 200. The
-	// spoof must neither reject a valid token nor (below) help a bad one.
+	// Direct (untrusted) peer spoofing a cert identity: headers are
+	// stripped/ignored, leaving token-only — rejected for a cert-issued
+	// node (#63), so spoofing cannot impersonate it.
 	if code := heartbeatAs(t, h, agentToken, "203.0.113.9:5555",
-		"CN=some-other-node", "999"); code != http.StatusOK {
-		t.Fatalf("spoofed headers from untrusted peer: got %d, want 200 (ignored)", code)
+		"CN=some-other-node", "999"); code != http.StatusUnauthorized {
+		t.Fatalf("spoofed headers from untrusted peer: got %d, want 401", code)
 	}
 	// Spoofed matching identity cannot rescue a bad token.
 	if code := heartbeatAs(t, h, "bogus-token", "203.0.113.9:5555",
@@ -116,8 +116,8 @@ func TestSpoofedCertHeadersFromUntrustedPeerIgnored(t *testing.T) {
 		t.Fatalf("bad token + spoofed cert: got %d, want 401", code)
 	}
 	// Default httptest peer is untrusted too.
-	if code := heartbeatAs(t, h, agentToken, "", "CN=some-other-node", "999"); code != http.StatusOK {
-		t.Fatalf("spoofed headers default peer: got %d, want 200", code)
+	if code := heartbeatAs(t, h, agentToken, "", "CN=some-other-node", "999"); code != http.StatusUnauthorized {
+		t.Fatalf("spoofed headers default peer: got %d, want 401", code)
 	}
 }
 
@@ -145,8 +145,12 @@ func TestAgentTokenRotateAndRevoke(t *testing.T) {
 	if code := heartbeatAs(t, h, agentToken, "", "", ""); code != http.StatusUnauthorized {
 		t.Fatalf("old token after rotate: got %d, want 401", code)
 	}
-	if code := heartbeatAs(t, h, newToken, "", "", ""); code != http.StatusOK {
-		t.Fatalf("new token after rotate: got %d, want 200", code)
+	node, _ := s.store.NodeByID(nodeID)
+	if code := heartbeatAs(t, h, newToken, "172.28.0.2:443", "CN="+nodeID, node.CertSerial); code != http.StatusOK {
+		t.Fatalf("new token + cert after rotate: got %d, want 200", code)
+	}
+	if code := heartbeatAs(t, h, newToken, "", "", ""); code != http.StatusUnauthorized {
+		t.Fatalf("new token token-only: got %d, want 401 (#63)", code)
 	}
 	// Cert rotation endpoint also rejects the old token.
 	if code, _ := doJSON(t, h, "POST", "/api/v1/agent/cert/rotate", agentToken, nil); code != http.StatusUnauthorized {
@@ -177,8 +181,9 @@ func TestAgentTokenRotateAndRevoke(t *testing.T) {
 		t.Fatalf("rotate after revoke (vps alias): %d %v", code, body)
 	}
 	revived, _ := body["agent_token"].(string)
-	if code := heartbeatAs(t, h, revived, "", "", ""); code != http.StatusOK {
-		t.Fatalf("revived token: got %d, want 200", code)
+	node, _ = s.store.NodeByID(nodeID)
+	if code := heartbeatAs(t, h, revived, "172.28.0.2:443", "CN="+nodeID, node.CertSerial); code != http.StatusOK {
+		t.Fatalf("revived token + cert: got %d, want 200", code)
 	}
 
 	// Audit trail carries both actions.

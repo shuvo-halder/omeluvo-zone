@@ -175,7 +175,7 @@ func SeedTemplates() []Template {
 				{Name: "ghost", Image: "ghost:latest", Main: true, ContainerPort: 2368, DependsOn: []string{"db"},
 					Volumes: []VolumeDef{{Name: "ghost-content", Mount: "/var/lib/ghost/content"}},
 					Env: map[string]string{
-						"url": "https://${DOMAIN}",
+						"url":              "https://${DOMAIN}",
 						"database__client": "mysql", "database__connection__host": "db",
 						"database__connection__user": "ghost", "database__connection__password": "${SECRET:db_password}",
 						"database__connection__database": "ghost",

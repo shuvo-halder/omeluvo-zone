@@ -181,7 +181,7 @@ type FirewallRule struct {
 }
 
 type FirewallState struct {
-	Backend  string   `json:"backend"` // ufw | nftables | iptables | none
+	Backend  string   `json:"backend"` // firewalld | ufw | nftables | iptables | none
 	SSHPort  int      `json:"ssh_port"`
 	Rules    []string `json:"rules"`
 	Raw      string   `json:"raw,omitempty"`
@@ -241,11 +241,24 @@ func ValidateRule(r FirewallRule) (FirewallRule, error) {
 	return r, nil
 }
 
-// backend detects the firewall tool: ufw first (most common on Ubuntu),
-// then nftables, then iptables.
-func (t *Tools) backend() string {
+// backend detects the *active* firewall (#60): firewalld first on the
+// RHEL family (raw nft/iptables rules there bypass firewalld and are
+// wiped on reload), then active ufw on Ubuntu/Debian, then nftables,
+// then iptables. An installed-but-inactive ufw/firewalld is skipped.
+func (t *Tools) backend(ctx context.Context) string {
+	if _, err := t.runner().LookPath("firewall-cmd"); err == nil {
+		if _, exit, err := t.runner().Run(ctx, "firewall-cmd", "--state"); err == nil && exit == 0 {
+			return "firewalld"
+		}
+	}
+	if _, err := t.runner().LookPath("ufw"); err == nil {
+		out, exit, err := t.runner().Run(ctx, "ufw", "status")
+		if err == nil && exit == 0 && strings.Contains(out, "Status: active") {
+			return "ufw"
+		}
+	}
 	for _, cand := range []struct{ bin, name string }{
-		{"ufw", "ufw"}, {"nft", "nftables"}, {"iptables", "iptables"},
+		{"nft", "nftables"}, {"iptables", "iptables"},
 	} {
 		if _, err := t.runner().LookPath(cand.bin); err == nil {
 			return cand.name
@@ -254,19 +267,50 @@ func (t *Tools) backend() string {
 	return "none"
 }
 
+// firewalldArgs builds permanent+runtime add/remove argument sets.
+// With a source, a rich rule; without, a plain port. Both permanent
+// and runtime are applied so rules survive reload/reboot (#60).
+func firewalldArgs(op string, r FirewallRule) [][]string {
+	var spec string
+	kind := "--add-port="
+	if op == "remove" {
+		kind = "--remove-port="
+	}
+	if r.Source != "" {
+		family := "ipv4"
+		if strings.Contains(r.Source, ":") {
+			family = "ipv6"
+		}
+		spec = fmt.Sprintf("rule family=%s source address=%s port port=%d protocol=%s accept",
+			family, r.Source, r.Port, r.Proto)
+		kind = "--add-rich-rule="
+		if op == "remove" {
+			kind = "--remove-rich-rule="
+		}
+	} else {
+		spec = fmt.Sprintf("%d/%s", r.Port, r.Proto)
+	}
+	return [][]string{
+		{"--permanent", kind + spec},
+		{kind + spec},
+	}
+}
+
 // FirewallList returns current rules from the detected backend.
 func (t *Tools) FirewallList(ctx context.Context) (FirewallState, error) {
-	backend := t.backend()
+	backend := t.backend(ctx)
 	state := FirewallState{Backend: backend, SSHPort: t.SSHPort(), Rules: []string{}}
 	if backend == "none" {
 		state.ReadOnly = true
-		state.Note = "No ufw, nftables or iptables found on this host."
+		state.Note = "No active firewalld/ufw, nftables or iptables found on this host."
 		return state, nil
 	}
 	var out string
 	var exit int
 	var err error
 	switch backend {
+	case "firewalld":
+		out, exit, err = t.runner().Run(ctx, "firewall-cmd", "--list-all")
 	case "ufw":
 		out, exit, err = t.runner().Run(ctx, "ufw", "status", "numbered")
 	case "nftables":
@@ -310,13 +354,24 @@ func (t *Tools) FirewallAddAllow(ctx context.Context, r FirewallRule) (FirewallS
 	if err != nil {
 		return FirewallState{}, err
 	}
-	backend := t.backend()
+	backend := t.backend(ctx)
 	if backend == "none" {
-		return FirewallState{}, errors.New("no firewall backend (ufw/nftables/iptables) found on this host")
+		return FirewallState{}, errors.New("no firewall backend (firewalld/ufw/nftables/iptables) found on this host")
 	}
 	var out string
 	var exit int
 	switch backend {
+	case "firewalld":
+		for _, args := range firewalldArgs("add", r) {
+			out, exit, err = t.runner().Run(ctx, "firewall-cmd", args...)
+			// ALREADY_ENABLED (exit 11) is idempotent success.
+			if exit == 11 {
+				exit = 0
+			}
+			if err != nil || exit != 0 {
+				break
+			}
+		}
 	case "ufw":
 		args := []string{"allow"}
 		if r.Source != "" {
@@ -370,13 +425,20 @@ func (t *Tools) FirewallRemoveAllow(ctx context.Context, r FirewallRule) (Firewa
 	if err := t.guardRemove(ctx, r); err != nil {
 		return FirewallState{}, err
 	}
-	backend := t.backend()
+	backend := t.backend(ctx)
 	if backend == "none" {
-		return FirewallState{}, errors.New("no firewall backend (ufw/nftables/iptables) found on this host")
+		return FirewallState{}, errors.New("no firewall backend (firewalld/ufw/nftables/iptables) found on this host")
 	}
 	var out string
 	var exit int
 	switch backend {
+	case "firewalld":
+		for _, args := range firewalldArgs("remove", r) {
+			out, exit, err = t.runner().Run(ctx, "firewall-cmd", args...)
+			if err != nil || exit != 0 {
+				break
+			}
+		}
 	case "ufw":
 		args := []string{"delete", "allow"}
 		if r.Source != "" {

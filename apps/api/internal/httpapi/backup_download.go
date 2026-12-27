@@ -91,7 +91,7 @@ func (s *Server) streamLocalBackupDownload(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	commandID := auth.NewID()
-	stream := s.hub.OpenStream(commandID)
+	stream := s.hub.OpenStream(commandID, srv.NodeID)
 	defer s.hub.CloseStream(commandID)
 	payload, _ := json.Marshal(map[string]any{"storage": b.Storage, "path": b.Path})
 	if !s.hub.SendCommand(srv.NodeID, AgentCommand{

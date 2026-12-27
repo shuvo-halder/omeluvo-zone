@@ -110,6 +110,12 @@ func (s *Server) sendVerificationEmail(user store.User) {
 	}
 	link := s.cfg.PanelPublicURL + "/verify-email?token=" + url.QueryEscape(token)
 	if !s.smtpConfigured() {
+		if s.cfg.IsProduction() {
+			// #55: a verification link in production logs is an
+			// account-takeover token for anyone with log access.
+			s.logger.Printf("email verification for %s cannot be sent: SMTP is unset (configure SMTP in Admin → Settings)", user.Email)
+			return
+		}
 		s.logger.Printf("email verification for %s (SMTP unset, dev link): %s", user.Email, link)
 		return
 	}

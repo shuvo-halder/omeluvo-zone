@@ -75,7 +75,7 @@ blocked (`403 account_suspended`).
 1. Apply for a bKash merchant account + tokenized checkout access
    (bKash merchant onboarding; needs trade license / business documents).
 2. Sandbox first: credentials from the bKash developer portal work against
-   `https://tokenized.sandbox.bka.sh/v1.2.0-beta` (the default).
+   `https://tokenized.pay.bka.sh/v1.2.0-beta` (the default); sandbox `https://tokenized.sandbox.bka.sh/v1.2.0-beta` only when set explicitly.
 3. Set `BKASH_APP_KEY`, `BKASH_APP_SECRET`, `BKASH_USERNAME`,
    `BKASH_PASSWORD`. For production also set
    `BKASH_BASE_URL=https://tokenized.pay.bka.sh/v1.2.0-beta`.
@@ -86,7 +86,7 @@ blocked (`403 account_suspended`).
 1. Apply for a Nagad merchant account; Nagad issues a merchant ID and
    exchanges RSA keys (you generate a keypair, send them the public key,
    they send theirs).
-2. Sandbox base: `https://sandbox-ssl.mynagad.com:10080/remote-payment-gateway-1.0/api/dfs`
+2. Production base (default): `https://api.mynagad.com/api/dfs`; sandbox `https://sandbox-ssl.mynagad.com:10080/remote-payment-gateway-1.0/api/dfs` only when set explicitly
    (default). Production base comes with the merchant account.
 3. Set `NAGAD_MERCHANT_ID`, `NAGAD_PUBLIC_KEY_PEM` (Nagad's public key),
    `NAGAD_PRIVATE_KEY_PEM` (your private key). PEM values may use literal
@@ -214,3 +214,8 @@ secrets are never shown in the admin UI (masked status only).
   VM) — first real VPS run is still the acceptance gate from Phases 1–3.
 - `install-agent.sh` is still not served; generated app secrets are still
   plaintext JSON in Postgres (Phase 5).
+
+Refund/dispute plan policy (#65): a full refund keeps the paid plan until
+period end (cancel scheduled, then Free); a charge dispute downgrades to
+Free immediately. Invoice payment grants are atomic (conditional
+open/overdue -> paid claim), so concurrent webhooks cannot double-extend.

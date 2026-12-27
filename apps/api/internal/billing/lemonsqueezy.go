@@ -33,7 +33,8 @@ func (g *LemonSqueezy) Name() string     { return "lemonsqueezy" }
 func (g *LemonSqueezy) Currency() string { return "USD" }
 func (g *LemonSqueezy) Configured() bool {
 	return g.cfg.LemonSqueezyAPIKey != "" && g.cfg.LemonSqueezyStoreID != "" &&
-		g.cfg.LemonSqueezyVariantPro != "" && g.cfg.LemonSqueezyVariantTeam != ""
+		g.cfg.LemonSqueezyVariantPro != "" && g.cfg.LemonSqueezyVariantTeam != "" &&
+		g.cfg.LemonSqueezyWebhookSecret != "" // #64
 }
 
 func (g *LemonSqueezy) variantFor(planSlug string) string {

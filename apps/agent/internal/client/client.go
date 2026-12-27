@@ -4,10 +4,13 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -26,6 +29,61 @@ func New(panelURL string) *Client {
 		PanelURL: strings.TrimRight(panelURL, "/"),
 		HTTP:     &http.Client{Timeout: 30 * time.Second},
 	}
+}
+
+// TLSMaterial is the agent's mTLS identity for REST calls (#63: the
+// REST client must use the same CA/cert as the WS channel, otherwise
+// cert rotation silently falls back to system roots + no client cert).
+type TLSMaterial struct {
+	CAFile, CertFile, KeyFile string
+	CAPEM, CertPEM, KeyPEM    string
+}
+
+// NewWithTLS returns a Client presenting the agent certificate and
+// verifying the panel against the panel CA when material is present.
+func NewWithTLS(panelURL string, m TLSMaterial) (*Client, error) {
+	c := New(panelURL)
+	if m.CAFile == "" && m.CertFile == "" && m.CertPEM == "" && m.CAPEM == "" {
+		return c, nil
+	}
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	caPEM := []byte(m.CAPEM)
+	if m.CAFile != "" {
+		data, err := os.ReadFile(m.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("read panel CA: %w", err)
+		}
+		caPEM = data
+	}
+	if len(caPEM) > 0 {
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("panel CA PEM did not parse")
+		}
+		tlsCfg.RootCAs = pool
+	}
+	switch {
+	case m.CertFile != "" || m.KeyFile != "":
+		cert, err := tls.LoadX509KeyPair(m.CertFile, m.KeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("load agent client cert: %w", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	case m.CertPEM != "" && m.KeyPEM != "":
+		cert, err := tls.X509KeyPair([]byte(m.CertPEM), []byte(m.KeyPEM))
+		if err != nil {
+			return nil, fmt.Errorf("parse agent client cert: %w", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	}
+	c.HTTP = &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: tlsCfg},
+	}
+	return c, nil
 }
 
 // HTTPError is a non-2xx panel response.

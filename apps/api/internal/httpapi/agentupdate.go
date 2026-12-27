@@ -115,7 +115,7 @@ func (s *Server) handleNodeAgentUpdate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.dispatchAgentUpdate(w, r, user, node)
+	s.dispatchAgentUpdate(w, r, user, node, false)
 }
 
 // handleAdminNodeAgentUpdate: POST /api/v1/admin/nodes/{id}/agent-update.
@@ -129,12 +129,21 @@ func (s *Server) handleAdminNodeAgentUpdate(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusNotFound, "not_found", "VPS not found.")
 		return
 	}
-	s.dispatchAgentUpdate(w, r, user, node)
+	s.dispatchAgentUpdate(w, r, user, node, true)
 }
 
-func (s *Server) dispatchAgentUpdate(w http.ResponseWriter, r *http.Request, actor store.User, node store.Node) {
+// dispatchAgentUpdate: platformAdmin may pass a custom download_url /
+// sha256; owners and team admins (#56) may only trigger the panel's
+// configured release — a custom URL is an arbitrary root binary on the
+// VPS, bypassing the host-tools opt-in.
+func (s *Server) dispatchAgentUpdate(w http.ResponseWriter, r *http.Request, actor store.User, node store.Node, platformAdmin bool) {
 	var req agentUpdateRequest
 	if r.ContentLength != 0 && !decodeJSON(w, r, &req) {
+		return
+	}
+	if !platformAdmin && (strings.TrimSpace(req.DownloadURL) != "" || strings.TrimSpace(req.SHA256) != "") {
+		writeError(w, http.StatusForbidden, "custom_update_forbidden",
+			"Custom download_url/sha256 is restricted to platform admins. Trigger the update without them to use the configured release.")
 		return
 	}
 	version := normalizeAgentVersion(req.Version)
@@ -173,7 +182,7 @@ func (s *Server) dispatchAgentUpdate(w http.ResponseWriter, r *http.Request, act
 	if sha == "" {
 		// Derive from the release checksum file next to the asset.
 		sumsURL := downloadURL[:strings.LastIndex(downloadURL, "/")+1] + "sha256sums.txt"
-		fetched, err := fetchReleaseChecksum(r.Context(), sumsURL, asset)
+		fetched, err := fetchReleaseChecksum(r.Context(), sumsURL, asset, !s.cfg.IsProduction())
 		if err != nil {
 			writeError(w, http.StatusBadGateway, "release_unavailable",
 				"Could not fetch the release checksum ("+err.Error()+"). Is the release published? Pass sha256 explicitly to override.")
@@ -226,15 +235,34 @@ func validAgentDownloadURL(raw string) bool {
 }
 
 // fetchReleaseChecksum reads a sha256sums.txt ("<hex>  <asset>" lines)
-// and returns the checksum for asset.
-func fetchReleaseChecksum(ctx context.Context, sumsURL, asset string) (string, error) {
+// and returns the checksum for asset. SSRF-guarded (#56): https only
+// (http loopback only when allowLoopback, i.e. non-production dev
+// mirrors/tests), every resolved IP must be public (checked again at
+// dial time against DNS rebinding), redirects capped and re-validated
+// per hop so a public URL cannot bounce the panel into private space.
+func fetchReleaseChecksum(ctx context.Context, sumsURL, asset string, allowLoopback bool) (string, error) {
+	if err := validateChecksumURL(sumsURL, allowLoopback); err != nil {
+		return "", err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext:         strictGuardedDialContext(allowLoopback),
+			TLSHandshakeTimeout: 5 * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			return validateChecksumURL(req.URL.String(), allowLoopback)
+		},
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sumsURL, nil)
 	if err != nil {
 		return "", err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -251,4 +279,46 @@ func fetchReleaseChecksum(ctx context.Context, sumsURL, asset string) (string, e
 		}
 	}
 	return "", fmt.Errorf("no checksum for %s in %s", asset, sumsURL)
+}
+
+func validateChecksumURL(raw string, allowLoopback bool) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid checksum URL")
+	}
+	if u.User != nil {
+		return fmt.Errorf("checksum URL must not contain credentials")
+	}
+	host := u.Hostname()
+	if u.Scheme == "http" {
+		if allowLoopback && isLoopbackHost(host) {
+			return nil
+		}
+		return fmt.Errorf("checksum URL must use https")
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("checksum URL must use https")
+	}
+	if isLoopbackHost(host) {
+		if allowLoopback {
+			return nil
+		}
+		return fmt.Errorf("checksum host must be public")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if !isPublicIP(ip) {
+			return fmt.Errorf("checksum host must be a public IP address")
+		}
+		return nil
+	}
+	ips, err := lookupIP(host)
+	if err != nil || len(ips) == 0 {
+		return fmt.Errorf("checksum host does not resolve")
+	}
+	for _, ip := range ips {
+		if !isPublicIP(ip) {
+			return fmt.Errorf("checksum host resolves to a non-public address")
+		}
+	}
+	return nil
 }
