@@ -107,15 +107,16 @@ func TestStripeZeroAmountAndCurrencyMismatchRejected(t *testing.T) {
 	// Paid but amount_total missing/0: old code skipped the amount check.
 	st, h, userID, invoice := seedStripePayment(t, "zero@example.com", "cs_zero")
 	payload := []byte(fmt.Sprintf(`{"id":"evt_zero","type":"checkout.session.completed","data":{"object":{"id":"cs_zero","status":"complete","payment_status":"paid","amount_total":0,"currency":"usd","metadata":{"invoice_id":%q}}}}`, invoice.ID))
-	if code := stripeWebhook(t, h, payload, "whsec_test"); code != http.StatusOK {
-		t.Fatalf("webhook: %d", code)
+	// #54: processing failure = 500, event unrecorded for retry.
+	if code := stripeWebhook(t, h, payload, "whsec_test"); code != http.StatusInternalServerError {
+		t.Fatalf("webhook: %d want 500", code)
 	}
 	assertNotGranted(t, st, userID, invoice)
 
 	// Paid, right amount, wrong currency.
 	st, h, userID, invoice = seedStripePayment(t, "eur@example.com", "cs_eur")
 	payload = []byte(fmt.Sprintf(`{"id":"evt_eur","type":"checkout.session.completed","data":{"object":{"id":"cs_eur","status":"complete","payment_status":"paid","amount_total":499,"currency":"eur","metadata":{"invoice_id":%q}}}}`, invoice.ID))
-	if code := stripeWebhook(t, h, payload, "whsec_test"); code != http.StatusOK {
+	if code := stripeWebhook(t, h, payload, "whsec_test"); code != http.StatusInternalServerError {
 		t.Fatalf("webhook: %d", code)
 	}
 	assertNotGranted(t, st, userID, invoice)
@@ -123,7 +124,7 @@ func TestStripeZeroAmountAndCurrencyMismatchRejected(t *testing.T) {
 	// Paid, wrong amount.
 	st, h, userID, invoice = seedStripePayment(t, "short@example.com", "cs_short")
 	payload = []byte(fmt.Sprintf(`{"id":"evt_short","type":"checkout.session.completed","data":{"object":{"id":"cs_short","status":"complete","payment_status":"paid","amount_total":100,"currency":"usd","metadata":{"invoice_id":%q}}}}`, invoice.ID))
-	if code := stripeWebhook(t, h, payload, "whsec_test"); code != http.StatusOK {
+	if code := stripeWebhook(t, h, payload, "whsec_test"); code != http.StatusInternalServerError {
 		t.Fatalf("webhook: %d", code)
 	}
 	assertNotGranted(t, st, userID, invoice)

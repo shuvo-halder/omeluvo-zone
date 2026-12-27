@@ -9,7 +9,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -42,6 +45,37 @@ type state struct {
 	KeyPEM        string `json:"key_pem,omitempty"`
 	CAPEM         string `json:"ca_pem,omitempty"`
 	CertExpiresAt string `json:"cert_expires_at,omitempty"`
+	// JoinTokenHash is the SHA-256 of the join token that produced this
+	// credential. The installer persists JOIN_TOKEN in agent.env, so on
+	// restart the same (already consumed) token is presented again and
+	// must be ignored; a *different* token means the operator explicitly
+	// re-joined (e.g. after token rotation/revocation bricked the old
+	// credential) and must re-register, replacing this state.
+	JoinTokenHash string `json:"join_token_hash,omitempty"`
+}
+
+// joinTokenHash fingerprints a join token without storing it.
+func joinTokenHash(token string) string {
+	if token == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// shouldRegister decides between the saved credential and a presented
+// join token. A presented token that differs from the one recorded in
+// the state wins (#48: rotate/revoke recovery). Legacy state without a
+// recorded hash must ignore the presented token: it is almost certainly
+// the stale, already-consumed JOIN_TOKEN persisted in agent.env, and
+// re-registering with it crash-loops the node. An explicit re-join goes
+// through the installer, which clears the state file on --token re-run,
+// so no saved credential remains to protect in that path.
+func shouldRegister(saved state, joinToken string) bool {
+	if saved.NodeID == "" || saved.AgentToken == "" {
+		return true
+	}
+	return joinToken != "" && saved.JoinTokenHash != "" && joinTokenHash(joinToken) != saved.JoinTokenHash
 }
 
 func main() {
@@ -83,9 +117,7 @@ func run(logger *slog.Logger) error {
 		"cpu_cores", info.Capacity.CPUCores, "memory_mb", info.Capacity.MemoryMB, "disk_mb", info.Capacity.DiskMB)
 
 	heartbeatInterval := defaultHeartbeatInterval
-	if saved.NodeID != "" && saved.AgentToken != "" {
-		logger.Info("using saved agent credential", "node_id", saved.NodeID, "state", statePath)
-	} else {
+	register := func() error {
 		if joinToken == "" {
 			return fmt.Errorf("no saved credential at %s and no join token given (--token or JOIN_TOKEN)", statePath)
 		}
@@ -101,10 +133,11 @@ func run(logger *slog.Logger) error {
 			return fmt.Errorf("register with panel: %w", err)
 		}
 		saved = state{
-			NodeID:     resp.NodeID,
-			AgentToken: resp.AgentToken,
-			PanelURL:   panelURL,
-			SavedAt:    time.Now().UTC().Format(time.RFC3339),
+			NodeID:        resp.NodeID,
+			AgentToken:    resp.AgentToken,
+			PanelURL:      panelURL,
+			SavedAt:       time.Now().UTC().Format(time.RFC3339),
+			JoinTokenHash: joinTokenHash(joinToken),
 		}
 		if resp.MTLS != nil {
 			saved.CertPEM = resp.MTLS.CertPEM
@@ -120,41 +153,50 @@ func run(logger *slog.Logger) error {
 			heartbeatInterval = time.Duration(resp.HeartbeatIntervalSeconds) * time.Second
 		}
 		logger.Info("registered with panel", "node_id", saved.NodeID, "heartbeat_interval", heartbeatInterval.String())
+		return nil
 	}
-
-	// Rotate the client certificate when it is missing or expiring soon.
-	// Failure is non-fatal: the bearer token still authenticates.
-	if saved.CertPEM == "" || certExpiringSoon(saved.CertExpiresAt) {
-		if rotated, err := api.RotateCert(ctx, saved.AgentToken); err == nil && rotated.MTLS != nil {
-			saved.CertPEM = rotated.MTLS.CertPEM
-			saved.KeyPEM = rotated.MTLS.KeyPEM
-			saved.CAPEM = rotated.MTLS.CAPEM
-			saved.CertExpiresAt = rotated.MTLS.ExpiresAt
-			if err := saveState(statePath, saved); err != nil {
-				logger.Warn("save rotated certificate state", "error", err)
-			} else {
-				logger.Info("rotated mTLS client certificate", "expires_at", rotated.MTLS.ExpiresAt)
-			}
-		} else if err != nil {
-			logger.Info("certificate rotation not available (token-only panel?)", "error", err)
+	if shouldRegister(saved, joinToken) {
+		if saved.NodeID != "" {
+			logger.Info("explicit join token presented; re-registering and replacing saved credential", "old_node_id", saved.NodeID)
 		}
+		if err := register(); err != nil {
+			return err
+		}
+	} else {
+		logger.Info("using saved agent credential", "node_id", saved.NodeID, "state", statePath)
 	}
 
 	_ = heartbeatInterval // heartbeat now rides the WebSocket channel
 	dockerSocket := firstNonEmpty(*dockerFlag, os.Getenv("DOCKER_SOCKET"), "/var/run/docker.sock")
-	logger.Info("starting panel channel", "docker_socket", dockerSocket)
-	return channel.Run(ctx, channel.Config{
-		PanelURL:     panelURL,
-		AgentToken:   saved.AgentToken,
-		AgentVersion: Version,
-		DockerSocket: dockerSocket,
-		TLSCAFile:    firstNonEmpty(*tlsCAFlag, os.Getenv("PANEL_TLS_CA")),
-		TLSCertFile:  firstNonEmpty(*tlsCertFlag, os.Getenv("PANEL_TLS_CERT")),
-		TLSKeyFile:   firstNonEmpty(*tlsKeyFlag, os.Getenv("PANEL_TLS_KEY")),
-		TLSCAPEM:     saved.CAPEM,
-		TLSCertPEM:   saved.CertPEM,
-		TLSKeyPEM:    saved.KeyPEM,
-	}, logger)
+	for {
+		logger.Info("starting panel channel", "docker_socket", dockerSocket)
+		err := channel.Run(ctx, channel.Config{
+			PanelURL:     panelURL,
+			AgentToken:   saved.AgentToken,
+			AgentVersion: Version,
+			DockerSocket: dockerSocket,
+			TLSCAFile:    firstNonEmpty(*tlsCAFlag, os.Getenv("PANEL_TLS_CA")),
+			TLSCertFile:  firstNonEmpty(*tlsCertFlag, os.Getenv("PANEL_TLS_CERT")),
+			TLSKeyFile:   firstNonEmpty(*tlsKeyFlag, os.Getenv("PANEL_TLS_KEY")),
+			TLSCAPEM:     saved.CAPEM,
+			TLSCertPEM:   saved.CertPEM,
+			TLSKeyPEM:    saved.KeyPEM,
+		}, logger)
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+		// Credential rotated/revoked panel-side: with a fresh join token
+		// available, re-register instead of crash-looping (#48). The
+		// consumed-token hash check prevents looping on a spent token.
+		if errors.Is(err, channel.ErrUnauthorized) && shouldRegister(saved, joinToken) {
+			logger.Warn("panel rejected saved credential; re-registering with presented join token")
+			if rerr := register(); rerr != nil {
+				return rerr
+			}
+			continue
+		}
+		return err
+	}
 }
 
 func loadState(path string) (state, error) {

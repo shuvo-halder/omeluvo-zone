@@ -85,7 +85,7 @@ func paymentJSON(v store.Payment) map[string]any {
 		"refund_amount_minor": v.RefundAmountMinor, "refunded_at": tsPtr(v.RefundedAt),
 		"dispute_status": v.DisputeStatus, "dispute_ref": v.DisputeRef,
 		"disputed_at": tsPtr(v.DisputedAt),
-		"created_at": v.CreatedAt.UTC().Format(time.RFC3339),
+		"created_at":  v.CreatedAt.UTC().Format(time.RFC3339),
 	}
 }
 
@@ -292,10 +292,35 @@ func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
 }
 
 // applyPaidInvoice activates/renews the subscription for a paid invoice.
-// Idempotent: paying an already-paid invoice changes nothing.
-func (s *Server) applyPaidInvoice(invoice store.Invoice, payment store.Payment, now time.Time) {
-	if invoice.Status == "paid" {
-		return
+// Only open/overdue invoices grant (#53): a payment landing on a void or
+// refunded invoice, or a second payment on an already-paid invoice
+// (double charge), is recorded as paid and audit-alarmed for refund —
+// never silently left pending, never granted. Returns true when the
+// subscription was granted/renewed.
+func (s *Server) applyPaidInvoice(invoice store.Invoice, payment store.Payment, now time.Time) bool {
+	// Re-read: the caller's copy may be stale (concurrent webhook +
+	// callback, admin void racing a gateway session).
+	if fresh, ok := s.store.InvoiceByID(invoice.ID); ok {
+		invoice = fresh
+	}
+	if invoice.Status != "open" && invoice.Status != "overdue" {
+		if invoice.Status == "paid" && payment.Status == "paid" {
+			return false // webhook replay of the granting payment: no-op
+		}
+		if payment.Status != "paid" {
+			payment.Status = "paid"
+			payment.UpdatedAt = now
+			_ = s.store.UpdatePayment(payment)
+		}
+		action := "billing.paid_non_open_invoice"
+		if invoice.Status == "paid" {
+			action = "billing.double_charge"
+		}
+		s.audit(payment.UserID, action,
+			fmt.Sprintf("%s invoice_status=%s payment=%s gateway=%s amount=%d %s — refund required, no grant",
+				invoice.Number, invoice.Status, payment.ID, payment.Gateway, payment.AmountMinor, payment.Currency))
+		s.logger.Printf("billing: %s invoice=%s status=%s payment=%s", action, invoice.Number, invoice.Status, payment.ID)
+		return false
 	}
 	payment.Status = "paid"
 	payment.UpdatedAt = now
@@ -308,7 +333,7 @@ func (s *Server) applyPaidInvoice(invoice store.Invoice, payment store.Payment, 
 
 	user, ok := s.store.UserByID(invoice.UserID)
 	if !ok {
-		return
+		return false
 	}
 	sub := s.ensureSubscription(user)
 	start := now
@@ -336,6 +361,7 @@ func (s *Server) applyPaidInvoice(invoice store.Invoice, payment store.Payment, 
 	s.audit(user.ID, "billing.invoice_paid", invoice.Number+" plan="+invoice.PlanSlug)
 	s.emitWebhook(user.ID, "payment.succeeded", map[string]any{"invoice_id": invoice.ID, "invoice_number": invoice.Number, "amount_minor": invoice.AmountMinor, "currency": invoice.Currency, "gateway": payment.Gateway, "plan": invoice.PlanSlug})
 	s.emitWebhook(user.ID, "subscription.changed", map[string]any{"plan": invoice.PlanSlug, "status": "active"})
+	return true
 }
 
 func (s *Server) failPayment(payment store.Payment, raw string) {
@@ -508,20 +534,13 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_event", "Webhook event is malformed.")
 		return
 	}
-	now := time.Now().UTC()
-	inserted, err := s.store.RecordWebhookEvent(store.WebhookEvent{
-		ID: auth.NewID(), Gateway: "stripe", EventID: event.ID, EventType: event.Type,
-		Payload: string(body), ProcessedAt: &now, CreatedAt: now,
-	})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Could not record webhook.")
-		return
-	}
-	if !inserted {
-		writeJSON(w, http.StatusOK, map[string]any{"received": true, "duplicate": true})
-		return
-	}
+	// #54 process-then-record: recording first meant a crash/mismatch
+	// lost the grant forever (retry deduped as duplicate). Processing
+	// is idempotent (paid-payment replay guard, cumulative refund
+	// deltas), so replays are safe; failures return 500 unrecorded so
+	// Stripe retries.
 	obj := event.Data.Object
+	processingFailed := false
 	// Granting events and what "paid" means for each (audit issue #4):
 	// a completed Checkout Session is NOT necessarily paid — delayed
 	// payment methods complete with payment_status="unpaid" and only
@@ -556,6 +575,7 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		if !ok {
 			s.logger.Printf("stripe webhook %s: no matching payment (object %s)", event.ID, obj.ID)
+			processingFailed = true
 			break
 		}
 		// Capture the refund reference: checkout sessions carry
@@ -564,11 +584,14 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		if paymentRef == "" && strings.HasPrefix(obj.ID, "pi_") {
 			paymentRef = obj.ID
 		}
-		// Strict amount+currency check inside; mismatch = audit+reject.
-		s.verifyAndApply(payment, billing.VerifyResult{
+		// Strict amount+currency check inside; mismatch = audit+reject
+		// and 500 so Stripe retries (event stays unrecorded).
+		if !s.verifyAndApply(payment, billing.VerifyResult{
 			Paid: true, AmountMinor: amount, Currency: strings.ToUpper(obj.Currency),
 			GatewayTxnID: obj.ID, GatewayPaymentRef: paymentRef, Raw: string(body),
-		})
+		}) {
+			processingFailed = true
+		}
 	case event.Type == "checkout.session.completed" ||
 		event.Type == "checkout.session.async_payment_succeeded":
 		// Completed but not paid (async method pending/failed): grant
@@ -654,7 +677,11 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			s.failPayment(payment, string(body))
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"received": true})
+	if processingFailed {
+		writeError(w, http.StatusInternalServerError, "processing_failed", "Webhook processing failed; please retry.")
+		return
+	}
+	s.finishGatewayEvent(w, "stripe", event.ID, event.Type, body)
 }
 
 // findStripePayment locates a payment by payment_intent / charge ref
@@ -708,6 +735,27 @@ func (s *Server) handleCancelSubscription(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"subscription": subscriptionJSON(sub)})
 }
 
+// planRankCompare orders plans for upgrade/downgrade decisions:
+// price first (USD cents, then BDT paisa), then resource limits.
+func planRankCompare(a, b store.Plan) int {
+	for _, pair := range [][2]int{
+		{a.PriceUSDCents, b.PriceUSDCents},
+		{a.PriceBDTPaisa, b.PriceBDTPaisa},
+		{a.NodeLimit, b.NodeLimit},
+		{a.ServerLimit, b.ServerLimit},
+		{a.SubuserLimit, b.SubuserLimit},
+		{a.BackupLimit, b.BackupLimit},
+	} {
+		if pair[0] != pair[1] {
+			if pair[0] > pair[1] {
+				return 1
+			}
+			return -1
+		}
+	}
+	return 0
+}
+
 type downgradeRequest struct {
 	PlanSlug string `json:"plan_slug"`
 }
@@ -727,6 +775,18 @@ func (s *Server) handleDowngrade(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sub := s.ensureSubscription(user)
+	// #51 paywall bypass: this endpoint must never grant a higher plan.
+	// Rank by price (USD, then BDT), then limits; upgrades go through
+	// checkout. Equal rank (same plan) is allowed as a no-op/schedule.
+	current, found := s.store.PlanBySlug(sub.PlanSlug)
+	if !found {
+		current, _ = s.store.PlanBySlug("free")
+	}
+	if planRankCompare(plan, current) > 0 {
+		writeError(w, http.StatusBadRequest, "validation_error",
+			"That is an upgrade, not a downgrade. Use checkout to upgrade your plan.")
+		return
+	}
 	now := time.Now().UTC()
 	// Downgrades apply at period end (no refunds/proration in Phase 4);
 	// data is never deleted — limits just block new creation afterwards.
@@ -918,7 +978,10 @@ func (s *Server) downgradeToFree(sub store.Subscription, user store.User, now ti
 // verifyAndApply before any grant. Refund events go through the same
 // applyRefund bookkeeping as admin gateway refunds.
 
-func (s *Server) recordGatewayEvent(w http.ResponseWriter, gateway, eventID, eventType string, body []byte) bool {
+// finishGatewayEvent records the event AFTER successful processing
+// (#54) and writes the ack. A duplicate here means a replay that was
+// reprocessed idempotently.
+func (s *Server) finishGatewayEvent(w http.ResponseWriter, gateway, eventID, eventType string, body []byte) {
 	now := time.Now().UTC()
 	inserted, err := s.store.RecordWebhookEvent(store.WebhookEvent{
 		ID: auth.NewID(), Gateway: gateway, EventID: eventID, EventType: eventType,
@@ -926,13 +989,13 @@ func (s *Server) recordGatewayEvent(w http.ResponseWriter, gateway, eventID, eve
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Could not record webhook.")
-		return false
+		return
 	}
 	if !inserted {
 		writeJSON(w, http.StatusOK, map[string]any{"received": true, "duplicate": true})
-		return false
+		return
 	}
-	return true
+	writeJSON(w, http.StatusOK, map[string]any{"received": true})
 }
 
 // findGatewayPayment locates a payment by gateway txn id, else by the
@@ -1022,9 +1085,7 @@ func (s *Server) handleLemonSqueezyWebhook(w http.ResponseWriter, r *http.Reques
 	eventID := fmt.Sprintf("%s:%s:%s:%d:%d", event.Meta.EventName, event.Data.ID,
 		event.Data.Attributes.Status, event.Data.Attributes.Total,
 		event.Data.Attributes.RefundedAmount)
-	if !s.recordGatewayEvent(w, "lemonsqueezy", eventID, event.Meta.EventName, body) {
-		return
-	}
+	processingFailed := false
 	attrs := event.Data.Attributes
 	invoiceID := event.Meta.CustomData["invoice_id"]
 	switch event.Meta.EventName {
@@ -1041,7 +1102,11 @@ func (s *Server) handleLemonSqueezyWebhook(w http.ResponseWriter, r *http.Reques
 		}
 		payment, ok := s.findGatewayPayment("lemonsqueezy", "", invoiceID, "pending")
 		if !ok {
-			s.logger.Printf("lemonsqueezy webhook %s: no matching pending payment (invoice %s)", eventID, invoiceID)
+			// Already-paid payment = replay, fine; otherwise retry.
+			if _, paid := s.findGatewayPayment("lemonsqueezy", "", invoiceID, "paid"); !paid {
+				s.logger.Printf("lemonsqueezy webhook %s: no matching pending payment (invoice %s)", eventID, invoiceID)
+				processingFailed = true
+			}
 			break
 		}
 		// Refund reference: the order id (subscription invoices carry
@@ -1050,10 +1115,12 @@ func (s *Server) handleLemonSqueezyWebhook(w http.ResponseWriter, r *http.Reques
 		if attrs.OrderID != 0 {
 			paymentRef = fmt.Sprintf("%d", attrs.OrderID)
 		}
-		s.verifyAndApply(payment, billing.VerifyResult{
+		if !s.verifyAndApply(payment, billing.VerifyResult{
 			Paid: true, AmountMinor: attrs.Total, Currency: strings.ToUpper(attrs.Currency),
 			GatewayTxnID: event.Data.ID, GatewayPaymentRef: paymentRef, Raw: string(body),
-		})
+		}) {
+			processingFailed = true
+		}
 	case "order_refunded":
 		payment, ok := s.findGatewayPayment("lemonsqueezy", "", invoiceID, "paid", "partially_refunded")
 		if !ok {
@@ -1067,7 +1134,11 @@ func (s *Server) handleLemonSqueezyWebhook(w http.ResponseWriter, r *http.Reques
 		}
 		s.applyWebhookRefund(payment, total-payment.RefundAmountMinor, event.Data.ID, body)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"received": true})
+	if processingFailed {
+		writeError(w, http.StatusInternalServerError, "processing_failed", "Webhook processing failed; please retry.")
+		return
+	}
+	s.finishGatewayEvent(w, "lemonsqueezy", eventID, event.Meta.EventName, body)
 }
 
 func (s *Server) handlePaddleWebhook(w http.ResponseWriter, r *http.Request) {
@@ -1105,9 +1176,7 @@ func (s *Server) handlePaddleWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_event", "Webhook event is malformed.")
 		return
 	}
-	if !s.recordGatewayEvent(w, "paddle", event.EventID, event.EventType, body) {
-		return
-	}
+	processingFailed := false
 	data := event.Data
 	invoiceID := data.CustomData["invoice_id"]
 	switch event.EventType {
@@ -1118,17 +1187,22 @@ func (s *Server) handlePaddleWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		payment, ok := s.findGatewayPayment("paddle", data.ID, invoiceID, "pending")
 		if !ok {
-			s.logger.Printf("paddle webhook %s: no matching pending payment (txn %s)", event.EventID, data.ID)
+			if _, paid := s.findGatewayPayment("paddle", data.ID, invoiceID, "paid"); !paid {
+				s.logger.Printf("paddle webhook %s: no matching pending payment (txn %s)", event.EventID, data.ID)
+				processingFailed = true
+			}
 			break
 		}
 		amount, err := billing.ParseMinorAmount(data.Details.Totals.GrandTotal)
 		if err != nil {
 			amount = 0 // strict check in verifyAndApply rejects + audits
 		}
-		s.verifyAndApply(payment, billing.VerifyResult{
+		if !s.verifyAndApply(payment, billing.VerifyResult{
 			Paid: true, AmountMinor: amount, Currency: strings.ToUpper(data.CurrencyCode),
 			GatewayTxnID: data.ID, GatewayPaymentRef: data.ID, Raw: string(body),
-		})
+		}) {
+			processingFailed = true
+		}
 	case "transaction.payment_failed", "transaction.canceled":
 		if payment, ok := s.findGatewayPayment("paddle", data.ID, invoiceID, "pending"); ok {
 			s.failPayment(payment, string(body))
@@ -1152,5 +1226,9 @@ func (s *Server) handlePaddleWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		s.applyWebhookRefund(payment, amount, data.ID, body)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"received": true})
+	if processingFailed {
+		writeError(w, http.StatusInternalServerError, "processing_failed", "Webhook processing failed; please retry.")
+		return
+	}
+	s.finishGatewayEvent(w, "paddle", event.EventID, event.EventType, body)
 }

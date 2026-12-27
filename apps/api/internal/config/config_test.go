@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestParseTrustedProxies(t *testing.T) {
 	if got, err := ParseTrustedProxies(""); err != nil || len(got) != 0 {
@@ -21,5 +24,13 @@ func TestParseTrustedProxies(t *testing.T) {
 	}
 	if _, err := ParseTrustedProxies("10.0.0.0/33"); err == nil {
 		t.Fatal("invalid CIDR accepted")
+	}
+}
+
+// #50: default join-token TTL must outlast a slow Docker install.
+func TestJoinTokenTTLDefault(t *testing.T) {
+	t.Setenv("JOIN_TOKEN_TTL_MINUTES", "")
+	if got := Load().JoinTokenTTL; got != 2*time.Hour {
+		t.Fatalf("default JoinTokenTTL = %v, want 2h", got)
 	}
 }

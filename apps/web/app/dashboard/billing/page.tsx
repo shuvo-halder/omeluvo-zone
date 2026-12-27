@@ -1,7 +1,7 @@
 "use client";
 
 import { useT } from "@/lib/i18n";
-import { SkeletonCards, StatusBadge } from "@/components/ui";
+import { SkeletonCards, StatusBadge, useConfirm } from "@/components/ui";
 
 import { useCallback, useEffect, useState } from "react";
 import {
@@ -18,6 +18,7 @@ const GATEWAY_LABELS: Record<string, string> = {
 
 export default function BillingPage() {
   const { t } = useT();
+  const confirm = useConfirm();
   const [data, setData] = useState<BillingResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -45,11 +46,11 @@ export default function BillingPage() {
     else if (params.get("checkout") === "failed") setError("Payment was not completed. You can try again below.");
   }, [load]);
 
-  async function upgrade(planSlug: string) {
-    setBusy(planSlug); setError(null); setNotice(null);
+  async function upgrade(planSlug: string, gw: string = gateway, busyKey: string = planSlug) {
+    setBusy(busyKey); setError(null); setNotice(null);
     try {
-      const result = await checkout(planSlug, gateway);
-      if (gateway === "mock") {
+      const result = await checkout(planSlug, gw);
+      if (gw === "mock") {
         await mockComplete(result.payment.id);
         setNotice("Mock payment completed (dev/test only — no real money moved). Plan upgraded.");
         await load();
@@ -63,6 +64,40 @@ export default function BillingPage() {
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Checkout failed.");
     } finally { setBusy(null); }
+  }
+
+  // #52: renewal invoices must be payable. Checkout reuses the open
+  // invoice for the same plan+currency+amount, so paying an invoice is
+  // a checkout for its plan via a gateway that charges its currency.
+  async function payInvoice(inv: Invoice) {
+    if (!data) return;
+    const configured = data.gateways.filter((g) => g.configured);
+    const selected = configured.find((g) => g.name === gateway);
+    const gw = selected && (selected.currency === "" || selected.currency === inv.currency)
+      ? selected
+      : configured.find((g) => g.currency === inv.currency) ?? configured.find((g) => g.currency === "");
+    if (!gw) {
+      setError(`No configured payment gateway charges in ${inv.currency}. Contact support.`);
+      return;
+    }
+    const ok = await confirm({
+      title: `Pay invoice ${inv.number}?`,
+      message: `${formatMoney(inv.amount_minor, inv.currency)} for the ${inv.plan_slug} plan via ${GATEWAY_LABELS[gw.name] ?? gw.name}.`,
+      confirmLabel: "Pay now",
+    });
+    if (!ok) return;
+    await upgrade(inv.plan_slug, gw.name, `pay-${inv.id}`);
+  }
+
+  async function renewCurrent() {
+    if (!data || data.plan.slug === "free") return;
+    const ok = await confirm({
+      title: `Renew ${data.plan.name}?`,
+      message: `Pay for another month of ${data.plan.name} via ${GATEWAY_LABELS[gateway] ?? gateway}. The new period extends from your current period end.`,
+      confirmLabel: "Renew now",
+    });
+    if (!ok) return;
+    await upgrade(data.plan.slug, gateway, "renew");
   }
 
   async function act(action: () => Promise<unknown>, message: string) {
@@ -167,6 +202,10 @@ export default function BillingPage() {
             </p>
             {data.plan.slug !== "free" ? (
               <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+                <button type="button" className="btn btn-primary btn-sm" disabled={busy !== null}
+                  onClick={() => void renewCurrent()}>
+                  {busy === "renew" ? "Working…" : `Renew ${data.plan.name}`}
+                </button>
                 <button type="button" className="btn btn-ghost btn-sm" disabled={busy !== null}
                   onClick={() => void act(() => cancelSubscription(false), "Cancellation scheduled at period end.")}>
                   Cancel at period end
@@ -202,7 +241,12 @@ export default function BillingPage() {
                       <td>{formatBdt(plan.price_bdt_paisa)}{plan.price_bdt_paisa ? "/mo" : ""}</td>
                       <td>{plan.node_limit}</td><td>{plan.server_limit}</td><td>{plan.backup_limit ?? "—"}</td>
                       <td>
-                        {plan.slug === "free" || plan.slug === data.plan.slug ? <span className="muted">—</span> : (
+                        {plan.slug === "free" ? <span className="muted">—</span> : plan.slug === data.plan.slug ? (
+                          <button type="button" className="btn btn-primary btn-sm" disabled={busy !== null}
+                            onClick={() => void renewCurrent()}>
+                            {busy === "renew" ? "Working…" : `Renew ${plan.name}`}
+                          </button>
+                        ) : (
                           <button type="button" className="btn btn-primary btn-sm" disabled={busy !== null}
                             onClick={() => void upgrade(plan.slug)}>
                             {busy === plan.slug ? "Working…" : `Upgrade to ${plan.name}`}
@@ -233,6 +277,12 @@ export default function BillingPage() {
                       <td><StatusBadge status={inv.status} /></td>
                       <td>{formatDateTime(inv.due_at)}</td><td>{formatDateTime(inv.paid_at)}</td>
                       <td><div className="actions-row" style={{ flexWrap: "nowrap" }}>
+                        {inv.status === "open" || inv.status === "overdue" ? (
+                          <button type="button" className="btn btn-primary btn-sm" disabled={busy !== null}
+                            onClick={() => void payInvoice(inv)}>
+                            {busy === `pay-${inv.id}` ? "Working…" : "Pay"}
+                          </button>
+                        ) : null}
                         <button type="button" className="btn btn-ghost btn-sm" onClick={() => void showReceipt(inv)}>Receipt</button>
                         <button type="button" className="btn btn-ghost btn-sm" onClick={() => void printInvoice(inv)}>{t("billing.printInvoice")}</button>
                       </div></td>

@@ -185,7 +185,7 @@ func (m *Manager) handleServiceStatus(ctx context.Context, cmd Command) {
 // --- git deploy -------------------------------------------------------------
 
 type gitDeployRequest struct {
-	RepoURL      string `json:"repo_url"`
+	RepoURL string `json:"repo_url"`
 	// GitHubToken (private repos): passed to git via a credential
 	// helper reading OZ_GIT_TOKEN from the environment — never in
 	// the clone URL, argv, or logs.

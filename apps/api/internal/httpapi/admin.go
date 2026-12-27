@@ -537,8 +537,8 @@ func (s *Server) handleAdminMarkPaid(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"invoice": invoiceJSON(invoice), "already_paid": true})
 		return
 	}
-	if invoice.Status == "void" {
-		writeError(w, http.StatusBadRequest, "validation_error", "Void invoices cannot be marked paid.")
+	if invoice.Status == "void" || invoice.Status == "refunded" {
+		writeError(w, http.StatusBadRequest, "validation_error", "Void/refunded invoices cannot be marked paid.")
 		return
 	}
 	var req markPaidRequest
@@ -1000,11 +1000,11 @@ func (s *Server) adminSettingsView() map[string]any {
 		"app_env":             s.cfg.AppEnv,
 		"system": map[string]any{
 			"version": Version, "uptime_seconds": int(time.Since(s.startedAt).Seconds()),
-			"database": map[bool]string{true: "ok", false: "error"}[s.store.Ping() == nil],
+			"database":      map[bool]string{true: "ok", false: "error"}[s.store.Ping() == nil],
 			"mtls_issuance": s.ca != nil, "smtp_configured": s.smtpConfigured(),
 			"agent_latest_version": s.cfg.AgentLatestVersion,
 		},
-		"gateways":            s.gatewayRegistry().Statuses(),
+		"gateways": s.gatewayRegistry().Statuses(),
 		"gateway_config_masked": map[string]any{
 			"stripe_secret_key":       maskSecret(eff.StripeSecretKey),
 			"stripe_webhook_secret":   maskSecret(eff.StripeWebhookSecret),
