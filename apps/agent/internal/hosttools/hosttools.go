@@ -190,24 +190,81 @@ type FirewallState struct {
 }
 
 // SSHPort detects the sshd port from sshd_config (default 22).
-func (t *Tools) SSHPort() int {
+func (t *Tools) SSHPort() int { return t.SSHPorts()[0] }
+
+// SSHPorts returns every sshd listen port (#70): the main config, any
+// files it Includes, and sshd_config.d/*.conf next to it — distros and
+// cloud images increasingly drop the real Port into a .d snippet, and
+// lockout protection must cover all of them (Port is cumulative in
+// sshd). Order is config order (Include expanded in place, then .d
+// files sorted); [22] when nothing is configured.
+func (t *Tools) SSHPorts() []int {
 	path := t.SSHConfigPath
 	if path == "" {
 		path = "/etc/ssh/sshd_config"
 	}
-	body, err := os.ReadFile(path)
-	if err != nil {
-		return 22
+	seen := map[int]bool{}
+	var ports []int
+	add := func(p int) {
+		if p >= 1 && p <= 65535 && !seen[p] {
+			seen[p] = true
+			ports = append(ports, p)
+		}
 	}
-	for _, line := range strings.Split(string(body), "\n") {
-		fields := strings.Fields(strings.TrimSpace(line))
-		if len(fields) == 2 && strings.EqualFold(fields[0], "Port") {
-			if p, err := strconv.Atoi(fields[1]); err == nil && p >= 1 && p <= 65535 {
-				return p
+	var parseFile func(file string, depth int)
+	parseFile = func(file string, depth int) {
+		if depth > 4 {
+			return // include cycle guard
+		}
+		body, err := os.ReadFile(file)
+		if err != nil {
+			return
+		}
+		for _, line := range strings.Split(string(body), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			// Keyword may be "Port 2222" or "Port=2222".
+			keyword, rest, _ := strings.Cut(line, " ")
+			if k, v, ok := strings.Cut(line, "="); ok && !strings.Contains(k, " ") {
+				keyword, rest = k, v
+			}
+			rest = strings.TrimSpace(rest)
+			switch {
+			case strings.EqualFold(keyword, "Match"):
+				return // Port is global-only; nothing after Match counts
+			case strings.EqualFold(keyword, "Port"):
+				if f := strings.Fields(rest); len(f) > 0 {
+					if p, err := strconv.Atoi(f[0]); err == nil {
+						add(p)
+					}
+				}
+			case strings.EqualFold(keyword, "Include"):
+				for _, pattern := range strings.Fields(rest) {
+					if !filepath.IsAbs(pattern) {
+						pattern = filepath.Join(filepath.Dir(file), pattern)
+					}
+					matches, _ := filepath.Glob(pattern)
+					for _, m := range matches { // Glob returns sorted
+						parseFile(m, depth+1)
+					}
+				}
 			}
 		}
 	}
-	return 22
+	parseFile(path, 0)
+	// Always scan the sibling sshd_config.d too, even when the main
+	// config has no Include line for it.
+	if matches, _ := filepath.Glob(filepath.Join(filepath.Dir(path), "sshd_config.d", "*.conf")); matches != nil {
+		for _, m := range matches {
+			parseFile(m, 1)
+		}
+	}
+	if len(ports) == 0 {
+		return []int{22}
+	}
+	return ports
 }
 
 func (t *Tools) caddyPresent(ctx context.Context) bool {
@@ -338,8 +395,12 @@ func (t *Tools) FirewallList(ctx context.Context) (FirewallState, error) {
 // guardRemove enforces lockout protection on rule removal: never remove
 // the SSH allow, and never remove 80/443 while Caddy is serving.
 func (t *Tools) guardRemove(ctx context.Context, r FirewallRule) error {
-	if r.Proto == "tcp" && r.Port == t.SSHPort() {
-		return fmt.Errorf("refusing to remove the SSH allow rule (port %d): lockout protection", r.Port)
+	if r.Proto == "tcp" {
+		for _, sshPort := range t.SSHPorts() {
+			if r.Port == sshPort {
+				return fmt.Errorf("refusing to remove the SSH allow rule (port %d): lockout protection", r.Port)
+			}
+		}
 	}
 	if r.Proto == "tcp" && (r.Port == 80 || r.Port == 443) && t.caddyPresent(ctx) {
 		return fmt.Errorf("refusing to remove port %d while Caddy is running: lockout protection for panel domains", r.Port)
@@ -594,6 +655,19 @@ func (t *Tools) SSHKeysList() ([]SSHKey, error) {
 	return out, nil
 }
 
+// restoreconAuthorizedKeys relabels authorized_keys for SELinux (#70):
+// a file created by the agent can carry the wrong context on enforcing
+// RHEL-family hosts and sshd then silently ignores it. Best effort:
+// no restorecon (non-SELinux) or a failure never fails the key op.
+func (t *Tools) restoreconAuthorizedKeys(path string) {
+	if _, err := t.runner().LookPath("restorecon"); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, _, _ = t.runner().Run(ctx, "restorecon", "-v", filepath.Dir(path), path)
+}
+
 // SSHKeyAdd appends one public key (duplicate fingerprint refused).
 func (t *Tools) SSHKeyAdd(line string) (SSHKey, error) {
 	key, normalized, err := ParsePublicKey(line)
@@ -625,6 +699,7 @@ func (t *Tools) SSHKeyAdd(line string) (SSHKey, error) {
 		return SSHKey{}, err
 	}
 	_ = os.Chmod(path, 0o600)
+	t.restoreconAuthorizedKeys(path)
 	return key, nil
 }
 
@@ -655,5 +730,6 @@ func (t *Tools) SSHKeyRemove(fingerprint string) error {
 		return err
 	}
 	_ = os.Chmod(path, 0o600)
+	t.restoreconAuthorizedKeys(path)
 	return nil
 }

@@ -303,3 +303,53 @@ func TestFirewallFirewalldBackend(t *testing.T) {
 		t.Fatalf("inactive ufw backend = %s, want nftables", got)
 	}
 }
+
+// #70: sshd port detection reads sshd_config.d/*.conf and Include
+// files, covers every listen port for lockout protection, and key add
+// restorecons authorized_keys on SELinux hosts.
+func TestSSHPortsFromConfigDAndRestorecon(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "sshd_config.d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Cloud-image shape: main config only Includes the .d dir; the
+	// real port lives in a snippet. A second snippet adds another
+	// port; a Match block must not contribute one.
+	_ = os.WriteFile(filepath.Join(dir, "sshd_config"),
+		[]byte("Include sshd_config.d/*.conf\nPasswordAuthentication no\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "sshd_config.d", "50-cloud.conf"),
+		[]byte("# cloud\nPort 2222\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "sshd_config.d", "60-extra.conf"),
+		[]byte("Port=2200\nMatch User bob\nPort 9999\n"), 0o644)
+
+	fr := &fakeRunner{paths: map[string]bool{"restorecon": true}}
+	tools := &Tools{Runner: fr, SSHConfigPath: filepath.Join(dir, "sshd_config"),
+		AuthorizedKeysPath: filepath.Join(dir, ".ssh", "authorized_keys")}
+	ports := tools.SSHPorts()
+	if len(ports) != 2 || ports[0] != 2222 || ports[1] != 2200 {
+		t.Fatalf("ssh ports = %v, want [2222 2200]", ports)
+	}
+	if tools.SSHPort() != 2222 {
+		t.Fatalf("ssh port = %d", tools.SSHPort())
+	}
+	// Both ports are lockout-protected.
+	for _, port := range []int{2222, 2200} {
+		if _, err := tools.FirewallRemoveAllow(context.Background(),
+			FirewallRule{Port: port, Proto: "tcp"}); err == nil {
+			t.Fatalf("removing SSH port %d not refused", port)
+		}
+	}
+	// No Include line at all: sibling sshd_config.d still scanned.
+	_ = os.WriteFile(filepath.Join(dir, "sshd_config"), []byte("Port 22\n"), 0o644)
+	if ports := tools.SSHPorts(); len(ports) != 3 {
+		t.Fatalf("ports without include = %v, want 22 + both snippets", ports)
+	}
+	// authorized_keys add triggers restorecon when available.
+	if _, err := tools.SSHKeyAdd(testPubKey("selinux")); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(fr.calls, "\n"), "restorecon -v") ||
+		!strings.Contains(strings.Join(fr.calls, "\n"), "authorized_keys") {
+		t.Fatalf("restorecon not called: %v", fr.calls)
+	}
+}

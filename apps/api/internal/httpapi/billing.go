@@ -10,6 +10,7 @@ package httpapi
 // owner approves them (UI copy says so).
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -166,9 +167,79 @@ func (s *Server) handleBilling(w http.ResponseWriter, r *http.Request) {
 // --- checkout --------------------------------------------------------------
 
 type checkoutRequest struct {
-	PlanSlug       string `json:"plan_slug"`
-	Gateway        string `json:"gateway"`
+	PlanSlug string `json:"plan_slug"`
+	Gateway  string `json:"gateway"`
+	// Currency is only honoured for gateways that charge in either
+	// currency (manual/mock: USD or BDT, #66); fixed-currency
+	// gateways reject a mismatched value.
+	Currency       string `json:"currency"`
 	IdempotencyKey string `json:"idempotency_key"`
+}
+
+// prorationCredit is the unused-current-plan credit applied to a
+// mid-cycle upgrade checkout (#66).
+type prorationCredit struct {
+	AmountMinor   int64
+	FromPlan      string
+	RemainingDays int
+	PeriodDays    int
+}
+
+// prorationCreditFor computes the credit for upgrading from the
+// subscription's current paid plan to target mid-cycle: remaining
+// days / period days * current plan price, in the checkout currency.
+// Zero unless it is a genuine upgrade (higher-ranked plan) on an
+// active subscription whose period is still running and whose
+// currency matches the checkout currency (no FX conversion). A
+// partial remaining day counts as a full remaining day, so upgrading
+// right after paying credits (nearly) the whole current price.
+func (s *Server) prorationCreditFor(sub store.Subscription, target store.Plan, currency string, now time.Time) prorationCredit {
+	if sub.Status != "active" || sub.PlanSlug == "" || sub.PlanSlug == "free" ||
+		sub.PlanSlug == target.Slug || !strings.EqualFold(sub.Currency, currency) ||
+		sub.CurrentPeriodEnd == nil || !sub.CurrentPeriodEnd.After(now) {
+		return prorationCredit{}
+	}
+	current, found := s.store.PlanBySlug(sub.PlanSlug)
+	if !found || planRankCompare(target, current) <= 0 {
+		return prorationCredit{}
+	}
+	price := planPrice(current, currency)
+	if price <= 0 {
+		return prorationCredit{}
+	}
+	start := sub.CurrentPeriodEnd.AddDate(0, -1, 0)
+	if sub.CurrentPeriodStart != nil {
+		start = *sub.CurrentPeriodStart
+	}
+	periodDays := int((sub.CurrentPeriodEnd.Sub(start) + 24*time.Hour - 1) / (24 * time.Hour))
+	if periodDays <= 0 {
+		return prorationCredit{}
+	}
+	remainingDays := int((sub.CurrentPeriodEnd.Sub(now) + 24*time.Hour - 1) / (24 * time.Hour))
+	if remainingDays > periodDays {
+		remainingDays = periodDays
+	}
+	if remainingDays <= 0 {
+		return prorationCredit{}
+	}
+	// Round half-up to minor units.
+	amount := (price*int64(remainingDays) + int64(periodDays)/2) / int64(periodDays)
+	return prorationCredit{
+		AmountMinor: amount, FromPlan: current.Slug,
+		RemainingDays: remainingDays, PeriodDays: periodDays,
+	}
+}
+
+// paymentProrationCredit reads the credit recorded in a payment's
+// metadata at checkout (0 when none).
+func paymentProrationCredit(payment store.Payment) int64 {
+	var meta struct {
+		ProrationCreditMinor int64 `json:"proration_credit_minor"`
+	}
+	if json.Unmarshal([]byte(payment.RawPayload), &meta) == nil {
+		return meta.ProrationCreditMinor
+	}
+	return 0
 }
 
 func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
@@ -200,16 +271,45 @@ func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	currency := gw.Currency()
-	if currency == "" { // manual/mock: BDT default (BD-first)
-		currency = "BDT"
+	requestedCurrency := strings.ToUpper(strings.TrimSpace(req.Currency))
+	if currency == "" {
+		// Manual/mock charge in either currency (#66): honour the
+		// customer's choice, BDT default (BD-first).
+		currency = requestedCurrency
+		if currency == "" {
+			currency = "BDT"
+		}
+		if currency != "USD" && currency != "BDT" {
+			writeError(w, http.StatusBadRequest, "validation_error", "Manual payment currency must be USD or BDT.")
+			return
+		}
+	} else if requestedCurrency != "" && requestedCurrency != currency {
+		writeError(w, http.StatusBadRequest, "validation_error",
+			fmt.Sprintf("%s charges in %s, not %s.", gw.Name(), currency, requestedCurrency))
+		return
 	}
 	subtotal := planPrice(plan, currency)
-	tax, amount, rateBps := s.vatTotals(subtotal)
-	if amount <= 0 {
+	if subtotal <= 0 {
 		writeError(w, http.StatusBadRequest, "validation_error", "This plan has no price in "+currency+" yet (draft pricing).")
 		return
 	}
 	now := time.Now().UTC()
+	sub := s.ensureSubscription(user)
+	// Mid-cycle upgrade proration (#66): credit the unused value of
+	// the current plan against the new plan's price. VAT is charged
+	// on the credited (taxable) remainder; the invoice total never
+	// goes below 0 and any excess credit is not carried over.
+	credit := s.prorationCreditFor(sub, plan, currency, now)
+	taxable := subtotal - credit.AmountMinor
+	if taxable < 0 {
+		taxable = 0
+	}
+	tax, _, rateBps := s.vatTotals(taxable)
+	amount := subtotal - credit.AmountMinor + tax
+	if amount < 0 {
+		credit.AmountMinor = subtotal + tax
+		amount = 0
+	}
 	idem := strings.TrimSpace(req.IdempotencyKey)
 	if idem == "" {
 		idem = "checkout-" + auth.NewID()
@@ -217,27 +317,51 @@ func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
 	// Idempotent replay: same key returns the existing attempt.
 	if existing, ok := s.store.PaymentByIdempotencyKey(idem); ok && existing.UserID == user.ID {
 		inv, _ := s.store.InvoiceByID(existing.InvoiceID)
+		if existing.Gateway != gw.Name() || existing.Currency != currency || inv.PlanSlug != plan.Slug {
+			writeError(w, http.StatusConflict, "idempotency_conflict",
+				"This idempotency key was already used for a different checkout.")
+			return
+		}
+		if existing.Status == "failed" {
+			// Definitive failure: tell the client to start a fresh
+			// attempt (new key) instead of replaying a dead payment.
+			writeError(w, http.StatusBadGateway, "gateway_error",
+				"The previous checkout attempt failed. Please try again.")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"invoice": invoiceJSON(inv), "payment": paymentJSON(existing),
 			"redirect_url": existing.Reference, "idempotent_replay": true,
+			"proration_credit_minor": paymentProrationCredit(existing),
+			"gateway":                existing.Gateway,
 		})
 		return
 	}
-	sub := s.ensureSubscription(user)
 	// Reuse an open invoice for the same plan+currency (e.g. renewal).
 	var invoice store.Invoice
 	for _, inv := range s.store.ListInvoicesByUser(user.ID) {
 		if inv.PlanSlug == plan.Slug && inv.Currency == currency &&
-			(inv.Status == "open" || inv.Status == "overdue") && inv.AmountMinor == amount {
+			(inv.Status == "open" || inv.Status == "overdue") && inv.AmountMinor == amount &&
+			// A credited amount must not silently reuse an unrelated
+			// (e.g. renewal) invoice that lacks the credit record.
+			(credit.AmountMinor == 0 || strings.Contains(inv.Description, "proration credit")) {
 			invoice = inv
 			break
 		}
 	}
 	if invoice.ID == "" {
 		due := now.Add(gracePeriod)
+		description := plan.Name + " plan — 1 month (draft price)"
+		if credit.AmountMinor > 0 {
+			// Record the credit on the invoice itself (no schema
+			// change): description note + payment metadata below.
+			description += fmt.Sprintf("; proration credit %s %s from %s (%d/%d days remaining)",
+				billing.AmountDecimal(credit.AmountMinor), currency, credit.FromPlan,
+				credit.RemainingDays, credit.PeriodDays)
+		}
 		created, err := s.store.CreateInvoice(store.Invoice{
 			ID: auth.NewID(), UserID: user.ID, SubscriptionID: sub.ID,
-			PlanSlug: plan.Slug, Description: plan.Name + " plan — 1 month (draft price)",
+			PlanSlug: plan.Slug, Description: description,
 			AmountMinor: amount, SubtotalMinor: subtotal, TaxMinor: tax, TaxRateBps: rateBps,
 			Currency: currency, Status: "open",
 			Gateway: gw.Name(), IdempotencyKey: "invoice-" + idem,
@@ -254,11 +378,36 @@ func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
 		Gateway: gw.Name(), Currency: currency, AmountMinor: amount,
 		Status: "pending", IdempotencyKey: idem, CreatedAt: now, UpdatedAt: now,
 	}
+	if credit.AmountMinor > 0 {
+		meta, _ := json.Marshal(map[string]any{
+			"proration_credit_minor":   credit.AmountMinor,
+			"proration_from_plan":      credit.FromPlan,
+			"proration_remaining_days": credit.RemainingDays,
+			"proration_period_days":    credit.PeriodDays,
+		})
+		payment.RawPayload = string(meta)
+	}
 	if err := s.store.CreatePayment(payment); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Could not create payment.")
 		return
 	}
+	if amount == 0 {
+		// Fully covered by proration credit: no gateway charge.
+		s.applyPaidInvoice(invoice, payment, now)
+		s.audit(user.ID, "billing.proration_zero_amount",
+			fmt.Sprintf("%s credit=%d %s from %s", invoice.Number, credit.AmountMinor, currency, credit.FromPlan))
+		paidInvoice, _ := s.store.InvoiceByID(invoice.ID)
+		paidPayment, _ := s.store.PaymentByID(payment.ID)
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"invoice": invoiceJSON(paidInvoice), "payment": paymentJSON(paidPayment),
+			"instructions":           "Covered in full by proration credit from your current plan — no payment needed.",
+			"proration_credit_minor": credit.AmountMinor,
+			"gateway":                gw.Name(),
+		})
+		return
+	}
 	result, err := gw.CreateCheckout(r.Context(), billing.CheckoutRequest{
+		PaymentID: payment.ID,
 		InvoiceID: invoice.ID, InvoiceNumber: invoice.Number,
 		UserID: user.ID, Email: user.Email, PlanSlug: plan.Slug, PlanName: plan.Name,
 		AmountMinor: amount, Currency: currency,
@@ -271,7 +420,7 @@ func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
 		payment.Status = "failed"
 		payment.UpdatedAt = time.Now().UTC()
 		_ = s.store.UpdatePayment(payment)
-		writeError(w, http.StatusBadGateway, "gateway_error", "Payment gateway error: "+err.Error())
+		s.internalError(w, http.StatusBadGateway, "gateway_error", "The payment gateway could not start checkout. Please try again.", err)
 		return
 	}
 	payment.GatewayTxnID = result.GatewayTxnID
@@ -283,11 +432,12 @@ func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
 	_ = s.store.UpdatePayment(payment)
 	s.audit(user.ID, "billing.checkout_created", invoice.Number+" "+gw.Name())
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"invoice":      invoiceJSON(invoice),
-		"payment":      paymentJSON(payment),
-		"redirect_url": result.RedirectURL,
-		"instructions": result.Instructions,
-		"gateway":      gw.Name(),
+		"invoice":                invoiceJSON(invoice),
+		"payment":                paymentJSON(payment),
+		"redirect_url":           result.RedirectURL,
+		"instructions":           result.Instructions,
+		"proration_credit_minor": credit.AmountMinor,
+		"gateway":                gw.Name(),
 	})
 }
 
@@ -474,6 +624,19 @@ func (s *Server) gatewayCallback(w http.ResponseWriter, r *http.Request, gateway
 	}
 	payment, ok := s.store.PaymentByGatewayTxn(gateway, ref)
 	if !ok {
+		return
+	}
+	// #66: executing a bKash/Nagad callback moves money, so it
+	// requires the payment owner's authenticated session. Anyone who
+	// learns a gateway payment id must not be able to trigger the
+	// execute/query (or probe its outcome) without logging in as the
+	// owner. A missed callback is still reconciled by the
+	// stale-pending job, which queries the gateway server-side.
+	user, ok := s.sessionUser(r)
+	if !ok || user.ID != payment.UserID {
+		s.audit(payment.UserID, "billing.callback_unauthorized",
+			fmt.Sprintf("gateway=%s payment=%s ref=%s", gateway, payment.ID, ref))
+		s.logger.Printf("billing: %s callback for payment %s without owner session, not executed", gateway, payment.ID)
 		return
 	}
 	gw, ok := s.gatewayRegistry().Get(gateway)
@@ -881,9 +1044,97 @@ func (s *Server) handleAnnouncements(w http.ResponseWriter, r *http.Request) {
 
 // --- billing scheduler ---------------------------------------------------------
 
+// stalePendingAfter is how long a payment may stay pending before
+// the reconcile job queries/expires it (#66).
+const stalePendingAfter = 24 * time.Hour
+
+// expireStalePayment fails a stale pending payment and audits it.
+// The invoice stays open so the customer can retry checkout; a late
+// gateway webhook can still grant via applyPaidInvoice.
+func (s *Server) expireStalePayment(payment store.Payment, now time.Time, reason string) {
+	payment.Status = "failed"
+	meta := map[string]any{}
+	_ = json.Unmarshal([]byte(payment.RawPayload), &meta)
+	meta["expired_reason"] = reason
+	meta["expired_at"] = now.UTC().Format(time.RFC3339)
+	if raw, err := json.Marshal(meta); err == nil {
+		payment.RawPayload = string(raw)
+	}
+	payment.UpdatedAt = now
+	_ = s.store.UpdatePayment(payment)
+	s.audit(payment.UserID, "billing.payment_expired",
+		fmt.Sprintf("payment=%s gateway=%s invoice_id=%s amount=%d %s age_hours=%.0f reason=%s",
+			payment.ID, payment.Gateway, payment.InvoiceID, payment.AmountMinor,
+			payment.Currency, now.Sub(payment.CreatedAt).Hours(), reason))
+}
+
+// reconcileStalePayments handles pending payments older than 24h
+// (#66): adapters with a server-side status query (bKash/Nagad) are
+// queried first — a payment the customer actually completed (missed
+// callback) is granted through the strict verifyAndApply checks, an
+// unpaid one is failed. Everything else (webhook-only gateways,
+// manual, mock, unconfigured adapter, missing gateway reference)
+// expires with an audit entry. A gateway query error leaves the
+// payment pending for the next hourly run instead of expiring a
+// possibly-paid payment on a transient failure.
+func (s *Server) reconcileStalePayments(now time.Time) {
+	registry := s.gatewayRegistry()
+	payments := s.store.ListAllPayments() // newest first
+	processed := 0
+	for i := len(payments) - 1; i >= 0 && processed < 50; i-- {
+		payment := payments[i]
+		if payment.Status != "pending" || payment.CreatedAt.After(now.Add(-stalePendingAfter)) {
+			continue
+		}
+		processed++
+		gw, found := registry.Get(payment.Gateway)
+		querier, supports := gw.(billing.StatusQuerier)
+		switch {
+		case !found || !supports || !querier.SupportsStatusQuery():
+			s.expireStalePayment(payment, now, "stale_pending_no_status_query")
+		case !gw.Configured():
+			s.expireStalePayment(payment, now, "stale_pending_gateway_not_configured")
+		case payment.GatewayTxnID == "":
+			s.expireStalePayment(payment, now, "stale_pending_missing_gateway_ref")
+		default:
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			res, err := gw.VerifyPayment(ctx, payment.GatewayTxnID)
+			cancel()
+			if err != nil {
+				s.logger.Printf("billing: stale %s payment %s query failed, will retry: %v",
+					payment.Gateway, payment.ID, err)
+				continue
+			}
+			if s.verifyAndApply(payment, res) {
+				s.audit(payment.UserID, "billing.payment_reconciled",
+					fmt.Sprintf("payment=%s gateway=%s amount=%d %s",
+						payment.ID, payment.Gateway, payment.AmountMinor, payment.Currency))
+				continue
+			}
+			// Not paid (already failed by verifyAndApply) or amount/
+			// currency mismatch (left pending there): expire either
+			// way so it is not re-queried forever.
+			reason := "stale_pending_gateway_not_paid"
+			if res.Paid {
+				reason = "stale_pending_amount_or_currency_mismatch"
+			}
+			if fresh, ok := s.store.PaymentByID(payment.ID); ok {
+				payment = fresh
+			}
+			s.expireStalePayment(payment, now, reason)
+		}
+	}
+}
+
 // billingTick drives renewals, grace expiry and overdue marking. Called
 // from the Phase 3 scheduler every 30s; safe to call repeatedly.
 func (s *Server) billingTick(now time.Time) {
+	// Stale-pending reconcile (#66), throttled to hourly: gateway
+	// status queries are network calls, not 30s-tick work.
+	if s.lastStalePaymentCheck.IsZero() || !now.Before(s.lastStalePaymentCheck.Add(time.Hour)) {
+		s.lastStalePaymentCheck = now
+		s.reconcileStalePayments(now)
+	}
 	for _, sub := range s.store.ListSubscriptions() {
 		user, ok := s.store.UserByID(sub.UserID)
 		if !ok {

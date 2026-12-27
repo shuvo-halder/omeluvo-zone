@@ -116,6 +116,12 @@ func run(logger *slog.Logger) error {
 		"hostname", info.Hostname, "os", info.OS, "arch", info.Arch,
 		"cpu_cores", info.Capacity.CPUCores, "memory_mb", info.Capacity.MemoryMB, "disk_mb", info.Capacity.DiskMB)
 
+	// #70: warn on an unsynchronized clock — TLS verification and
+	// join-token expiry both fail mysteriously under clock skew.
+	if synced, known := sysinfo.ClockSynchronized(); known && !synced {
+		logger.Warn("system clock is not NTP-synchronized; TLS and join-token expiry may fail — enable NTP (timedatectl set-ntp true) and check the clock")
+	}
+
 	heartbeatInterval := defaultHeartbeatInterval
 	register := func() error {
 		if joinToken == "" {
@@ -153,6 +159,9 @@ func run(logger *slog.Logger) error {
 			heartbeatInterval = time.Duration(resp.HeartbeatIntervalSeconds) * time.Second
 		}
 		logger.Info("registered with panel", "node_id", saved.NodeID, "heartbeat_interval", heartbeatInterval.String())
+		// #70: the join token is consumed; scrub it from agent.env so a
+		// single-use secret does not sit on disk for the node's lifetime.
+		scrubJoinTokenFromEnvFile(logger, joinToken)
 		return nil
 	}
 	if shouldRegister(saved, joinToken) {
@@ -164,6 +173,14 @@ func run(logger *slog.Logger) error {
 		}
 	} else {
 		logger.Info("using saved agent credential", "node_id", saved.NodeID, "state", statePath)
+		// Upgrade path (#70): installs from before token scrubbing
+		// still carry the consumed JOIN_TOKEN in agent.env; clear it
+		// when it provably is the consumed one (hash match). Legacy
+		// state without a hash cannot prove that, so the installer
+		// clears those on re-run instead of risking a fresh token.
+		if joinToken != "" && saved.JoinTokenHash == joinTokenHash(joinToken) {
+			scrubJoinTokenFromEnvFile(logger, joinToken)
+		}
 	}
 
 	_ = heartbeatInterval // heartbeat now rides the WebSocket channel
@@ -220,6 +237,70 @@ func run(logger *slog.Logger) error {
 		}
 		return err
 	}
+}
+
+// agentEnvPath is the systemd EnvironmentFile the installer writes.
+// OZ_AGENT_ENV overrides it (tests, non-standard installs).
+func agentEnvPath() string {
+	if v := os.Getenv("OZ_AGENT_ENV"); v != "" {
+		return v
+	}
+	return "/etc/omeluvo-zone/agent.env"
+}
+
+// scrubJoinTokenFromEnvFile blanks the JOIN_TOKEN line in agent.env
+// after the token has been consumed (#70). Only a line whose value
+// matches the consumed token is touched, so a different (fresh) token
+// an operator just wrote there is never erased. Best effort: failures
+// are logged, never fatal — the credential is already saved.
+func scrubJoinTokenFromEnvFile(logger *slog.Logger, consumed string) {
+	if consumed == "" {
+		return
+	}
+	path := agentEnvPath()
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return // no env file (flag/dev runs): nothing to scrub
+	}
+	lines := strings.Split(string(body), "\n")
+	changed := false
+	for i, line := range lines {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok && key == "JOIN_TOKEN" && strings.TrimSpace(value) == consumed {
+			lines[i] = "JOIN_TOKEN="
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	// Atomic replace in the same directory, owner-only like the original.
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".agent.env-*")
+	if err != nil {
+		logger.Warn("could not scrub join token from agent.env", "path", path, "error", err)
+		return
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		logger.Warn("could not scrub join token from agent.env", "path", path, "error", err)
+		return
+	}
+	if _, err := tmp.WriteString(strings.Join(lines, "\n")); err != nil {
+		tmp.Close()
+		logger.Warn("could not scrub join token from agent.env", "path", path, "error", err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		logger.Warn("could not scrub join token from agent.env", "path", path, "error", err)
+		return
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		logger.Warn("could not scrub join token from agent.env", "path", path, "error", err)
+		return
+	}
+	logger.Info("cleared consumed join token from agent.env", "path", path)
 }
 
 func loadState(path string) (state, error) {

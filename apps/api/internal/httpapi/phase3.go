@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -45,24 +46,44 @@ func (s *Server) agentRequest(w http.ResponseWriter, srv store.Server, action st
 
 // --- file manager ----------------------------------------------------------
 
+// File transfer chunking (audit #69): the agent WebSocket read limit
+// is 8 MiB, so uploads/downloads up to the 50 MiB file-manager cap
+// move in 768 KiB raw chunks (exactly 1 MiB of base64, and a multiple
+// of 3 raw bytes so base64 chunks concatenate cleanly). Small uploads
+// keep the legacy single-message op so older agents still work;
+// chunked transfer needs an updated agent.
+const (
+	fileChunkRawBytes = 768 << 10
+	fileChunkB64Chars = 1 << 20
+	maxFileBytes      = 50 << 20
+)
+
+type fileOpRequest struct {
+	Op       string `json:"op"`
+	Volume   string `json:"volume"`
+	Path     string `json:"path"`
+	To       string `json:"to,omitempty"`
+	Content  string `json:"content,omitempty"`
+	DataB64  string `json:"data_b64,omitempty"`
+	UploadID string `json:"upload_id,omitempty"`
+	Offset   int64  `json:"offset,omitempty"`
+	Limit    int64  `json:"limit,omitempty"`
+	Final    bool   `json:"final,omitempty"`
+}
+
 func (s *Server) handleFileOp(w http.ResponseWriter, r *http.Request) {
 	user, srv, role, ok := s.ownedServerRole(w, r, store.TeamRoleViewer)
 	if !ok {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 80<<20) // 50MB upload as base64
-	var req struct {
-		Op      string `json:"op"`
-		Volume  string `json:"volume"`
-		Path    string `json:"path"`
-		To      string `json:"to"`
-		Content string `json:"content"`
-		DataB64 string `json:"data_b64"`
-	}
+	var req fileOpRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "Request body must be valid JSON.")
 		return
 	}
+	// Chunk fields are panel->agent protocol, never client-supplied.
+	req.UploadID, req.Offset, req.Limit, req.Final = "", 0, 0, false
 	switch req.Op {
 	case "list", "read", "write", "upload", "download", "delete", "rename", "mkdir", "volumes":
 	default:
@@ -75,7 +96,15 @@ func (s *Server) handleFileOp(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	data, ok := s.agentRequest(w, srv, "file_op", req, 2*time.Minute)
+	var data json.RawMessage
+	switch {
+	case req.Op == "upload" && len(req.DataB64) > fileChunkB64Chars:
+		data, ok = s.chunkedFileUpload(w, srv, req)
+	case req.Op == "download":
+		data, ok = s.chunkedFileDownload(w, srv, req)
+	default:
+		data, ok = s.agentRequest(w, srv, "file_op", req, 2*time.Minute)
+	}
 	if !ok {
 		return
 	}
@@ -88,6 +117,99 @@ func (s *Server) handleFileOp(w http.ResponseWriter, r *http.Request) {
 		data = json.RawMessage(`{"ok":true}`)
 	}
 	_, _ = w.Write(data)
+}
+
+// chunkedFileUpload splits the base64 payload into 1 MiB-char chunks
+// the agent appends to a temp file, renamed into place on the final
+// chunk. On failure the partial temp file is aborted best-effort.
+func (s *Server) chunkedFileUpload(w http.ResponseWriter, srv store.Server, req fileOpRequest) (json.RawMessage, bool) {
+	uploadID := auth.NewID()
+	var offset int64
+	for start := 0; start < len(req.DataB64); start += fileChunkB64Chars {
+		end := min(start+fileChunkB64Chars, len(req.DataB64))
+		chunk := req.DataB64[start:end]
+		final := end == len(req.DataB64)
+		data, ok := s.agentRequest(w, srv, "file_op", fileOpRequest{
+			Op: "upload_chunk", Volume: req.Volume, Path: req.Path,
+			DataB64: chunk, UploadID: uploadID, Offset: offset, Final: final,
+		}, 2*time.Minute)
+		if !ok {
+			raw, _ := json.Marshal(fileOpRequest{Op: "upload_abort", Volume: req.Volume,
+				Path: req.Path, UploadID: uploadID})
+			s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "file_op", Server: s.specFor(srv), Payload: raw})
+			return nil, false
+		}
+		// Decoded size of this chunk (padding only on the last).
+		decoded := int64(len(chunk) / 4 * 3)
+		if strings.HasSuffix(chunk, "==") {
+			decoded -= 2
+		} else if strings.HasSuffix(chunk, "=") {
+			decoded--
+		}
+		offset += decoded
+		if final {
+			return data, true
+		}
+	}
+	return json.RawMessage(`{"ok":true,"size":0}`), true
+}
+
+// chunkedFileDownload reassembles 768 KiB chunks into the legacy
+// single data_b64 response shape. A pre-chunking agent ignores
+// offset/limit and returns the whole file with no eof field; that is
+// accepted as complete (files over ~6 MiB from such an agent exceed
+// the WS read limit and drop the connection — update the agent).
+func (s *Server) chunkedFileDownload(w http.ResponseWriter, srv store.Server, req fileOpRequest) (json.RawMessage, bool) {
+	var b64 strings.Builder
+	var offset, total int64
+	filename := ""
+	for {
+		data, ok := s.agentRequest(w, srv, "file_op", fileOpRequest{
+			Op: "download", Volume: req.Volume, Path: req.Path,
+			Offset: offset, Limit: fileChunkRawBytes,
+		}, 2*time.Minute)
+		if !ok {
+			return nil, false
+		}
+		var res struct {
+			DataB64  string `json:"data_b64"`
+			Filename string `json:"filename"`
+			Size     int64  `json:"size"`
+			Offset   int64  `json:"offset"`
+			EOF      *bool  `json:"eof"`
+		}
+		if err := json.Unmarshal(data, &res); err != nil {
+			s.internalError(w, http.StatusBadGateway, "agent_error", "The VPS agent returned an invalid response.", err)
+			return nil, false
+		}
+		if res.EOF == nil {
+			return data, true // legacy agent, whole file in one message
+		}
+		filename, total = res.Filename, res.Size
+		if total > maxFileBytes {
+			writeError(w, http.StatusBadGateway, "agent_error", "File exceeds the download limit.")
+			return nil, false
+		}
+		b64.WriteString(res.DataB64)
+		decoded := int64(len(res.DataB64) / 4 * 3)
+		if strings.HasSuffix(res.DataB64, "==") {
+			decoded -= 2
+		} else if strings.HasSuffix(res.DataB64, "=") {
+			decoded--
+		}
+		offset += decoded
+		if *res.EOF {
+			break
+		}
+		if decoded == 0 || offset > total {
+			writeError(w, http.StatusBadGateway, "agent_error", "The VPS agent returned an invalid download chunk.")
+			return nil, false
+		}
+	}
+	out, _ := json.Marshal(map[string]any{
+		"data_b64": b64.String(), "filename": filename, "size": total,
+	})
+	return out, true
 }
 
 // --- web terminal ----------------------------------------------------------
@@ -197,10 +319,14 @@ func backupJSON(b store.Backup) map[string]any {
 	return out
 }
 
+// errStorageNotConfigured is user-actionable (safe to show); other
+// s3Payload errors (decrypt failures) stay server-side (audit #69).
+var errStorageNotConfigured = fmt.Errorf("S3 storage is not configured (Settings -> Storage)")
+
 func (s *Server) s3Payload(ownerID string) (map[string]any, error) {
 	settings, ok := s.store.StorageSettingsByOwner(ownerID)
 	if !ok || settings.S3Bucket == "" {
-		return nil, fmt.Errorf("S3 storage is not configured (Settings -> Storage)")
+		return nil, errStorageNotConfigured
 	}
 	secret, err := s.decryptSecret(settings.S3SecretKeyEnc)
 	if err != nil {
@@ -226,7 +352,14 @@ func (s *Server) runBackup(b store.Backup, retention int) {
 	if b.Storage == "s3" {
 		s3, err := s.s3Payload(b.OwnerID)
 		if err != nil {
-			b.Status, b.Error = "failed", err.Error()
+			// Only the user-actionable message reaches the record
+			// (audit #69); decrypt details stay in the server log.
+			b.Status, b.Error = "failed", "storage settings could not be read"
+			if errors.Is(err, errStorageNotConfigured) {
+				b.Error = err.Error()
+			} else {
+				s.logger.Printf("backup %s storage settings: %v", b.ID, err)
+			}
 			_ = s.store.UpdateBackup(b)
 			s.emitBackupWebhook(b)
 			return
@@ -349,7 +482,7 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 		b.Name = "Manual " + b.CreatedAt.Format("2006-01-02 15:04")
 	}
 	if err := s.store.CreateBackup(b); err != nil {
-		writeError(w, http.StatusInternalServerError, "store_error", err.Error())
+		s.internalError(w, http.StatusInternalServerError, "internal_error", "Could not save. Please try again.", err)
 		return
 	}
 	s.audit(user.ID, "app.backup.create", srv.ID+" "+b.ID)
@@ -394,7 +527,11 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	if b.Storage == "s3" {
 		s3, err := s.s3Payload(srv.OwnerID)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "storage_not_configured", err.Error())
+			if errors.Is(err, errStorageNotConfigured) {
+				writeError(w, http.StatusBadRequest, "storage_not_configured", err.Error())
+			} else {
+				s.internalError(w, http.StatusInternalServerError, "internal_error", "Could not read storage settings.", err)
+			}
 			return
 		}
 		payload["s3"] = s3
@@ -459,7 +596,7 @@ func (s *Server) handleCreateBackupSchedule(w http.ResponseWriter, r *http.Reque
 		NextRunAt: &next, CreatedAt: time.Now().UTC(),
 	}
 	if err := s.store.CreateBackupSchedule(v); err != nil {
-		writeError(w, http.StatusInternalServerError, "store_error", err.Error())
+		s.internalError(w, http.StatusInternalServerError, "internal_error", "Could not save. Please try again.", err)
 		return
 	}
 	s.audit(user.ID, "app.backup.schedule", srv.ID+" "+req.Cron)
@@ -525,7 +662,7 @@ func (s *Server) handlePutStorageSettings(w http.ResponseWriter, r *http.Request
 		S3AccessKey: strings.TrimSpace(req.AccessKey), S3SecretKeyEnc: enc,
 	}
 	if err := s.store.UpsertStorageSettings(v); err != nil {
-		writeError(w, http.StatusInternalServerError, "store_error", err.Error())
+		s.internalError(w, http.StatusInternalServerError, "internal_error", "Could not save. Please try again.", err)
 		return
 	}
 	s.audit(user.ID, "settings.storage", v.S3Bucket)
@@ -579,7 +716,7 @@ func (s *Server) handlePutAlertSettings(w http.ResponseWriter, r *http.Request) 
 		Email:          strings.TrimSpace(req.Email), Enabled: enabled,
 	}
 	if err := s.store.UpsertAlertSettings(v); err != nil {
-		writeError(w, http.StatusInternalServerError, "store_error", err.Error())
+		s.internalError(w, http.StatusInternalServerError, "internal_error", "Could not save. Please try again.", err)
 		return
 	}
 	s.audit(user.ID, "settings.alerts", "")
@@ -831,7 +968,7 @@ func (s *Server) handleCreateCronJob(w http.ResponseWriter, r *http.Request) {
 		NextRunAt: &next, CreatedAt: time.Now().UTC(),
 	}
 	if err := s.store.CreateCronJob(v); err != nil {
-		writeError(w, http.StatusInternalServerError, "store_error", err.Error())
+		s.internalError(w, http.StatusInternalServerError, "internal_error", "Could not save. Please try again.", err)
 		return
 	}
 	s.audit(user.ID, "app.cron.create", srv.ID+" "+req.Cron)

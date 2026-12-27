@@ -1,9 +1,25 @@
 "use client";
-import Link from "next/link";
-import { useState } from "react";
-import { PublicPage } from "@/components/PublicPage";
 
-const TEMPLATES = [
+/**
+ * Public template gallery (issue #68): renders the static fallback
+ * instantly, then swaps in the live catalog from the public
+ * GET /api/v1/public/templates when it answers. Any API error/empty
+ * response keeps the fallback.
+ */
+
+import Link from "next/link";
+import { useEffect, useState } from "react";
+import { PublicPage } from "@/components/PublicPage";
+import { publicTemplates, type PublicTemplate } from "@/lib/api";
+
+interface DisplayTemplate {
+  name: string;
+  cat: string;
+  ico: string;
+  desc: string;
+}
+
+const FALLBACK_TEMPLATES: DisplayTemplate[] = [
   { name: "WordPress", cat: "web", ico: "W", desc: "WordPress + MySQL stack with generated passwords, domain and auto-HTTPS." },
   { name: "Ghost", cat: "web", ico: "G", desc: "Ghost publishing platform with MySQL, ready for your domain." },
   { name: "n8n", cat: "auto", ico: "N", desc: "Workflow automation with webhooks, schedules and 400+ integrations." },
@@ -22,9 +38,44 @@ const COVER: Record<string, string> = {
 };
 const FILTERS = [["all", "All"], ["web", "Websites"], ["auto", "Automation"], ["apps", "Apps"], ["data", "Databases"]];
 
+/** API categories (website/app/database) -> gallery filter buckets. */
+function toDisplayTemplate(t: PublicTemplate): DisplayTemplate {
+  const cat =
+    t.slug === "n8n" || t.slug === "uptime-kuma"
+      ? "auto"
+      : t.category === "website"
+        ? "web"
+        : t.category === "database"
+          ? "data"
+          : "apps";
+  return {
+    name: t.name,
+    cat,
+    ico: (t.name.trim()[0] ?? "?").toUpperCase(),
+    desc: t.description,
+  };
+}
+
 export default function TemplatesPage() {
   const [filter, setFilter] = useState("all");
-  const shown = TEMPLATES.filter((t) => filter === "all" || t.cat === filter);
+  const [templates, setTemplates] = useState<DisplayTemplate[]>(FALLBACK_TEMPLATES);
+
+  useEffect(() => {
+    let cancelled = false;
+    publicTemplates()
+      .then((result) => {
+        const live = (result.templates ?? []).map(toDisplayTemplate);
+        if (!cancelled && live.length > 0) setTemplates(live);
+      })
+      .catch(() => {
+        // Static fallback stays.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const shown = templates.filter((t) => filter === "all" || t.cat === filter);
   return (
     <PublicPage kicker="Template gallery" title="Deploy in minutes, not weekends" intro="Start from a ready-made template instead of a blank terminal. Filter by what you're building.">
       <div className="public-filters" role="group" aria-label="Filter templates">

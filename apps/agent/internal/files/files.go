@@ -5,6 +5,7 @@ package files
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -360,4 +361,159 @@ func writeFileAtomic(p string, data []byte, mode fs.FileMode) error {
 		return err
 	}
 	return nil
+}
+
+// --- chunked transfer (audit #69) -------------------------------------
+//
+// The agent WebSocket read limit is 8 MiB, so the panel moves large
+// files in 768 KiB chunks. Upload chunks append to a temp file in the
+// target directory (O_EXCL|O_NOFOLLOW via a directory fd, like
+// writeFileAtomic, so a planted symlink cannot redirect the write);
+// the final chunk renames it into place atomically. Download chunks
+// are offset reads.
+
+const MaxChunkBytes = 768 << 10
+
+func uploadTempName(uploadID string) string {
+	sum := sha256.Sum256([]byte(uploadID))
+	return ".oz-upload-" + hex.EncodeToString(sum[:8])
+}
+
+// UploadChunk appends one chunk at offset (must equal the bytes
+// already received). final renames the temp file over rel. Returns
+// the total bytes received so far.
+func (r *Root) UploadChunk(rel, uploadID string, offset int64, data []byte, final bool) (int64, error) {
+	if uploadID == "" {
+		return 0, fmt.Errorf("upload_id required")
+	}
+	if len(data) > MaxChunkBytes {
+		return 0, fmt.Errorf("chunk exceeds %d bytes", MaxChunkBytes)
+	}
+	if offset < 0 || offset+int64(len(data)) > MaxUploadBytes {
+		return 0, fmt.Errorf("upload exceeds %d bytes", MaxUploadBytes)
+	}
+	p, err := r.Resolve(rel)
+	if err != nil {
+		return 0, err
+	}
+	if p == r.dir {
+		return 0, fmt.Errorf("path is the volume root")
+	}
+	if info, err := os.Stat(p); err == nil && info.IsDir() {
+		return 0, fmt.Errorf("path is a directory")
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return 0, err
+	}
+	p, err = r.Resolve(rel)
+	if err != nil {
+		return 0, err
+	}
+	dir, base := filepath.Dir(p), filepath.Base(p)
+	dirFD, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer syscall.Close(dirFD)
+	tmpName := uploadTempName(uploadID)
+	flags := syscall.O_WRONLY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	if offset == 0 {
+		flags |= syscall.O_CREAT | syscall.O_EXCL
+	}
+	fd, err := syscall.Openat(dirFD, tmpName, flags, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	f := os.NewFile(uintptr(fd), tmpName)
+	fail := func(err error) (int64, error) {
+		f.Close()
+		_ = syscall.Unlinkat(dirFD, tmpName)
+		return 0, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return fail(err)
+	}
+	if info.Size() != offset {
+		return fail(fmt.Errorf("upload chunk offset %d, have %d bytes", offset, info.Size()))
+	}
+	if _, err := f.WriteAt(data, offset); err != nil {
+		return fail(err)
+	}
+	total := offset + int64(len(data))
+	if !final {
+		return total, f.Close()
+	}
+	if err := f.Chmod(0o644); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		_ = syscall.Unlinkat(dirFD, tmpName)
+		return 0, err
+	}
+	if err := syscall.Renameat(dirFD, tmpName, dirFD, base); err != nil {
+		_ = syscall.Unlinkat(dirFD, tmpName)
+		return 0, err
+	}
+	return total, nil
+}
+
+// AbortUpload removes a partial chunked-upload temp file.
+func (r *Root) AbortUpload(rel, uploadID string) error {
+	p, err := r.Resolve(rel)
+	if err != nil {
+		return err
+	}
+	dirFD, err := syscall.Open(filepath.Dir(p),
+		syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(dirFD)
+	if err := syscall.Unlinkat(dirFD, uploadTempName(uploadID)); err != nil && err != syscall.ENOENT {
+		return err
+	}
+	return nil
+}
+
+// DownloadChunk reads up to limit bytes at offset. Returns the chunk,
+// the total file size and whether offset+len(chunk) reached EOF.
+func (r *Root) DownloadChunk(rel string, offset, limit int64) ([]byte, int64, bool, error) {
+	if offset < 0 {
+		return nil, 0, false, fmt.Errorf("negative offset")
+	}
+	if limit <= 0 || limit > MaxChunkBytes {
+		limit = MaxChunkBytes
+	}
+	p, err := r.Resolve(rel)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if info.IsDir() {
+		return nil, 0, false, fmt.Errorf("path is a directory")
+	}
+	if info.Size() > MaxUploadBytes {
+		return nil, 0, false, fmt.Errorf("file exceeds download limit %d", MaxUploadBytes)
+	}
+	if offset > info.Size() {
+		return nil, 0, false, fmt.Errorf("offset beyond end of file")
+	}
+	buf := make([]byte, limit)
+	n, err := f.ReadAt(buf, offset)
+	if err != nil && err != io.EOF {
+		return nil, 0, false, err
+	}
+	return buf[:n], info.Size(), offset+int64(n) >= info.Size(), nil
 }

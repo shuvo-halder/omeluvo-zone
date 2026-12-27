@@ -38,7 +38,9 @@ type Server struct {
 	hub      *Hub
 	gateways *billing.Registry
 	limiter  *rateLimiter
-	ca       *agentCA
+	// loginGuard is the per-account login backoff (audit #69).
+	loginGuard *loginGuard
+	ca         *agentCA
 	// trustedProxies is parsed TRUSTED_PROXIES (empty = trust nobody,
 	// X-Forwarded-For ignored). See clientip.go.
 	trustedProxies []netip.Prefix
@@ -52,6 +54,9 @@ type Server struct {
 	mailer func(to, subject, body string) error
 	// lastStatusCheck throttles the 5-minute status self-check.
 	lastStatusCheck time.Time
+	// lastStalePaymentCheck throttles the stale-pending payment
+	// reconcile (#66) inside the 30s billing tick.
+	lastStalePaymentCheck time.Time
 }
 
 // New builds a Server with all routes registered.
@@ -59,7 +64,7 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 	if logger == nil {
 		logger = log.Default()
 	}
-	s := &Server{cfg: cfg, store: st, logger: logger, mux: http.NewServeMux(), hub: NewHub(), gateways: billing.NewRegistry(cfg, nil), limiter: newRateLimiter(), wsTickets: map[string]wsTicket{}, startedAt: time.Now().UTC()}
+	s := &Server{cfg: cfg, store: st, logger: logger, mux: http.NewServeMux(), hub: NewHub(), gateways: billing.NewRegistry(cfg, nil), limiter: newRateLimiter(), loginGuard: newLoginGuard(), wsTickets: map[string]wsTicket{}, startedAt: time.Now().UTC()}
 	if len(cfg.AllowedOrigins()) == 0 {
 		logger.Printf("browser WebSocket Origin check: no WEB_ORIGIN/PANEL_PUBLIC_URL origin configured; allowing same-host origins only (dev fallback — set WEB_ORIGIN in production)")
 	}
@@ -82,6 +87,10 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /api/v1/status", s.handlePublicStatus)
+	// Public marketing catalog (issue #68): sanitized templates for the
+	// /templates page. GET /api/v1/plans is already public (handlePlans
+	// does not authenticate); the full template list stays authed.
+	s.mux.HandleFunc("GET /api/v1/public/templates", s.handlePublicTemplates)
 	s.mux.HandleFunc("GET /install-agent.sh", s.handleInstallAgentScript)
 
 	s.mux.HandleFunc("POST /api/v1/auth/register", s.handleRegister)
@@ -375,6 +384,14 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 	})
 }
 
+// internalError logs the detailed error server-side and returns only
+// the generic public message (audit #69: no internal error leakage —
+// store/gateway/crypto errors can carry DSNs, hosts and key hints).
+func (s *Server) internalError(w http.ResponseWriter, status int, code, message string, err error) {
+	s.logger.Printf("%s: %v", code, err)
+	writeError(w, status, code, message)
+}
+
 // decodeJSON reads a JSON request body (capped at 1 MiB). An empty body is
 // treated as {} so handlers with all-optional fields still work.
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
@@ -410,6 +427,26 @@ func sessionToken(r *http.Request) string {
 	return ""
 }
 
+// sessionUser resolves the user behind a real login session (Bearer
+// token or oz_session cookie) without writing a response. API keys do
+// not count as a session (#66 gateway callbacks require the payment
+// owner's browser session, not a developer key).
+func (s *Server) sessionUser(r *http.Request) (store.User, bool) {
+	token := sessionToken(r)
+	if token == "" || strings.HasPrefix(token, apiKeyPrefix) {
+		return store.User{}, false
+	}
+	sess, ok := s.store.SessionByTokenHash(auth.HashToken(token))
+	if !ok || sess.Revoked || !time.Now().UTC().Before(sess.ExpiresAt) {
+		return store.User{}, false
+	}
+	user, ok := s.store.UserByID(sess.UserID)
+	if !ok {
+		return store.User{}, false
+	}
+	return user, true
+}
+
 // authenticate resolves the current user or writes a 401 and returns false.
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (store.User, bool) {
 	token := sessionToken(r)
@@ -420,12 +457,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (store.Use
 	if strings.HasPrefix(token, apiKeyPrefix) {
 		return s.authenticateAPIKey(w, r, token)
 	}
-	sess, ok := s.store.SessionByTokenHash(auth.HashToken(token))
-	if !ok || sess.Revoked || !time.Now().UTC().Before(sess.ExpiresAt) {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "Session is invalid or expired.")
-		return store.User{}, false
-	}
-	user, ok := s.store.UserByID(sess.UserID)
+	user, ok := s.sessionUser(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "Session is invalid or expired.")
 		return store.User{}, false

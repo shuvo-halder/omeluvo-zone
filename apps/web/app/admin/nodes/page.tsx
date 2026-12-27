@@ -1,5 +1,6 @@
 "use client";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useVisiblePolling } from "@/lib/useVisiblePolling";
 import {
   ApiError, adminAppPower, adminApps, adminDeleteApp, adminDeleteNode,
   adminHostTerminalSocketUrl, adminUpdateAgent, adminVps,
@@ -18,10 +19,18 @@ export default function AdminVpsPage() {
   const [filter, setFilter] = useState("all");
   const [consoleNode, setConsoleNode] = useState<Record<string, any> | null>(null);
 
-  async function reload() {
-    const [v, a] = await Promise.all([adminVps(), adminApps()]);
-    setVps(v.vps); setApps(a.apps);
-  }
+  const reload = useCallback(async (quiet = false) => {
+    try {
+      const [v, a] = await Promise.all([adminVps(), adminApps()]);
+      setVps(v.vps); setApps(a.apps);
+      if (!quiet) setError(null);
+    } catch (e) {
+      // Quiet (poll) failures keep the last good tables on screen.
+      if (!quiet) {
+        setError(e instanceof ApiError ? e.message : "Could not load VPS/apps.");
+      }
+    }
+  }, []);
   async function appAction(a: Record<string, any>, action: string) {
     if (action === "delete" && !(await confirm({
       title: "Delete app?", danger: true, confirmLabel: "Delete app",
@@ -67,10 +76,12 @@ export default function AdminVpsPage() {
     } finally { setBusy(null); }
   }
   useEffect(() => {
-    Promise.all([adminVps(), adminApps()])
-      .then(([v, a]) => { setVps(v.vps); setApps(a.apps); })
-      .catch((e) => setError(e instanceof ApiError ? e.message : "Could not load VPS/apps."));
-  }, []);
+    void reload();
+  }, [reload]);
+
+  // Issue #68: agent online/offline + app states stay fresh in the
+  // admin view; pauses while the tab is hidden.
+  useVisiblePolling(() => reload(true), 20_000);
 
   const needle = q.trim().toLowerCase();
   const shownVps = useMemo(() => (vps ?? []).filter((row) => {

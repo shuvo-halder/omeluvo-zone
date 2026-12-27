@@ -82,6 +82,7 @@ func TestStripeCheckoutFakeServer(t *testing.T) {
 
 func TestBkashFakeServerFlow(t *testing.T) {
 	var paths []string
+	var merchantInvoiceNumbers []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
 		w.Header().Set("Content-Type", "application/json")
@@ -92,6 +93,11 @@ func TestBkashFakeServerFlow(t *testing.T) {
 			}
 			_, _ = w.Write([]byte(`{"id_token":"tok123","expires_in":3600}`))
 		case strings.HasSuffix(r.URL.Path, "/create"):
+			var createBody map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&createBody)
+			if v, _ := createBody["merchantInvoiceNumber"].(string); v != "" {
+				merchantInvoiceNumbers = append(merchantInvoiceNumbers, v)
+			}
 			if r.Header.Get("Authorization") != "tok123" || r.Header.Get("X-APP-Key") != "appkey" {
 				t.Errorf("create auth headers wrong")
 			}
@@ -110,7 +116,7 @@ func TestBkashFakeServerFlow(t *testing.T) {
 		BkashUsername: "user", BkashPassword: "pass",
 	}, http: srv.Client()}
 	res, err := g.CreateCheckout(context.Background(), CheckoutRequest{
-		InvoiceNumber: "OZ-2026-000001", UserID: "u1", AmountMinor: 59900, CallbackURL: "https://panel/cb",
+		PaymentID: "pay-1111-aaaa1111", InvoiceNumber: "OZ-2026-000001", UserID: "u1", AmountMinor: 59900, CallbackURL: "https://panel/cb",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -127,6 +133,19 @@ func TestBkashFakeServerFlow(t *testing.T) {
 	}
 	if len(paths) != 4 {
 		t.Fatalf("expected grant+create+execute+status, got %v", paths)
+	}
+	// #66: merchant invoice number is unique per attempt (payment-id
+	// suffix), never the bare invoice number reused across retries.
+	if len(merchantInvoiceNumbers) != 1 || merchantInvoiceNumbers[0] != "OZ-2026-000001-aaaa1111" {
+		t.Fatalf("merchantInvoiceNumber %v, want payment-suffixed", merchantInvoiceNumbers)
+	}
+	if _, err := g.CreateCheckout(context.Background(), CheckoutRequest{
+		PaymentID: "pay-2222-bbbb2222", InvoiceNumber: "OZ-2026-000001", UserID: "u1", AmountMinor: 59900, CallbackURL: "https://panel/cb",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(merchantInvoiceNumbers) != 2 || merchantInvoiceNumbers[1] == merchantInvoiceNumbers[0] {
+		t.Fatalf("retry reused merchantInvoiceNumber %v", merchantInvoiceNumbers)
 	}
 }
 
@@ -146,12 +165,14 @@ func TestNagadFakeServerFlow(t *testing.T) {
 	merchantPubDER, _ := x509.MarshalPKIXPublicKey(&merchantKey.PublicKey)
 	pgPubDER, _ := x509.MarshalPKIXPublicKey(&pgKey.PublicKey)
 
+	var initPaths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		switch {
 		case strings.Contains(r.URL.Path, "/check-out/initialize/"):
+			initPaths = append(initPaths, r.URL.Path)
 			// Verify signature over decrypted sensitive data (PG private key).
 			enc, _ := base64.StdEncoding.DecodeString(body["sensitiveData"].(string))
 			plain, err := rsa.DecryptPKCS1v15(rand.Reader, pgKey, enc)
@@ -198,7 +219,7 @@ func TestNagadFakeServerFlow(t *testing.T) {
 	}, http: srv.Client()}
 	_ = merchantPubDER
 	res, err := g.CreateCheckout(context.Background(), CheckoutRequest{
-		InvoiceID: "inv1", InvoiceNumber: "OZ-2026-000001", AmountMinor: 59900,
+		PaymentID: "pay-3333-cccc3333", InvoiceID: "inv1", InvoiceNumber: "OZ-2026-000001", AmountMinor: 59900,
 		CallbackURL: "https://panel/cb",
 	})
 	if err != nil {
@@ -210,6 +231,10 @@ func TestNagadFakeServerFlow(t *testing.T) {
 	verify, err := g.VerifyPayment(context.Background(), "REF123")
 	if err != nil || !verify.Paid || verify.AmountMinor != 59900 {
 		t.Fatalf("verify %+v err %v", verify, err)
+	}
+	// #66: Nagad orderId carries the payment-id suffix, unique per attempt.
+	if len(initPaths) != 1 || !strings.HasSuffix(initPaths[0], "/OZ-2026-000001-cccc3333") {
+		t.Fatalf("nagad initialize paths %v, want payment-suffixed order id", initPaths)
 	}
 }
 
@@ -232,10 +257,24 @@ func TestAmountDecimal(t *testing.T) {
 	if AmountDecimal(59900) != "599.00" || AmountDecimal(499) != "4.99" {
 		t.Fatal("decimal render wrong")
 	}
-	for in, want := range map[string]int64{"599.00": 59900, "599": 59900, "4.9": 490, "0.05": 5} {
+	for in, want := range map[string]int64{"599.00": 59900, "599": 59900, "4.9": 490, "0.05": 5, "0": 0, " 12.30 ": 1230} {
 		got, err := ParseDecimalMinor(in)
 		if err != nil || got != want {
 			t.Fatalf("ParseDecimalMinor(%q)=%d,%v want %d", in, got, err, want)
 		}
+	}
+	// #66 strictness: negative, >2dp (never truncated), empty,
+	// malformed and overflowing amounts are errors, not amounts.
+	for _, in := range []string{
+		"", "   ", "-1", "-0.01", "+5", "1.234", "599.999", "1.", ".5",
+		"1,000.00", "1e3", "abc", "12a", "1.2.3", "99999999999999999999",
+		"92233720368547758.08", // one minor unit over int64 max
+	} {
+		if got, err := ParseDecimalMinor(in); err == nil {
+			t.Fatalf("ParseDecimalMinor(%q)=%d, want error", in, got)
+		}
+	}
+	if got, err := ParseDecimalMinor("92233720368547758.07"); err != nil || got != 9223372036854775807 {
+		t.Fatalf("ParseDecimalMinor(int64 max)=%d,%v", got, err)
 	}
 }

@@ -1,9 +1,10 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useAuth } from "@/lib/auth-context";
 import { useT } from "@/lib/i18n";
+import { useVisiblePolling } from "@/lib/useVisiblePolling";
 import {
   activity, apps, formatDateTime,
   type ActivityEntry, type PanelApp,
@@ -52,16 +53,25 @@ export default function DashboardPage() {
   const [appList, setAppList] = useState<PanelApp[] | null>(null);
   const [activityList, setActivityList] = useState<ActivityEntry[] | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
-    apps()
-      .then((r) => { if (!cancelled) setAppList(r.apps); })
-      .catch(() => { if (!cancelled) setAppList([]); });
-    activity()
-      .then((r) => { if (!cancelled) setActivityList(r.activity.slice(0, 8)); })
-      .catch(() => { if (!cancelled) setActivityList([]); });
-    return () => { cancelled = true; };
+  const load = useCallback(async (initial = false) => {
+    // Poll failures keep the last good lists; only the initial load
+    // falls back to empty so the page can render its empty states.
+    await Promise.allSettled([
+      apps()
+        .then((r) => setAppList(r.apps))
+        .catch(() => { if (initial) setAppList([]); }),
+      activity()
+        .then((r) => setActivityList(r.activity.slice(0, 8)))
+        .catch(() => { if (initial) setActivityList([]); }),
+    ]);
   }, []);
+
+  useEffect(() => {
+    void load(true);
+  }, [load]);
+
+  // Issue #68: recent apps/activity stay fresh; pauses when hidden.
+  useVisiblePolling(() => load(), 20_000);
 
   if (!user || !plan || !usage) return <SkeletonCards count={2} />;
 

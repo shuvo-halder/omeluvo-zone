@@ -29,7 +29,7 @@ func Collect() Info {
 	hostname, _ := os.Hostname()
 	return Info{
 		Hostname: hostname,
-		OS:       runtime.GOOS,
+		OS:       osName(),
 		Arch:     runtime.GOARCH,
 		Capacity: Capacity{
 			CPUCores: runtime.NumCPU(),

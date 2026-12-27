@@ -62,9 +62,12 @@ type User struct {
 	SuspendedAt      *time.Time
 	SuspensionReason string
 	// Phase 5 account security.
-	EmailVerifiedAt    *time.Time
-	TOTPSecret         string // encrypted at rest (httpapi layer); "" = not enrolled
-	TOTPEnabled        bool
+	EmailVerifiedAt *time.Time
+	TOTPSecret      string // encrypted at rest (httpapi layer); "" = not enrolled
+	TOTPEnabled     bool
+	// TOTPLastUsedStep is the highest TOTP time-step already accepted
+	// for authentication (audit #69 replay prevention); 0 = none.
+	TOTPLastUsedStep   int64
 	RecoveryCodeHashes []string // SHA-256 hashes, consumed on use
 	CreatedAt          time.Time
 }
@@ -174,6 +177,10 @@ type Store interface {
 	CreateNode(n Node) error
 	NodeByAgentTokenHash(hash string) (Node, bool)
 	UpdateNodeHeartbeat(nodeID, agentVersion string, capacity Capacity, now time.Time) error
+	// UpdateNodeOS refreshes hostname/os/arch from agent hello/heartbeat
+	// (#70: existing nodes stop showing bare "linux" after upgrade).
+	// Empty fields keep the stored value.
+	UpdateNodeOS(nodeID, hostname, osName, arch string) error
 
 	// Join tokens
 	CreateJoinToken(t JoinToken) error
@@ -312,6 +319,9 @@ type Store interface {
 
 	// Phase 5: account security, sessions, agent certs, secret rotation
 	UpdateUserSecurity(u User) error
+	// ClaimTOTPStep atomically records step as used iff it is newer
+	// than every previously claimed step (audit #69). False = replay.
+	ClaimTOTPStep(userID string, step int64) (bool, error)
 	ListSessionsByUser(userID string) []Session
 	RevokeSessionByID(userID, sessionID string) error
 	CreateAuthToken(t AuthToken) error
@@ -622,6 +632,27 @@ func (s *MemoryStore) UpdateNodeHeartbeat(nodeID, agentVersion string, capacity 
 	n.Status = NodeStatusOnline
 	heartbeat := now
 	n.LastHeartbeatAt = &heartbeat
+	s.nodesByID[nodeID] = n
+	return nil
+}
+
+// UpdateNodeOS: see Store interface.
+func (s *MemoryStore) UpdateNodeOS(nodeID, hostname, osName, arch string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodesByID[nodeID]
+	if !ok {
+		return ErrNotFound
+	}
+	if hostname != "" {
+		n.Hostname = hostname
+	}
+	if osName != "" {
+		n.OS = osName
+	}
+	if arch != "" {
+		n.Arch = arch
+	}
 	s.nodesByID[nodeID] = n
 	return nil
 }

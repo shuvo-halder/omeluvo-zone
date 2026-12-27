@@ -43,6 +43,12 @@ func HashPassword(password string) (string, error) {
 	}, "$"), nil
 }
 
+// DummyPasswordHash is a valid PBKDF2 hash of a throwaway password at
+// the current iteration count. Login verifies against it when the
+// account does not exist so unknown-email and wrong-password attempts
+// take the same time (audit #69; no account-enumeration timing oracle).
+const DummyPasswordHash = "pbkdf2-sha256$210000$b21lbHV2by1kdW1teS0xNg==$/1xUTAGTFPTGz8BeS0m8ndPAUD77XPA27G7zu4ixco4="
+
 // VerifyPassword reports whether password matches the encoded hash produced
 // by HashPassword. Malformed hashes never verify.
 func VerifyPassword(password, encoded string) bool {

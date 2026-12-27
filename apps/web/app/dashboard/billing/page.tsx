@@ -7,14 +7,62 @@ import { useCallback, useEffect, useState } from "react";
 import {
   ApiError, billing, cancelSubscription, checkout, downgradePlan,
   formatBdt, formatDateTime, formatMoney, formatUsd, invoiceDetail,
-  mockComplete, type BillingResponse, type Invoice,
+  mockComplete, type BillingResponse, type Invoice, type Plan,
 } from "@/lib/api";
 
 const GATEWAY_LABELS: Record<string, string> = {
   bkash: "bKash (BDT)", nagad: "Nagad (BDT)", stripe: "Card via Stripe (USD)",
   lemonsqueezy: "Card via Lemon Squeezy (USD)", paddle: "Card via Paddle (USD)",
-  manual: "Manual / bank transfer", mock: "Mock checkout (dev/test only)",
+  manual: "Manual / bank transfer (BDT/USD)", mock: "Mock checkout (dev/test only)",
 };
+
+/**
+ * Plan rank for the upgrade button (issue #68): compare what the plan
+ * actually grants (VPS, then apps, then backups, then price), so a
+ * lower/equal plan never gets an "Upgrade" button even if an admin
+ * renames slugs or reprices. Returns >0 when `a` outranks `b`.
+ */
+function comparePlanRank(a: Plan, b: Plan): number {
+  const keys: Array<(p: Plan) => number> = [
+    (p) => p.node_limit,
+    (p) => p.server_limit,
+    (p) => p.backup_limit ?? 0,
+    (p) => p.subuser_limit,
+    (p) => p.price_usd_cents ?? 0,
+    (p) => p.price_bdt_paisa ?? 0,
+  ];
+  for (const key of keys) {
+    const diff = key(a) - key(b);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+/**
+ * Is the newest billing activity a verified payment? The
+ * ?checkout=success URL param alone proves nothing (issue #68) —
+ * only a paid invoice/payment in the API response counts.
+ */
+function latestPaymentVerified(data: BillingResponse): boolean {
+  const byNewest = <T extends { created_at: string }>(rows: T[]): T | undefined =>
+    [...rows].sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
+  // Recency guard: an old paid invoice must not "verify" a fresh
+  // ?checkout=success someone typed into the URL by hand.
+  const recent = (iso: string | null | undefined): boolean => {
+    if (!iso) return false;
+    const at = new Date(iso).getTime();
+    return Number.isFinite(at) && Date.now() - at < 24 * 60 * 60 * 1000;
+  };
+  const invoice = byNewest(data.invoices);
+  const payment = byNewest(data.payments);
+  if (invoice?.status === "paid" && recent(invoice.paid_at ?? invoice.created_at)) return true;
+  if (
+    payment &&
+    (payment.status === "paid" || payment.status === "partially_refunded") &&
+    recent(payment.created_at)
+  ) return true;
+  return false;
+}
 
 export default function BillingPage() {
   const { t } = useT();
@@ -23,10 +71,13 @@ export default function BillingPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [gateway, setGateway] = useState("manual");
+  // Manual/mock charge in either currency (#66); fixed-currency
+  // gateways ignore this.
+  const [currency, setCurrency] = useState("BDT");
   const [busy, setBusy] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (): Promise<BillingResponse | null> => {
     try {
       const result = await billing();
       setData(result);
@@ -34,31 +85,81 @@ export default function BillingPage() {
       if (configured.length > 0) {
         setGateway((prev) => configured.some((g) => g.name === prev) ? prev : configured[0].name);
       }
+      return result;
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not load billing.");
+      return null;
     }
   }, []);
 
   useEffect(() => {
-    void load();
     const params = new URLSearchParams(window.location.search);
-    if (params.get("checkout") === "success") setNotice("Payment received — your plan updates automatically once verified.");
-    else if (params.get("checkout") === "failed") setError("Payment was not completed. You can try again below.");
+    const checkoutResult = params.get("checkout");
+    if (checkoutResult === "failed") {
+      setError("Payment was not completed. You can try again below.");
+      void load();
+      return;
+    }
+    if (checkoutResult !== "success") {
+      void load();
+      return;
+    }
+    // Issue #68: never trust the URL param. Verify against the API —
+    // the gateway webhook may lag the redirect by a few seconds, so
+    // re-check billing a few times before calling it unverified.
+    let cancelled = false;
+    void (async () => {
+      for (let attempt = 0; attempt < 4 && !cancelled; attempt++) {
+        const result = await load();
+        if (cancelled) return;
+        if (result && latestPaymentVerified(result)) {
+          setNotice("Payment verified — your plan is updated below.");
+          return;
+        }
+        if (attempt < 3) {
+          setNotice("Checkout returned — verifying your payment with the gateway…");
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+      }
+      if (!cancelled) {
+        setNotice(
+          "Checkout returned, but no verified payment is on your account yet. " +
+          "If you just paid, give it a minute and refresh — your plan only changes once the gateway confirms.",
+        );
+      }
+    })();
+    return () => { cancelled = true; };
   }, [load]);
 
-  async function upgrade(planSlug: string, gw: string = gateway, busyKey: string = planSlug) {
+  async function upgrade(
+    planSlug: string,
+    gw: string = gateway,
+    busyKey: string = planSlug,
+    opts: { currency?: string; invoiceId?: string } = {},
+  ) {
     setBusy(busyKey); setError(null); setNotice(null);
     try {
-      const result = await checkout(planSlug, gw);
-      if (gw === "mock") {
+      const flexible = gw === "manual" || gw === "mock";
+      const result = await checkout(planSlug, gw, {
+        currency: flexible ? (opts.currency ?? currency) : undefined,
+        invoiceId: opts.invoiceId,
+      });
+      const creditNote = result.proration_credit_minor
+        ? ` Proration credit applied: ${formatMoney(result.proration_credit_minor, result.invoice.currency)} from your current plan.`
+        : "";
+      if (result.payment.status === "paid") {
+        // Fully covered by proration credit — nothing to pay.
+        setNotice((result.instructions ?? "Plan upgraded.") + creditNote);
+        await load();
+      } else if (gw === "mock") {
         await mockComplete(result.payment.id);
-        setNotice("Mock payment completed (dev/test only — no real money moved). Plan upgraded.");
+        setNotice("Mock payment completed (dev/test only — no real money moved). Plan upgraded." + creditNote);
         await load();
       } else if (result.redirect_url) {
         window.location.href = result.redirect_url;
         return;
       } else if (result.instructions) {
-        setNotice(result.instructions);
+        setNotice(result.instructions + creditNote);
         await load();
       }
     } catch (err) {
@@ -86,7 +187,11 @@ export default function BillingPage() {
       confirmLabel: "Pay now",
     });
     if (!ok) return;
-    await upgrade(inv.plan_slug, gw.name, `pay-${inv.id}`);
+    await upgrade(inv.plan_slug, gw.name, `pay-${inv.id}`, {
+      // Manual/mock must charge the invoice's own currency (#66).
+      currency: gw.currency === "" ? inv.currency : undefined,
+      invoiceId: inv.id,
+    });
   }
 
   async function renewCurrent() {
@@ -107,6 +212,38 @@ export default function BillingPage() {
     finally { setBusy(null); }
   }
 
+  // #67: cancel/downgrade change the paid plan, so both require an
+  // explicit danger confirmation — a single stray click must not do it.
+  async function confirmCancel() {
+    if (!data) return;
+    const periodEnd = data.subscription?.current_period_end
+      ? ` You keep ${data.plan.name} until ${formatDateTime(data.subscription.current_period_end)}.`
+      : "";
+    const ok = await confirm({
+      title: `Cancel ${data.plan.name}?`,
+      message: `Your subscription will cancel at the end of the current period and will not renew.${periodEnd}`,
+      confirmLabel: "Cancel subscription",
+      danger: true,
+    });
+    if (!ok) return;
+    await act(() => cancelSubscription(false), "Cancellation scheduled at period end.");
+  }
+
+  async function confirmDowngrade() {
+    if (!data) return;
+    const periodEnd = data.subscription?.current_period_end
+      ? ` on ${formatDateTime(data.subscription.current_period_end)}`
+      : " at the end of the current period";
+    const ok = await confirm({
+      title: `Downgrade to Free?`,
+      message: `Your plan will switch from ${data.plan.name} to Free${periodEnd}, with Free VPS/app limits from then on.`,
+      confirmLabel: "Downgrade to Free",
+      danger: true,
+    });
+    if (!ok) return;
+    await act(() => downgradePlan("free"), "Downgrade to Free scheduled.");
+  }
+
   async function showReceipt(inv: Invoice) {
     try {
       const d = await invoiceDetail(inv.id);
@@ -115,6 +252,7 @@ export default function BillingPage() {
         `Billed to: ${d.receipt.billed_name} <${d.receipt.billed_to}>`,
         `Seller: ${d.receipt.seller}`,
         `Plan: ${d.invoice.plan_slug}`,
+        d.invoice.description ? `Description: ${d.invoice.description}` : "",
         d.invoice.tax_minor
           ? `Subtotal: ${formatMoney(d.invoice.subtotal_minor ?? d.invoice.amount_minor - d.invoice.tax_minor, d.invoice.currency)}`
           : "",
@@ -141,6 +279,7 @@ export default function BillingPage() {
         ["Seller", d.receipt.seller],
         ["Plan", d.invoice.plan_slug],
       ];
+      if (d.invoice.description) rows.push(["Description", d.invoice.description]);
       if (d.invoice.tax_minor) {
         rows.push(["Subtotal", formatMoney(d.invoice.subtotal_minor ?? d.invoice.amount_minor - d.invoice.tax_minor, d.invoice.currency)]);
         rows.push([`VAT (${d.invoice.tax_rate_percent ?? 0}%)`, formatMoney(d.invoice.tax_minor, d.invoice.currency)]);
@@ -207,11 +346,11 @@ export default function BillingPage() {
                   {busy === "renew" ? "Working…" : `Renew ${data.plan.name}`}
                 </button>
                 <button type="button" className="btn btn-ghost btn-sm" disabled={busy !== null}
-                  onClick={() => void act(() => cancelSubscription(false), "Cancellation scheduled at period end.")}>
+                  onClick={() => void confirmCancel()}>
                   Cancel at period end
                 </button>
                 <button type="button" className="btn btn-ghost btn-sm" disabled={busy !== null}
-                  onClick={() => void act(() => downgradePlan("free"), "Downgrade to Free scheduled.")}>
+                  onClick={() => void confirmDowngrade()}>
                   Downgrade to Free
                 </button>
               </div>
@@ -230,6 +369,15 @@ export default function BillingPage() {
                 ))}
               </select>
             </label>
+            {gateway === "manual" || gateway === "mock" ? (
+              <label style={{ marginLeft: "1rem" }}>
+                Currency{" "}
+                <select value={currency} onChange={(e) => setCurrency(e.target.value)}>
+                  <option value="BDT">BDT</option>
+                  <option value="USD">USD</option>
+                </select>
+              </label>
+            ) : null}
             <div className="table-wrap" style={{ marginTop: "1rem" }}>
               <table>
                 <thead><tr><th>Plan</th><th>USD</th><th>BDT</th><th>VPS</th><th>Apps</th><th>Backups</th><th>Action</th></tr></thead>
@@ -241,16 +389,20 @@ export default function BillingPage() {
                       <td>{formatBdt(plan.price_bdt_paisa)}{plan.price_bdt_paisa ? "/mo" : ""}</td>
                       <td>{plan.node_limit}</td><td>{plan.server_limit}</td><td>{plan.backup_limit ?? "—"}</td>
                       <td>
-                        {plan.slug === "free" ? <span className="muted">—</span> : plan.slug === data.plan.slug ? (
+                        {plan.slug === data.plan.slug && plan.slug !== "free" ? (
                           <button type="button" className="btn btn-primary btn-sm" disabled={busy !== null}
                             onClick={() => void renewCurrent()}>
                             {busy === "renew" ? "Working…" : `Renew ${plan.name}`}
                           </button>
-                        ) : (
+                        ) : comparePlanRank(plan, data.plan) > 0 ? (
                           <button type="button" className="btn btn-primary btn-sm" disabled={busy !== null}
                             onClick={() => void upgrade(plan.slug)}>
                             {busy === plan.slug ? "Working…" : `Upgrade to ${plan.name}`}
                           </button>
+                        ) : (
+                          <span className="muted small">
+                            {plan.slug === data.plan.slug ? "current" : "lower than current"}
+                          </span>
                         )}
                       </td>
                     </tr>
@@ -259,8 +411,9 @@ export default function BillingPage() {
               </table>
             </div>
             <p className="small muted">
-              bKash/Nagad charge in BDT; Stripe, Lemon Squeezy and Paddle charge in USD. Only
-              configured gateways are listed; manual payment always works.
+              bKash/Nagad charge in BDT; Stripe, Lemon Squeezy and Paddle charge in USD; manual
+              payment works in BDT or USD. Upgrading mid-cycle credits the unused value of your
+              current plan. Only configured gateways are listed; manual payment always works.
             </p>
           </section>
 

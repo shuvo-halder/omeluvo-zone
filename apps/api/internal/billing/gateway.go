@@ -11,7 +11,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/omeluvo-zone/api/internal/config"
@@ -34,6 +36,10 @@ var ErrRefundMissingRef = errors.New("payment has no gateway refund reference")
 
 // CheckoutRequest describes one invoice payment attempt.
 type CheckoutRequest struct {
+	// PaymentID is our payment-attempt id; bKash/Nagad merchant order
+	// ids append a suffix of it so every attempt is unique at the
+	// gateway even when the same invoice is retried (#66).
+	PaymentID      string
 	InvoiceID      string
 	InvoiceNumber  string
 	UserID         string
@@ -107,6 +113,51 @@ type Gateway interface {
 	VerifyPayment(ctx context.Context, ref string) (VerifyResult, error)
 }
 
+// StatusQuerier is implemented by adapters that can look up a
+// payment's status server-side by gateway reference (bKash query,
+// Nagad verify). The stale-pending reconcile job (#66) queries those
+// before expiring; webhook-only/manual/mock gateways do not implement
+// it and their stale pending payments simply expire.
+type StatusQuerier interface {
+	SupportsStatusQuery() bool
+}
+
+// merchantOrderID builds the gateway-side merchant order/invoice id
+// for one checkout attempt: the invoice number plus a suffix of the
+// payment id, unique per attempt (#66). Retrying the same invoice
+// must not reuse the previous attempt's merchant id (bKash/Nagad
+// reject or confuse duplicate order ids). Falls back to the
+// idempotency key suffix when no payment id was supplied.
+func merchantOrderID(req CheckoutRequest) string {
+	base := req.InvoiceNumber
+	if base == "" {
+		base = req.InvoiceID
+	}
+	suffix := alnumSuffix(req.PaymentID, 8)
+	if suffix == "" {
+		suffix = alnumSuffix(req.IdempotencyKey, 8)
+	}
+	if suffix == "" || strings.HasSuffix(base, "-"+suffix) {
+		return base
+	}
+	return base + "-" + suffix
+}
+
+// alnumSuffix returns the last n alphanumeric characters of s.
+func alnumSuffix(s string, n int) string {
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' {
+			b = append(b, c)
+		}
+	}
+	if len(b) > n {
+		b = b[len(b)-n:]
+	}
+	return string(b)
+}
+
 // Registry holds all adapters built from config.
 type Registry struct {
 	byName map[string]Gateway
@@ -166,24 +217,49 @@ func AmountDecimal(minor int64) string {
 	return fmt.Sprintf("%s%d.%02d", sign, minor/100, minor%100)
 }
 
-// ParseDecimalMinor parses "599.00" / "599" into minor units.
+// ParseDecimalMinor parses "599.00" / "599" / "4.9" into minor units.
+// Strict (#66): empty, signed (negative amounts must never parse as a
+// payable amount), more than 2 decimal places (never silently
+// truncated), non-digit characters and int64 overflow are all errors.
+// Callers treat a parse error as amount 0, which the strict invoice
+// check in verifyAndApply then rejects and audits.
 func ParseDecimalMinor(s string) (int64, error) {
-	var whole, frac int64
-	var fracStr string
-	n, err := fmt.Sscanf(s, "%d.%s", &whole, &fracStr)
-	if err != nil && n == 0 {
+	s = strings.TrimSpace(s)
+	if s == "" {
 		return 0, fmt.Errorf("invalid amount %q", s)
 	}
-	if n == 2 {
-		for len(fracStr) < 2 {
-			fracStr += "0"
-		}
-		if len(fracStr) > 2 {
-			fracStr = fracStr[:2]
-		}
-		if _, err := fmt.Sscanf(fracStr, "%d", &frac); err != nil {
+	whole, frac, hasFrac := s, "", false
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		whole, frac, hasFrac = s[:i], s[i+1:], true
+	}
+	if whole == "" || hasFrac && (frac == "" || len(frac) > 2) {
+		return 0, fmt.Errorf("invalid amount %q", s)
+	}
+	var wholeVal int64
+	for i := 0; i < len(whole); i++ {
+		c := whole[i]
+		if c < '0' || c > '9' {
 			return 0, fmt.Errorf("invalid amount %q", s)
 		}
+		d := int64(c - '0')
+		if wholeVal > (math.MaxInt64-d)/10 {
+			return 0, fmt.Errorf("amount %q overflows", s)
+		}
+		wholeVal = wholeVal*10 + d
 	}
-	return whole*100 + frac, nil
+	var fracVal int64
+	for i := 0; i < len(frac); i++ {
+		c := frac[i]
+		if c < '0' || c > '9' {
+			return 0, fmt.Errorf("invalid amount %q", s)
+		}
+		fracVal = fracVal*10 + int64(c-'0')
+	}
+	if len(frac) == 1 {
+		fracVal *= 10
+	}
+	if wholeVal > (math.MaxInt64-fracVal)/100 {
+		return 0, fmt.Errorf("amount %q overflows", s)
+	}
+	return wholeVal*100 + fracVal, nil
 }

@@ -33,10 +33,54 @@ func TestValidHostname(t *testing.T) {
 			t.Fatalf("%s should be valid", good)
 		}
 	}
-	for _, bad := range []string{"", "localhost", "-bad.example.com", "bad_domain.com", "http://x.com", "x.com/path"} {
+	// Issue #68: pasted URLs normalize (scheme/path/port/trailing dot).
+	for raw, want := range map[string]string{
+		"https://Blog.Example.com.:8443/post?x=1#top": "blog.example.com",
+		"http://x.com":  "x.com",
+		"x.com/path":    "x.com",
+		"EXAMPLE.com.":  "example.com",
+		" x.com:8080 ":  "x.com",
+		"x.com?next=/y": "x.com",
+	} {
+		got, ok := validHostname(raw)
+		if !ok || got != want {
+			t.Fatalf("validHostname(%q) = %q, %v; want %q, true", raw, got, ok, want)
+		}
+	}
+	for _, bad := range []string{"", "localhost", "-bad.example.com", "bad_domain.com", "x.com:notaport", "https://"} {
 		if _, ok := validHostname(bad); ok {
 			t.Fatalf("%s should be invalid", bad)
 		}
+	}
+}
+
+// Issue #68: the marketing templates page reads a public, sanitized
+// catalog — no auth, and no stack/variables/docker image leakage.
+func TestPublicTemplates(t *testing.T) {
+	h := testServer(t)
+	code, body := doJSON(t, h, "GET", "/api/v1/public/templates", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("public templates: got %d (%v)", code, body)
+	}
+	templates, _ := body["templates"].([]any)
+	if len(templates) == 0 {
+		t.Fatalf("public templates: empty (%v)", body)
+	}
+	for _, raw := range templates {
+		tpl, _ := raw.(map[string]any)
+		if tpl["slug"] == "" || tpl["name"] == "" {
+			t.Fatalf("public template missing slug/name: %v", tpl)
+		}
+		for _, leaked := range []string{"stack", "variables", "docker_image", "startup_command"} {
+			if _, present := tpl[leaked]; present {
+				t.Fatalf("public template leaks %s: %v", leaked, tpl)
+			}
+		}
+	}
+	// The full catalog still requires auth.
+	code, _ = doJSON(t, h, "GET", "/api/v1/templates", "", nil)
+	if code != http.StatusUnauthorized {
+		t.Fatalf("authed templates without token: got %d, want 401", code)
 	}
 }
 
@@ -264,10 +308,11 @@ func TestAppLifecycleWithFakeAgent(t *testing.T) {
 		t.Fatalf("bad connection string: %q", connStr)
 	}
 	_ = waitCmd("create")
-	// Enable public port -> allocated 5432, recreate sent.
+	// Enable public port -> allocated from the 20000+ range, never the
+	// native 5432 (audit #69), recreate sent.
 	code, body = doJSON(t, h, "POST", "/api/v1/apps/"+dbID+"/public-port", token,
 		map[string]any{"enabled": true})
-	if code != 200 || body["app"].(map[string]any)["port"].(float64) != 5432 {
+	if code != 200 || body["app"].(map[string]any)["port"].(float64) < 20000 {
 		t.Fatalf("public port enable: %d %v", code, body)
 	}
 	_ = waitCmd("create")

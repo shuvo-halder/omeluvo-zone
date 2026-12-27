@@ -94,7 +94,15 @@ export function PanelUIProvider({ children }: { children: ReactNode }) {
     if (!confirmState) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") settleConfirm(false);
-      if (e.key === "Enter") settleConfirm(true);
+      if (e.key === "Enter") {
+        // #67: Enter must never execute a danger action — not via the
+        // global shortcut and not via native activation of a focused
+        // confirm button. preventDefault stops the button click Enter
+        // would otherwise dispatch; danger confirms require an explicit
+        // click (or Space on the deliberately focused button).
+        e.preventDefault();
+        if (!confirmState.opts.danger) settleConfirm(true);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -134,6 +142,9 @@ export function PanelUIProvider({ children }: { children: ReactNode }) {
               <div className="actions-row modal-actions">
                 <button
                   type="button"
+                  // #67: for danger dialogs focus Cancel, never the
+                  // destructive confirm, so a stray Enter/Space is safe.
+                  autoFocus={Boolean(confirmState.opts.danger)}
                   className="btn btn-ghost"
                   onClick={() => settleConfirm(false)}
                 >
@@ -141,7 +152,7 @@ export function PanelUIProvider({ children }: { children: ReactNode }) {
                 </button>
                 <button
                   type="button"
-                  autoFocus
+                  autoFocus={!confirmState.opts.danger}
                   className={`btn ${confirmState.opts.danger ? "btn-danger" : "btn-primary"}`}
                   onClick={() => settleConfirm(true)}
                 >

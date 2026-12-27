@@ -239,7 +239,7 @@ func (s *Server) handleAdminUpdateGateways(w http.ResponseWriter, r *http.Reques
 			}
 			enc, err := s.encryptSecret(v)
 			if err != nil {
-				writeError(w, http.StatusInternalServerError, "encrypt_failed", err.Error())
+				s.internalError(w, http.StatusInternalServerError, "encrypt_failed", "Could not store the secret. Check the server encryption key configuration.", err)
 				return
 			}
 			stored[key] = enc

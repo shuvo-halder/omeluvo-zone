@@ -160,9 +160,15 @@ func TestTwoFactorEnrollLoginAndRecovery(t *testing.T) {
 	if code != http.StatusUnauthorized {
 		t.Fatalf("recovery reuse: %d", code)
 	}
-	// Disable requires password + code.
+	// Disable requires password + a fresh code: `good` was already
+	// claimed by the login above (audit #69 replay prevention), so
+	// use the next step's code (still inside the ±1 window).
+	nextCode, err := auth.TOTPCode(secret, time.Now().UTC().Add(30*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
 	code, _ = doJSON(t, h, "POST", "/api/v1/auth/2fa/disable", token, map[string]any{
-		"password": "password123", "code": good,
+		"password": "password123", "code": nextCode,
 	})
 	if code != http.StatusOK {
 		t.Fatalf("disable: %d", code)

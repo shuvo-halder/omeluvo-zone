@@ -184,8 +184,8 @@ func (s *Server) dispatchAgentUpdate(w http.ResponseWriter, r *http.Request, act
 		sumsURL := downloadURL[:strings.LastIndex(downloadURL, "/")+1] + "sha256sums.txt"
 		fetched, err := fetchReleaseChecksum(r.Context(), sumsURL, asset, !s.cfg.IsProduction())
 		if err != nil {
-			writeError(w, http.StatusBadGateway, "release_unavailable",
-				"Could not fetch the release checksum ("+err.Error()+"). Is the release published? Pass sha256 explicitly to override.")
+			s.internalError(w, http.StatusBadGateway, "release_unavailable",
+				"Could not fetch the release checksum. Is the release published? Pass sha256 explicitly to override.", err)
 			return
 		}
 		sha = fetched

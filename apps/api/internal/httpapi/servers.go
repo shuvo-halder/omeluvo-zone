@@ -75,15 +75,28 @@ type serverJSON struct {
 	UpdatedAt    string         `json:"updated_at"`
 }
 
+// envMask replaces env values for team members (audit #69): members
+// can operate apps and edit env, but only owner/admin see the actual
+// values. Submitting the mask back on env update keeps the stored
+// value (see handleUpdateEnv).
+const envMask = "••••••••"
+
 // toServerJSONFor renders an app for actor, marking shared team access
-// and redacting env values for viewers.
+// and redacting env values for viewers, masking them for members.
 func (s *Server) toServerJSONFor(actor store.User, srv store.Server) serverJSON {
 	out := s.toServerJSON(srv)
 	if role, ok := s.teamRole(actor, srv.OwnerID); ok {
 		out.Role = role
 		out.Shared = role != store.TeamRoleOwner
-		if role == store.TeamRoleViewer {
+		switch role {
+		case store.TeamRoleViewer:
 			out.Env = map[string]string{}
+		case store.TeamRoleMember:
+			for k, v := range out.Env {
+				if v != "" {
+					out.Env[k] = envMask
+				}
+			}
 		}
 	}
 	return out
@@ -95,7 +108,7 @@ func (s *Server) toServerJSON(srv store.Server) serverJSON {
 		TemplateID: srv.TemplateID, TemplateSlug: srv.TemplateSlug,
 		ContainerID: srv.ContainerID, MemoryMB: srv.MemoryMB, CPULimit: srv.CPULimit,
 		DiskMB: srv.DiskMB, Port: srv.Port, PublicPort: srv.PublicPort, Protocol: srv.Protocol,
-		Domains: []domainJSON{}, Env: srv.Env, OwnerID: srv.OwnerID, Role: store.TeamRoleOwner,
+		Domains: []domainJSON{}, Env: s.decryptEnvMap(srv.Env), OwnerID: srv.OwnerID, Role: store.TeamRoleOwner,
 		StatusReason: srv.StatusReason, Services: []serviceJSON{},
 		CreatedAt: srv.CreatedAt.UTC().Format(time.RFC3339),
 		UpdatedAt: srv.UpdatedAt.UTC().Format(time.RFC3339),
@@ -154,6 +167,31 @@ func (s *Server) handleListTemplates(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"templates": s.store.ListTemplates()})
 }
 
+// handlePublicTemplates serves the marketing /templates page without
+// auth (issue #68). Only display fields leave the API — stack
+// definitions, docker images and template variables stay behind the
+// authenticated GET /api/v1/templates.
+func (s *Server) handlePublicTemplates(w http.ResponseWriter, r *http.Request) {
+	type publicTemplate struct {
+		Slug            string `json:"slug"`
+		Name            string `json:"name"`
+		Description     string `json:"description"`
+		Category        string `json:"category"`
+		NeedsDomain     bool   `json:"needs_domain"`
+		DefaultMemoryMB int    `json:"default_memory_mb"`
+		DefaultPort     int    `json:"default_port"`
+	}
+	out := make([]publicTemplate, 0)
+	for _, t := range s.store.ListTemplates() {
+		out = append(out, publicTemplate{
+			Slug: t.Slug, Name: t.Name, Description: t.Description,
+			Category: t.Category, NeedsDomain: t.NeedsDomain,
+			DefaultMemoryMB: t.DefaultMemoryMB, DefaultPort: t.DefaultPort,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"templates": out})
+}
+
 var (
 	serverNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$`)
 	envKeyRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -162,9 +200,24 @@ var (
 )
 
 // validHostname normalizes and validates a domain name for the proxy.
+// Normalization (issue #68, mirrored by normalizeDomain in the web
+// client) strips scheme, path/query/fragment, port and trailing
+// dot(s) and lowercases, so a pasted URL like
+// "HTTPS://Blog.Example.com.:8443/post" becomes "blog.example.com".
 func validHostname(raw string) (string, bool) {
 	host := strings.ToLower(strings.TrimSpace(raw))
-	host = strings.TrimSuffix(host, ".")
+	if i := strings.Index(host, "://"); i >= 0 {
+		host = host[i+3:]
+	}
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
+		host = host[:i]
+	}
+	if i := strings.LastIndex(host, ":"); i >= 0 {
+		if port := host[i+1:]; port != "" && strings.Trim(port, "0123456789") == "" {
+			host = host[:i]
+		}
+	}
+	host = strings.TrimRight(host, ".")
 	if len(host) > 253 || !hostnameRe.MatchString(host) {
 		return "", false
 	}
@@ -422,12 +475,19 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		stack = gitStack(serverID, *gitCfg)
 		env["PORT"] = fmt.Sprintf("%d", gitCfg.Port)
 	}
+	// Env values are encrypted at rest (audit #69); `env` stays plain
+	// for the shown-once credentials below.
+	encEnv, err := s.encryptEnvMap(env)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Could not store app env vars.")
+		return
+	}
 	srv := store.Server{
 		ID: serverID, OwnerID: owner.ID, NodeID: node.ID,
 		TemplateID: tpl.ID, TemplateSlug: tpl.Slug, Name: name,
 		Status: store.ServerStatusInstalling, MemoryMB: memoryMB,
 		CPULimit: cpuLimit, DiskMB: 10240, Port: port, PublicPort: publicPort,
-		Protocol: "tcp", Env: env, Stack: stack, Secrets: encSecrets,
+		Protocol: "tcp", Env: encEnv, Stack: stack, Secrets: encSecrets,
 		CreatedAt: now, UpdatedAt: now,
 	}
 	if gitCfg != nil {
@@ -496,6 +556,7 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{"server": s.toServerJSONFor(user, srv), "app": s.toServerJSONFor(user, srv)}
 	plainSrv := srv
 	plainSrv.Secrets = secrets // shown once, never stored in plaintext
+	plainSrv.Env = env
 	if creds := credentialsOnce(tpl, plainSrv, node); len(creds) > 0 {
 		resp["credentials_once"] = creds
 	}
@@ -760,7 +821,7 @@ type envRequest struct {
 }
 
 func (s *Server) handleUpdateEnv(w http.ResponseWriter, r *http.Request) {
-	user, srv, _, ok := s.ownedServerRole(w, r, store.TeamRoleMember)
+	user, srv, role, ok := s.ownedServerRole(w, r, store.TeamRoleMember)
 	if !ok {
 		return
 	}
@@ -779,6 +840,22 @@ func (s *Server) handleUpdateEnv(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "validation_error", errMsg)
 		return
 	}
+	// Members see masked values (audit #69); a mask submitted back
+	// means "keep the stored value", never store the mask itself.
+	if role == store.TeamRoleMember {
+		existing := s.decryptEnvMap(srv.Env)
+		for k, v := range env {
+			if v == envMask {
+				old, exists := existing[k]
+				if !exists {
+					writeError(w, http.StatusBadRequest, "validation_error",
+						"Env var "+k+" has a masked value but no stored value to keep.")
+					return
+				}
+				env[k] = old
+			}
+		}
+	}
 	// Keep template defaults for keys the client omitted.
 	if tpl, found := s.store.TemplateByID(srv.TemplateID); found {
 		for _, v := range tpl.Variables {
@@ -789,11 +866,16 @@ func (s *Server) handleUpdateEnv(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if err := s.store.UpdateServerEnv(srv.ID, env); err != nil {
+	encEnv, err := s.encryptEnvMap(env)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Could not update env vars.")
 		return
 	}
-	srv.Env = env
+	if err := s.store.UpdateServerEnv(srv.ID, encEnv); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Could not update env vars.")
+		return
+	}
+	srv.Env = encEnv
 	s.audit(user.ID, "server.env.update", srv.ID+" "+srv.Name)
 	applied := false
 	if s.hub.AgentOnline(srv.NodeID) {
@@ -826,10 +908,11 @@ func (s *Server) handlePublicPort(w http.ResponseWriter, r *http.Request) {
 	}
 	port := 0
 	if req.Enabled {
+		// Always the 20000+ range (audit #69): publishing a database
+		// on its native port (3306/5432/6379) collides with a
+		// host-installed database and advertises the service to
+		// internet-wide scanners probing the well-known port.
 		preferred := 20000
-		if tpl, found := s.store.TemplateByID(srv.TemplateID); found && tpl.Category == store.CategoryDatabase {
-			preferred = tpl.DefaultPort
-		}
 		used := s.store.UsedPortsByNode(srv.NodeID)
 		delete(used, srv.Port)
 		allocated, ok := allocatePort(used, preferred)

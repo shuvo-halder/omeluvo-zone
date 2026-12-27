@@ -31,8 +31,12 @@ type Nagad struct {
 	http *http.Client
 }
 
-func (g *Nagad) Name() string     { return "nagad" }
-func (g *Nagad) Currency() string { return "BDT" }
+func (g *Nagad) Name() string { return "nagad" }
+
+// SupportsStatusQuery: VerifyPayment queries Nagad server-side, so
+// the stale-pending reconcile job may query before expiring (#66).
+func (g *Nagad) SupportsStatusQuery() bool { return true }
+func (g *Nagad) Currency() string          { return "BDT" }
 func (g *Nagad) Configured() bool {
 	return g.cfg.NagadMerchantID != "" && g.cfg.NagadPublicKeyPEM != "" && g.cfg.NagadPrivateKeyPEM != ""
 }
@@ -129,7 +133,7 @@ func (g *Nagad) CreateCheckout(ctx context.Context, req CheckoutRequest) (Checko
 		return CheckoutResult{}, ErrNotConfigured
 	}
 	now := time.Now()
-	orderID := req.InvoiceNumber
+	orderID := merchantOrderID(req) // unique per attempt (#66)
 	// Step 1: initialize.
 	initSensitive, initSig, err := g.sensitive(map[string]string{
 		"merchantId": g.cfg.NagadMerchantID,

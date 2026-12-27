@@ -26,8 +26,12 @@ type Bkash struct {
 	tokenExp time.Time
 }
 
-func (g *Bkash) Name() string     { return "bkash" }
-func (g *Bkash) Currency() string { return "BDT" }
+func (g *Bkash) Name() string { return "bkash" }
+
+// SupportsStatusQuery: VerifyPayment executes + queries server-side,
+// so the stale-pending reconcile job may query before expiring (#66).
+func (g *Bkash) SupportsStatusQuery() bool { return true }
+func (g *Bkash) Currency() string          { return "BDT" }
 func (g *Bkash) Configured() bool {
 	return g.cfg.BkashAppKey != "" && g.cfg.BkashAppSecret != "" &&
 		g.cfg.BkashUsername != "" && g.cfg.BkashPassword != ""
@@ -122,7 +126,7 @@ func (g *Bkash) CreateCheckout(ctx context.Context, req CheckoutRequest) (Checko
 		"amount":                AmountDecimal(req.AmountMinor),
 		"currency":              "BDT",
 		"intent":                "sale",
-		"merchantInvoiceNumber": req.InvoiceNumber,
+		"merchantInvoiceNumber": merchantOrderID(req),
 	}, &res)
 	if err != nil {
 		return CheckoutResult{}, err

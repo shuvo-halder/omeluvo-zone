@@ -3,6 +3,7 @@ package auth
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHashAndVerifyPassword(t *testing.T) {
@@ -67,5 +68,38 @@ func TestNewID(t *testing.T) {
 	}
 	if NewID() == id {
 		t.Fatal("IDs must be unique")
+	}
+}
+
+func TestVerifyTOTPStepAndDummyHash(t *testing.T) {
+	secret, err := GenerateTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_700_000_000, 0).UTC()
+	code, err := TOTPCode(secret, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step, ok := VerifyTOTPStep(secret, code, now)
+	if !ok || step != now.Unix()/30 {
+		t.Fatalf("step=%d ok=%v", step, ok)
+	}
+	// Same code one period later matches the original (older) step,
+	// which is what replay claiming rejects.
+	step2, ok := VerifyTOTPStep(secret, code, now.Add(30*time.Second))
+	if !ok || step2 != step {
+		t.Fatalf("skew step=%d ok=%v want %d", step2, ok, step)
+	}
+	if _, ok := VerifyTOTPStep(secret, "000000", now); ok && code != "000000" {
+		t.Fatal("wrong code verified")
+	}
+	// Dummy hash: valid format at current cost, never matches a guess.
+	if VerifyPassword("password123", DummyPasswordHash) {
+		t.Fatal("dummy hash matched a real password guess")
+	}
+	parts := strings.Split(DummyPasswordHash, "$")
+	if len(parts) != 4 || parts[1] != "210000" {
+		t.Fatalf("dummy hash shape: %q", DummyPasswordHash)
 	}
 }

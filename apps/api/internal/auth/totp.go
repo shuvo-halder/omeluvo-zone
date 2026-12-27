@@ -51,17 +51,27 @@ func TOTPCode(secret string, t time.Time) (string, error) {
 
 // VerifyTOTP checks code against the current period ±1 (clock skew).
 func VerifyTOTP(secret, code string, t time.Time) bool {
+	_, ok := VerifyTOTPStep(secret, code, t)
+	return ok
+}
+
+// VerifyTOTPStep is VerifyTOTP plus the matched time-step counter
+// (audit #69). Callers that accept a code for authentication must
+// claim the step (store.ClaimTOTPStep) so the same code cannot be
+// replayed inside its ±1-period validity window.
+func VerifyTOTPStep(secret, code string, t time.Time) (int64, bool) {
 	code = strings.TrimSpace(code)
 	if len(code) != 6 {
-		return false
+		return 0, false
 	}
-	for _, delta := range []time.Duration{-totpPeriod * time.Second, 0, totpPeriod * time.Second} {
-		want, err := TOTPCode(secret, t.Add(delta))
+	for _, delta := range []int64{-1, 0, 1} {
+		step := t.Unix()/totpPeriod + delta
+		want, err := TOTPCode(secret, time.Unix(step*totpPeriod, 0).UTC())
 		if err == nil && subtle.ConstantTimeCompare([]byte(want), []byte(code)) == 1 {
-			return true
+			return step, true
 		}
 	}
-	return false
+	return 0, false
 }
 
 // GenerateRecoveryCodes returns n one-time codes like "a1b2-c3d4". Only

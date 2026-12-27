@@ -176,3 +176,15 @@ func (s *PostgresStore) UpdateUserName(userID, name string) error {
 	}
 	return nil
 }
+
+// ClaimTOTPStep: see Store interface. The conditional UPDATE is atomic,
+// so concurrent logins with the same code cannot both claim the step.
+func (s *PostgresStore) ClaimTOTPStep(userID string, step int64) (bool, error) {
+	res, err := s.db.Exec(`UPDATE users SET totp_last_used_step=$2,updated_at=now()
+		WHERE id=$1 AND totp_last_used_step<$2`, userID, step)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}

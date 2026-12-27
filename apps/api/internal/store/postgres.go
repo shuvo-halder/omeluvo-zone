@@ -8,8 +8,11 @@ package store
 // tracked in schema_migrations. Plans/templates are seeded with upserts.
 
 import (
+	"context"
+	"crypto/sha256"
 	"database/sql"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,10 +66,68 @@ func OpenPostgres(databaseURL string, logger *log.Logger) (*PostgresStore, error
 // Close releases the connection pool.
 func (s *PostgresStore) Close() error { return s.db.Close() }
 
+// migrationAdvisoryLockKey serializes migration runs across API
+// instances starting concurrently (audit #69).
+const migrationAdvisoryLockKey int64 = 0x6f7a3639 // "oz69"
+
+type migrationAction int
+
+const (
+	migrationApply migrationAction = iota
+	migrationSkip
+	migrationBackfillChecksum
+	migrationChecksumMismatch
+)
+
+// decideMigration is the pure checksum policy (audit #69): an applied
+// migration whose stored checksum differs from the embedded file is
+// a hard failure (the file was edited after release); an applied
+// migration with no checksum (database created before checksums
+// existed) is backfilled with the current file checksum on first run
+// instead of failing.
+func decideMigration(applied bool, storedChecksum, fileChecksum string) migrationAction {
+	if !applied {
+		return migrationApply
+	}
+	if storedChecksum == "" {
+		return migrationBackfillChecksum
+	}
+	if storedChecksum != fileChecksum {
+		return migrationChecksumMismatch
+	}
+	return migrationSkip
+}
+
+func migrationChecksum(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
 func (s *PostgresStore) migrate() error {
-	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
-		name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+	ctx := context.Background()
+	// One dedicated connection holds the advisory lock for the whole
+	// run; concurrent instances block here instead of racing DDL.
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("migration connection: %w", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, migrationAdvisoryLockKey); err != nil {
+		return fmt.Errorf("migration advisory lock: %w", err)
+	}
+	defer func() {
+		_, _ = conn.ExecContext(ctx, `SELECT pg_advisory_unlock($1)`, migrationAdvisoryLockKey)
+	}()
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now(),
+		checksum text NOT NULL DEFAULT '')`); err != nil {
 		return fmt.Errorf("schema_migrations: %w", err)
+	}
+	// Databases created before checksums: add the column (existing
+	// rows backfill below, they do not fail verification).
+	if _, err := conn.ExecContext(ctx,
+		`ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum text NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("schema_migrations checksum column: %w", err)
 	}
 	entries, err := migrationsFS.ReadDir("migrations")
 	if err != nil {
@@ -78,26 +139,43 @@ func (s *PostgresStore) migrate() error {
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		var done bool
-		if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE name=$1)`, name).Scan(&done); err != nil {
-			return err
-		}
-		if done {
-			continue
-		}
 		body, err := migrationsFS.ReadFile("migrations/" + name)
 		if err != nil {
 			return err
 		}
-		tx, err := s.db.Begin()
+		checksum := migrationChecksum(body)
+		var stored string
+		err = conn.QueryRowContext(ctx,
+			`SELECT checksum FROM schema_migrations WHERE name=$1`, name).Scan(&stored)
+		applied := err == nil
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		switch decideMigration(applied, stored, checksum) {
+		case migrationSkip:
+			continue
+		case migrationBackfillChecksum:
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE schema_migrations SET checksum=$2 WHERE name=$1`, name, checksum); err != nil {
+				return fmt.Errorf("backfill checksum %s: %w", name, err)
+			}
+			s.logger.Printf("backfilled checksum for already-applied migration %s", name)
+			continue
+		case migrationChecksumMismatch:
+			return fmt.Errorf("migration %s checksum mismatch: database has %s, embedded file has %s; "+
+				"an applied migration was modified after release — restore the original file or repair schema_migrations manually",
+				name, stored, checksum)
+		}
+		tx, err := conn.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(string(body)); err != nil {
+		if _, err := tx.ExecContext(ctx, string(body)); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("apply %s: %w", name, err)
 		}
-		if _, err := tx.Exec(`INSERT INTO schema_migrations(name) VALUES($1)`, name); err != nil {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO schema_migrations(name, checksum) VALUES($1,$2)`, name, checksum); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
@@ -187,14 +265,14 @@ func (s *PostgresStore) PlanBySlug(slug string) (Plan, bool) {
 
 // --- Users -----------------------------------------------------------------
 
-const userCols = `u.id::text,u.email::text,u.name,u.password_hash,u.role,COALESCE(p.slug,'free'),u.created_at,u.suspended_at,u.suspension_reason,u.email_verified_at,COALESCE(u.totp_secret,''),u.totp_enabled,u.recovery_code_hashes`
+const userCols = `u.id::text,u.email::text,u.name,u.password_hash,u.role,COALESCE(p.slug,'free'),u.created_at,u.suspended_at,u.suspension_reason,u.email_verified_at,COALESCE(u.totp_secret,''),u.totp_enabled,u.totp_last_used_step,u.recovery_code_hashes`
 const userJoin = `FROM users u LEFT JOIN plans p ON p.id=u.plan_id`
 
 func scanUser(row interface{ Scan(...any) error }) (User, error) {
 	var u User
 	var suspendedAt, verifiedAt sql.NullTime
 	var recoveryJSON []byte
-	err := row.Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.Role, &u.PlanSlug, &u.CreatedAt, &suspendedAt, &u.SuspensionReason, &verifiedAt, &u.TOTPSecret, &u.TOTPEnabled, &recoveryJSON)
+	err := row.Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.Role, &u.PlanSlug, &u.CreatedAt, &suspendedAt, &u.SuspensionReason, &verifiedAt, &u.TOTPSecret, &u.TOTPEnabled, &u.TOTPLastUsedStep, &recoveryJSON)
 	if suspendedAt.Valid {
 		u.SuspendedAt = &suspendedAt.Time
 	}
@@ -385,6 +463,22 @@ func (s *PostgresStore) UpdateNodeHeartbeat(nodeID, agentVersion string, capacit
 		memory_mb=CASE WHEN $5>0 THEN $5 ELSE memory_mb END,
 		disk_mb=CASE WHEN $6>0 THEN $6 ELSE disk_mb END
 		WHERE id=$1`, nodeID, now, agentVersion, capacity.CPUCores, capacity.MemoryMB, capacity.DiskMB)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateNodeOS: see Store interface.
+func (s *PostgresStore) UpdateNodeOS(nodeID, hostname, osName, arch string) error {
+	res, err := s.db.Exec(`UPDATE nodes SET updated_at=now(),
+		hostname=CASE WHEN $2<>'' THEN $2 ELSE hostname END,
+		os=CASE WHEN $3<>'' THEN $3 ELSE os END,
+		arch=CASE WHEN $4<>'' THEN $4 ELSE arch END
+		WHERE id=$1`, nodeID, hostname, osName, arch)
 	if err != nil {
 		return err
 	}
