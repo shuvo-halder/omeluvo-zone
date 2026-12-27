@@ -34,7 +34,7 @@ jobs:
         run: |
           bash -n scripts/install-agent.sh
           bash -n scripts/build-agent-release.sh
-          scripts/install-agent.sh --dry-run --panel https://zone.example.com --token test-token
+          bash scripts/install-agent.sh --dry-run --panel https://zone.example.com --token test-token
 
   web:
     runs-on: ubuntu-latest
