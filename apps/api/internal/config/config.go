@@ -96,7 +96,8 @@ type Config struct {
 //	ADMIN_EMAIL            (seed admin when set together with ADMIN_PASSWORD)
 //	ADMIN_PASSWORD
 //	SESSION_TTL_HOURS      (default 168)
-//	JOIN_TOKEN_TTL_MINUTES (default 30)
+//	JOIN_TOKEN_TTL_MINUTES (default 120; Docker install on a slow VPS
+//	                        can take a while before the agent registers)
 //	PANEL_PUBLIC_URL       (default "http://localhost:8080")
 //	DATABASE_URL           (Postgres DSN; empty = in-memory store)
 func Load() Config {
@@ -107,7 +108,7 @@ func Load() Config {
 		AdminPassword:             os.Getenv("ADMIN_PASSWORD"),
 		AdminName:                 strings.TrimSpace(os.Getenv("ADMIN_NAME")),
 		SessionTTL:                time.Duration(envIntOr("SESSION_TTL_HOURS", 168)) * time.Hour,
-		JoinTokenTTL:              time.Duration(envIntOr("JOIN_TOKEN_TTL_MINUTES", 30)) * time.Minute,
+		JoinTokenTTL:              time.Duration(envIntOr("JOIN_TOKEN_TTL_MINUTES", 120)) * time.Minute,
 		PanelPublicURL:            strings.TrimRight(envOr("PANEL_PUBLIC_URL", "http://localhost:8080"), "/"),
 		APIPublicURL:              strings.TrimRight(envOr("API_PUBLIC_URL", envOr("PANEL_PUBLIC_URL", "http://localhost:8080")), "/"),
 		DatabaseURL:               strings.TrimSpace(os.Getenv("DATABASE_URL")),

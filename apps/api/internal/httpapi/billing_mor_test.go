@@ -84,8 +84,9 @@ func TestLemonSqueezyWebhookGrantReplayAndRefund(t *testing.T) {
 	}
 	assertNotGranted(t, st, userID, invoice)
 
-	// Amount mismatch: accepted as event, grant rejected by strict check.
-	if code := lemonSqueezyWebhook(t, h, lsOrderPayload(invoice.ID, "paid", 100), "ls_whsec"); code != http.StatusOK {
+	// Amount mismatch: grant rejected by strict check; 500 so the
+	// gateway retries and the event stays unrecorded (#54).
+	if code := lemonSqueezyWebhook(t, h, lsOrderPayload(invoice.ID, "paid", 100), "ls_whsec"); code != http.StatusInternalServerError {
 		t.Fatalf("mismatch webhook: %d", code)
 	}
 	assertNotGranted(t, st, userID, invoice)
@@ -153,8 +154,9 @@ func TestPaddleWebhookGrantReplayAndRefund(t *testing.T) {
 	}
 	assertNotGranted(t, st, userID, invoice)
 
-	// Amount mismatch (tax added on top, say): strict check rejects.
-	if code := paddleWebhook(t, h, paddleTxnPayload("evt_p2", invoice.ID, "completed", "549"), "pdl_whsec"); code != http.StatusOK {
+	// Amount mismatch (tax added on top, say): strict check rejects,
+	// 500 for gateway retry (#54).
+	if code := paddleWebhook(t, h, paddleTxnPayload("evt_p2", invoice.ID, "completed", "549"), "pdl_whsec"); code != http.StatusInternalServerError {
 		t.Fatalf("mismatch webhook: %d", code)
 	}
 	assertNotGranted(t, st, userID, invoice)

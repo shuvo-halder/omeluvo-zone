@@ -12,7 +12,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
 
 	"github.com/omeluvo-zone/agent/internal/docker"
 )
@@ -403,4 +407,53 @@ func TestBuildCaddyConfig(t *testing.T) {
 			t.Fatalf("config missing %s: %s", want, data)
 		}
 	}
+}
+
+// #49: backoff resets after a stable session, grows after short ones.
+func TestNextBackoff(t *testing.T) {
+	if got := nextBackoff(60*time.Second, 5*time.Minute); got != time.Second {
+		t.Fatalf("stable session must reset backoff, got %v", got)
+	}
+	if got := nextBackoff(time.Second, time.Second); got != 2*time.Second {
+		t.Fatalf("short session must grow backoff, got %v", got)
+	}
+	if got := nextBackoff(60*time.Second, time.Second); got != 60*time.Second {
+		t.Fatalf("backoff must cap at 60s, got %v", got)
+	}
+}
+
+// #49: a half-open connection (panel accepts, then silence — no pong,
+// no messages) must be torn down and redialed, not block forever.
+func TestRunRedialsHalfOpenConnection(t *testing.T) {
+	oldRead, oldPing := wsReadTimeout, wsPingInterval
+	wsReadTimeout, wsPingInterval = 600*time.Millisecond, 200*time.Millisecond
+	defer func() { wsReadTimeout, wsPingInterval = oldRead, oldPing }()
+
+	var dials atomic.Int32
+	up := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		dials.Add(1)
+		defer ws.Close()
+		time.Sleep(10 * time.Second) // silence: never read, never pong
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	go func() {
+		_ = Run(ctx, Config{PanelURL: srv.URL, AgentToken: "tok", DockerSocket: "/nonexistent.sock"},
+			slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	deadline := time.Now().Add(7 * time.Second)
+	for time.Now().Before(deadline) {
+		if dials.Load() >= 2 {
+			return // redialed after read deadline
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("agent did not redial half-open connection; dials=%d", dials.Load())
 }

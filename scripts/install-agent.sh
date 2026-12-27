@@ -6,7 +6,11 @@
 #
 # Idempotent: re-running upgrades the binary and restarts the service; the
 # saved agent credential in /var/lib/omeluvo-zone/agent.json is kept, so a
-# fresh join token is only needed on first install.
+# fresh join token is only needed on first install. Passing --token on a
+# re-run is an explicit re-join (e.g. after agent-token rotation or
+# revocation): the saved state is backed up and cleared so the agent
+# re-registers with the new token instead of crash-looping on the dead
+# credential.
 #
 # Options:
 #   --panel URL        Panel base URL (or PANEL_URL env)
@@ -73,7 +77,12 @@ if [ "$UNINSTALL" = "1" ]; then
   log "uninstalling zone-agent"
   run systemctl disable --now zone-agent || true
   run rm -f "$UNIT_PATH" "$BIN_PATH"
-  run systemctl daemon-reload || true
+  if [ -n "$JOIN_TOKEN" ] && [ -f "$STATE_DIR/agent.json" ]; then
+  log "join token provided: clearing saved agent state (backup: agent.json.bak) so the agent re-registers"
+  run cp -f "$STATE_DIR/agent.json" "$STATE_DIR/agent.json.bak"
+  run rm -f "$STATE_DIR/agent.json"
+fi
+run systemctl daemon-reload || true
   if [ "$PURGE" = "1" ]; then
     run rm -rf "$STATE_DIR" "$ETC_DIR"
     log "state purged"
@@ -211,8 +220,9 @@ else
   umask 077
   {
     echo "PANEL_URL=$PANEL_URL"
-    # The join token is single-use; after first registration the agent
-    # ignores it and uses the saved credential.
+    # The join token is single-use. The agent records a hash of the
+    # consumed token, so this persisted value is ignored on restart;
+    # only a different token triggers re-registration.
     echo "JOIN_TOKEN=$JOIN_TOKEN"
   } > "$ETC_DIR/agent.env"
   chmod 600 "$ETC_DIR/agent.env"
@@ -248,9 +258,41 @@ fi
 if command -v restorecon >/dev/null 2>&1; then
   run restorecon -v "$BIN_PATH" "$UNIT_PATH" || true
 fi
+if [ -n "$JOIN_TOKEN" ] && [ -f "$STATE_DIR/agent.json" ]; then
+  log "join token provided: clearing saved agent state (backup: agent.json.bak) so the agent re-registers"
+  run cp -f "$STATE_DIR/agent.json" "$STATE_DIR/agent.json.bak"
+  run rm -f "$STATE_DIR/agent.json"
+fi
 run systemctl daemon-reload
 run systemctl enable zone-agent
 run systemctl restart zone-agent
+
+# Verify registration instead of declaring success blindly (#50): on a
+# token install the agent writes its state file only after the panel
+# accepts the join token. Poll for it (and a live service); fail loudly
+# with guidance if it never appears (expired/consumed token, panel
+# unreachable, ...).
+if [ "$DRY_RUN" = "1" ]; then
+  echo "[dry-run] verify registration: poll $STATE_DIR/agent.json + systemctl is-active zone-agent (60s)"
+elif [ -n "$JOIN_TOKEN" ]; then
+  log "verifying registration with the panel..."
+  VERIFIED=0
+  for _ in $(seq 1 30); do
+    if [ -f "$STATE_DIR/agent.json" ] && systemctl is-active --quiet zone-agent; then
+      VERIFIED=1; break
+    fi
+    sleep 2
+  done
+  if [ "$VERIFIED" != "1" ]; then
+    echo "error: agent did not register within 60s." >&2
+    echo "The join token may have expired or already been used, or the panel is unreachable from this VPS." >&2
+    echo "Generate a fresh token in the panel (My VPS -> Add VPS) and re-run this installer with it." >&2
+    echo "--- last agent log lines ---" >&2
+    journalctl -u zone-agent -n 20 --no-pager >&2 || true
+    exit 1
+  fi
+  log "registration verified: agent state saved and service active."
+fi
 
 log "done. Check status:  systemctl status zone-agent"
 log "Logs:               journalctl -u zone-agent -f"

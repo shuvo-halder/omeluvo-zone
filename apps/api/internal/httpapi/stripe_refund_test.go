@@ -108,8 +108,8 @@ func TestStripeRefundCurrencyMismatchAndDispute(t *testing.T) {
 		t.Fatal("currency mismatch not audited")
 	}
 
-	dispute := []byte(fmt.Sprintf(`{"id":"evt_dispute_1","type":"charge.dispute.created","data":{"object":{`+
-		`"id":"dp_test_1","charge":"ch_test_1","payment_intent":"pi_test_refund",`+
+	dispute := []byte(fmt.Sprintf(`{"id":"evt_dispute_1","type":"charge.dispute.created","data":{"object":{` +
+		`"id":"dp_test_1","charge":"ch_test_1","payment_intent":"pi_test_refund",` +
 		`"amount":499,"currency":"usd","reason":"fraudulent","status":"needs_response"}}}`))
 	if code := stripeWebhook(t, h, dispute, "whsec_test"); code != http.StatusOK {
 		t.Fatalf("dispute webhook: %d", code)

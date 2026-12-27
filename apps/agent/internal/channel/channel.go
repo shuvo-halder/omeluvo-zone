@@ -718,13 +718,44 @@ func (cfg Config) tlsConfig() (*tls.Config, error) {
 	return tlsCfg, nil
 }
 
-var errUnauthorized = errors.New("panel rejected agent credential (401); delete the state file and re-join")
+// ErrUnauthorized is returned when the panel rejects the agent
+// credential (rotated/revoked). Callers with a fresh join token should
+// re-register instead of crash-looping.
+var ErrUnauthorized = errors.New("panel rejected agent credential (401); re-join with a fresh join token")
+
+var errUnauthorized = ErrUnauthorized
+
+// Vars (not consts) so tests can shrink the timers.
+var (
+	// wsReadTimeout bounds silence from the panel: heartbeats/pings flow
+	// every 15-30s, so 75s without a message or pong means the
+	// connection is half-open (NAT/firewall idle drop) and must be
+	// torn down and redialed instead of blocking forever (#49).
+	wsReadTimeout  = 75 * time.Second
+	wsPingInterval = 30 * time.Second
+	// stableSession is how long a connection must survive before the
+	// reconnect backoff resets to the minimum.
+	stableSession = 60 * time.Second
+)
+
+// nextBackoff grows the reconnect delay after a failed/short session
+// and resets it after a stable one (#49).
+func nextBackoff(current, session time.Duration) time.Duration {
+	if session >= stableSession {
+		return time.Second
+	}
+	if current < 60*time.Second {
+		return current * 2
+	}
+	return current
+}
 
 // Run connects to the panel and serves commands until ctx ends, reconnecting
 // with exponential backoff + jitter. A 401 is fatal (dead credential).
 func Run(ctx context.Context, cfg Config, logger *slog.Logger) error {
 	backoff := time.Second
 	for {
+		started := time.Now()
 		err := serveOnce(ctx, cfg, logger)
 		if ctx.Err() != nil {
 			return nil
@@ -739,9 +770,7 @@ func Run(ctx context.Context, cfg Config, logger *slog.Logger) error {
 			return nil
 		case <-time.After(backoff + jitter):
 		}
-		if backoff < 60*time.Second {
-			backoff *= 2
-		}
+		backoff = nextBackoff(backoff, time.Since(started))
 	}
 }
 
@@ -764,14 +793,29 @@ func serveOnce(ctx context.Context, cfg Config, logger *slog.Logger) error {
 	logger.Info("connected to panel channel", "url", wsURL(cfg.PanelURL))
 
 	var writeMu sync.Mutex
+	// emit writes one message; a write failure is fatal to the
+	// connection (#49): closing the socket unblocks ReadJSON so Run
+	// redials instead of heartbeating into a dead half-open socket.
 	emit := func(msg Message) {
+		writeMu.Lock()
+		_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		err := ws.WriteJSON(msg)
+		writeMu.Unlock()
+		if err != nil {
+			logger.Warn("channel write failed; closing connection to redial", "error", err)
+			_ = ws.Close()
+		}
+	}
+	extendRead := func() { _ = ws.SetReadDeadline(time.Now().Add(wsReadTimeout)) }
+	extendRead()
+	ws.SetPongHandler(func(string) error { extendRead(); return nil })
+	ws.SetPingHandler(func(appData string) error {
+		extendRead()
 		writeMu.Lock()
 		defer writeMu.Unlock()
 		_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		if err := ws.WriteJSON(msg); err != nil {
-			logger.Warn("channel write failed", "error", err)
-		}
-	}
+		return ws.WriteMessage(websocket.PongMessage, []byte(appData))
+	})
 	manager := NewManager(docker.New(cfg.DockerSocket), logger, emit)
 	if err := docker.New(cfg.DockerSocket).Ping(ctx); err != nil {
 		logger.Warn("docker daemon not reachable yet; server commands will fail until it is up",
@@ -784,9 +828,11 @@ func serveOnce(ctx context.Context, cfg Config, logger *slog.Logger) error {
 
 	done := make(chan struct{})
 	defer close(done)
-	go func() { // heartbeat + close on ctx cancel
+	go func() { // heartbeat + ping + close on ctx cancel
 		ticker := time.NewTicker(15 * time.Second)
+		pingTicker := time.NewTicker(wsPingInterval)
 		defer ticker.Stop()
+		defer pingTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
@@ -794,6 +840,16 @@ func serveOnce(ctx context.Context, cfg Config, logger *slog.Logger) error {
 				return
 			case <-done:
 				return
+			case <-pingTicker.C:
+				writeMu.Lock()
+				_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				err := ws.WriteMessage(websocket.PingMessage, nil)
+				writeMu.Unlock()
+				if err != nil {
+					logger.Warn("channel ping failed; closing connection to redial", "error", err)
+					_ = ws.Close()
+					return
+				}
 			case <-ticker.C:
 				info := sysinfo.Collect()
 				metrics := sysinfo.SampleMetrics()
@@ -809,6 +865,7 @@ func serveOnce(ctx context.Context, cfg Config, logger *slog.Logger) error {
 		if err := ws.ReadJSON(&cmd); err != nil {
 			return err
 		}
+		extendRead()
 		if cmd.Type != "command" {
 			continue
 		}
