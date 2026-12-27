@@ -345,7 +345,7 @@ func (s *Server) hostTerminalWS(w http.ResponseWriter, r *http.Request, admin bo
 		return
 	}
 	sessionID := auth.NewID()
-	sub := &consoleSub{ws: ws}
+	sub := &consoleSub{ws: ws, nodeID: node.ID}
 	s.hub.mu.Lock()
 	s.hub.termSubs[sessionID] = sub
 	s.hub.mu.Unlock()

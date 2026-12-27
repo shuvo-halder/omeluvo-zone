@@ -405,7 +405,16 @@ func TestMTLSIssuanceAndRotation(t *testing.T) {
 		t.Fatalf("cert not recorded on node: %+v", node)
 	}
 
-	// Rotation issues a fresh serial.
+	// #63: token-only rotation of a fresh cert is rejected (stolen
+	// token must not mint a cert); grace applies once expiring.
+	code, _ = doJSON(t, h, "POST", "/api/v1/agent/cert/rotate", agentToken, nil)
+	if code != http.StatusUnauthorized {
+		t.Fatalf("token-only rotate fresh cert: %d, want 401", code)
+	}
+	if node, ok := s.store.NodeByID(nodeID); ok {
+		_ = s.store.UpdateNodeCert(nodeID, node.CertSerial, time.Now().Add(24*time.Hour))
+	}
+	// Rotation (grace path) issues a fresh serial.
 	code, body = doJSON(t, h, "POST", "/api/v1/agent/cert/rotate", agentToken, nil)
 	if code != http.StatusOK {
 		t.Fatalf("rotate: %d %v", code, body)

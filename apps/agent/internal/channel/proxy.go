@@ -4,7 +4,10 @@ package channel
 // on the customer VPS publishing 80/443, attached to the shared oz-proxy
 // Docker network where every app's main service has an oz-<id>-main alias.
 // Domain routes are pushed as a full Caddy JSON config via Caddy's admin
-// API, published on 127.0.0.1:2019 only. Caddy obtains/renews Let's
+// API on a unix socket inside the oz-proxy-config volume (#62) — never
+// TCP, so app containers on the shared network cannot reach it and
+// rewrite routing. (Apps can still reach each other's main service on
+// oz-proxy; per-app proxy networks are future work.) Caddy obtains/renews Let's
 // Encrypt certificates automatically for routed domains (auto-SSL) and
 // persists config/certs in oz-proxy-config / oz-proxy-data volumes.
 //
@@ -19,7 +22,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"path/filepath"
 	"time"
 
 	"github.com/omeluvo-zone/agent/internal/docker"
@@ -43,7 +48,7 @@ func BuildCaddyConfig(routes []ProxyRoute) map[string]any {
 		})
 	}
 	return map[string]any{
-		"admin": map[string]any{"listen": "0.0.0.0:2019"},
+		"admin": map[string]any{"listen": "unix//config/caddy-admin.sock"},
 		"apps": map[string]any{
 			"http": map[string]any{
 				"servers": map[string]any{
@@ -137,7 +142,6 @@ func (m *Manager) ensureProxy(ctx context.Context) error {
 		ExtraPorts: []docker.PortBind{
 			{HostPort: 80, ContainerPort: 80},
 			{HostPort: 443, ContainerPort: 443},
-			{HostIP: "127.0.0.1", HostPort: 2019, ContainerPort: 2019},
 		},
 		Network: proxyNetwork,
 		Alias:   "caddy",
@@ -152,6 +156,31 @@ func (m *Manager) ensureProxy(ctx context.Context) error {
 	return nil
 }
 
+// caddyAdminClient returns an HTTP client + base URL for the admin
+// API: the unix socket in the proxy config volume when reachable,
+// else the legacy 127.0.0.1:2019 publish (pre-#62 proxy containers,
+// whose first load with the new config moves admin to the socket).
+func (m *Manager) caddyAdminClient(ctx context.Context) (*http.Client, string) {
+	if m.docker != nil {
+		if mp, err := m.docker.VolumeMountpoint(ctx, "oz-proxy-config"); err == nil {
+			sock := filepath.Join(mp, "caddy-admin.sock")
+			if conn, err := net.DialTimeout("unix", sock, time.Second); err == nil {
+				conn.Close()
+				return &http.Client{
+					Timeout: 10 * time.Second,
+					Transport: &http.Transport{
+						DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+							var d net.Dialer
+							return d.DialContext(ctx, "unix", sock)
+						},
+					},
+				}, "http://caddy-admin"
+			}
+		}
+	}
+	return m.http, m.proxyAdminURL
+}
+
 // loadCaddyConfig pushes the route set to Caddy's admin API, waiting for
 // the admin endpoint to come up after a fresh start.
 func (m *Manager) loadCaddyConfig(ctx context.Context, routes []ProxyRoute) error {
@@ -162,13 +191,14 @@ func (m *Manager) loadCaddyConfig(ctx context.Context, routes []ProxyRoute) erro
 	deadline := time.Now().Add(30 * time.Second)
 	var lastErr error
 	for {
+		client, base := m.caddyAdminClient(ctx)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-			m.proxyAdminURL+"/load", bytes.NewReader(body))
+			base+"/load", bytes.NewReader(body))
 		if err != nil {
 			return err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		resp, err := m.http.Do(req)
+		resp, err := client.Do(req)
 		if err == nil {
 			detail, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()

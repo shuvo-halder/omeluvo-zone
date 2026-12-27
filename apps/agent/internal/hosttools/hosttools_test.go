@@ -251,3 +251,55 @@ func TestSSHKeysListAddRemove(t *testing.T) {
 		t.Fatal("removing missing key succeeded")
 	}
 }
+
+// #60: firewalld wins on EL even when nft exists; permanent+runtime.
+func TestFirewallFirewalldBackend(t *testing.T) {
+	fr := &fakeRunner{
+		paths: map[string]bool{"firewall-cmd": true, "nft": true, "ufw": true},
+		replies: map[string]struct {
+			out  string
+			exit int
+		}{
+			"firewall-cmd --state":    {"running\n", 0},
+			"firewall-cmd --list-all": {"public (active)\n  ports: 22/tcp\n", 0},
+			"pgrep":                   {"", 1},
+		},
+	}
+	tools := &Tools{Runner: fr, SSHConfigPath: "/nonexistent"}
+	ctx := context.Background()
+	state, err := tools.FirewallList(ctx)
+	if err != nil || state.Backend != "firewalld" {
+		t.Fatalf("list: %+v %v", state, err)
+	}
+	if _, err := tools.FirewallAddAllow(ctx, FirewallRule{Port: 443, Proto: "tcp"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tools.FirewallAddAllow(ctx, FirewallRule{Port: 9000, Proto: "tcp", Source: "203.0.113.0/24"}); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(fr.calls, "\n")
+	for _, want := range []string{
+		"firewall-cmd --permanent --add-port=443/tcp",
+		"firewall-cmd --add-port=443/tcp",
+		"--add-rich-rule=rule family=ipv4 source address=203.0.113.0/24 port port=9000 protocol=tcp accept",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing call %q in:\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "nft add") {
+		t.Fatal("raw nft used despite firewalld running")
+	}
+	// Inactive ufw is skipped for nftables.
+	fr2 := &fakeRunner{
+		paths: map[string]bool{"ufw": true, "nft": true},
+		replies: map[string]struct {
+			out  string
+			exit int
+		}{"ufw status": {"Status: inactive\n", 0}},
+	}
+	tools2 := &Tools{Runner: fr2, SSHConfigPath: "/nonexistent"}
+	if got := tools2.backend(ctx); got != "nftables" {
+		t.Fatalf("inactive ufw backend = %s, want nftables", got)
+	}
+}

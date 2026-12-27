@@ -327,6 +327,21 @@ func (s *PostgresStore) UpdateInvoice(v Invoice) error {
 	return nil
 }
 
+// ClaimInvoicePaid: conditional UPDATE, one winner under concurrency (#65).
+func (s *PostgresStore) ClaimInvoicePaid(id, gateway string, now time.Time) (Invoice, bool, error) {
+	res, err := s.db.Exec(`UPDATE invoices SET status='paid',paid_at=$2,gateway=$3,updated_at=$2
+		WHERE id=$1 AND status IN ('open','overdue')`, id, now, gateway)
+	if err != nil {
+		return Invoice{}, false, err
+	}
+	v, ok := s.InvoiceByID(id)
+	if !ok {
+		return Invoice{}, false, ErrNotFound
+	}
+	n, _ := res.RowsAffected()
+	return v, n == 1, nil
+}
+
 // --- Payments --------------------------------------------------------------
 
 const paymentCols = `id::text,invoice_id::text,user_id::text,gateway,currency,amount_minor,status,

@@ -27,7 +27,8 @@
 #   --purge            With --uninstall: delete /var/lib/omeluvo-zone too
 #   --dry-run          Print what would happen; change nothing
 #
-# Supported: Ubuntu 22.04 / 24.04, Debian 12, RHEL/Rocky/AlmaLinux/CentOS 9 (amd64 + arm64).
+# Supported: Ubuntu 20.04+ (incl. interim), Debian 11/12/13,
+# RHEL/Rocky/AlmaLinux/CentOS Stream 8/9/10, Fedora 39+ (amd64 + arm64).
 set -euo pipefail
 
 PANEL_URL="${PANEL_URL:-__OZ_PANEL_URL__}"
@@ -103,21 +104,37 @@ if [ -r /etc/os-release ]; then
   # shellcheck disable=SC1091
   . /etc/os-release
   OS_ID="${ID:-unknown}"; OS_VERSION="${VERSION_ID:-unknown}"
-  OS_CODENAME="${VERSION_CODENAME:-}"
+  OS_CODENAME="${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}"
 fi
 OS_FAMILY="deb"
+SUPPORTED_OS="Ubuntu 20.04+, Debian 11/12/13, RHEL/Rocky/AlmaLinux/CentOS Stream 8/9/10, Fedora 39+"
 case "$OS_ID:$OS_VERSION" in
-  ubuntu:22.04|ubuntu:24.04|debian:12) ;;
-  rhel:9*|rocky:9*|almalinux:9*|centos:9*) OS_FAMILY="rhel" ;;
+  ubuntu:20.04|ubuntu:22.04|ubuntu:24.04|ubuntu:2[0-9].*|ubuntu:[3-9][0-9].*) ;;
+  debian:11*|debian:12*|debian:13*) ;;
+  rhel:[89]*|rhel:10*|rocky:[89]*|rocky:10*|almalinux:[89]*|almalinux:10*|centos:[89]*|centos:10*)
+    OS_FAMILY="rhel" ;;
+  fedora:39*|fedora:[4-9][0-9]*)
+    OS_FAMILY="rhel" ;;
   *)
     if [ "$DRY_RUN" = "1" ]; then
-      log "warning: $OS_ID $OS_VERSION is not in the supported list (Ubuntu 22.04/24.04, Debian 12, RHEL-family 9) — dry-run continues"
+      log "warning: $OS_ID $OS_VERSION is not in the supported list ($SUPPORTED_OS) — dry-run continues"
     else
-      echo "error: unsupported OS $OS_ID $OS_VERSION; supported: Ubuntu 22.04/24.04, Debian 12, RHEL/Rocky/AlmaLinux/CentOS 9" >&2
+      echo "error: unsupported OS $OS_ID $OS_VERSION; supported: $SUPPORTED_OS" >&2
       exit 1
     fi
     ;;
 esac
+# Debian codename fallback when os-release lacks VERSION_CODENAME.
+if [ -z "$OS_CODENAME" ]; then
+  case "$OS_ID:$OS_VERSION" in
+    debian:11*) OS_CODENAME="bullseye" ;;
+    debian:12*) OS_CODENAME="bookworm" ;;
+    debian:13*) OS_CODENAME="trixie" ;;
+    ubuntu:20.04) OS_CODENAME="focal" ;;
+    ubuntu:22.04) OS_CODENAME="jammy" ;;
+    ubuntu:24.04) OS_CODENAME="noble" ;;
+  esac
+fi
 
 case "$(uname -m)" in
   x86_64|amd64) ARCH="amd64" ;;
@@ -144,15 +161,19 @@ if command -v docker >/dev/null 2>&1; then
 elif [ "$SKIP_DOCKER" = "1" ]; then
   log "Docker missing but --skip-docker given; apps will fail until Docker is installed"
 elif [ "$OS_FAMILY" = "rhel" ]; then
-  log "installing Docker from the official Docker CE dnf repository"
+  log "installing Docker from the official Docker CE dnf repository ($OS_ID $OS_VERSION)"
   # Docker publishes a RHEL repo and a CentOS repo; Rocky/Alma/CentOS
   # use the CentOS one (same EL9 packages).
-  DOCKER_REPO="rhel"; [ "$OS_ID" != "rhel" ] && DOCKER_REPO="centos"
-  run dnf -y install dnf-plugins-core
+  DOCKER_REPO="centos"
+  [ "$OS_ID" = "rhel" ] && DOCKER_REPO="rhel"
+  [ "$OS_ID" = "fedora" ] && DOCKER_REPO="fedora"
+  # EL8/9: dnf-plugins-core; EL10/Fedora (dnf5): dnf5-plugins.
+  run dnf -y install dnf-plugins-core || run dnf -y install dnf5-plugins || true
   if [ "$DRY_RUN" = "1" ]; then
-    echo "[dry-run] dnf config-manager --add-repo https://download.docker.com/linux/$DOCKER_REPO/docker-ce.repo"
+    echo "[dry-run] dnf config-manager --add-repo https://download.docker.com/linux/$DOCKER_REPO/docker-ce.repo (dnf5 fallback: addrepo --from-repofile)"
   else
-    dnf config-manager --add-repo "https://download.docker.com/linux/$DOCKER_REPO/docker-ce.repo"
+    dnf config-manager --add-repo "https://download.docker.com/linux/$DOCKER_REPO/docker-ce.repo" \
+      || dnf config-manager addrepo --from-repofile="https://download.docker.com/linux/$DOCKER_REPO/docker-ce.repo"
   fi
   run dnf -y install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
   run systemctl enable --now docker
@@ -178,11 +199,78 @@ fi
 # firewalld (RHEL family): Docker manages its own chains for published
 # app ports, but 80/443 for the domain reverse proxy (Caddy container)
 # must be allowed explicitly. Runs even when Docker was pre-installed.
-if [ "$OS_FAMILY" = "rhel" ] && command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-  log "firewalld running: opening 80/443 for app domains"
+if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+  log "firewalld running: opening 80/443 for app domains (permanent + runtime)"
   run firewall-cmd --permanent --add-service=http
   run firewall-cmd --permanent --add-service=https
-  run firewall-cmd --reload
+  run firewall-cmd --add-service=http
+  run firewall-cmd --add-service=https
+elif [ "$OS_FAMILY" = "deb" ] && command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+  log "ufw active: opening 80/443 for app domains"
+  run ufw allow 80/tcp comment omeluvo-zone
+  run ufw allow 443/tcp comment omeluvo-zone
+fi
+
+# --- preflight: docker daemon, git, resources (#61) ------------------------
+if [ "$DRY_RUN" = "1" ]; then
+  echo "[dry-run] verify docker daemon reachable (docker info), not snap/rootless/podman"
+  echo "[dry-run] ensure git installed (Node.js template clones repos)"
+  echo "[dry-run] check free disk on Docker root dir + RAM thresholds"
+else
+  if command -v docker >/dev/null 2>&1; then
+    DOCKER_BIN="$(command -v docker)"
+    case "$DOCKER_BIN" in
+      /snap/*) echo "error: snap Docker ($DOCKER_BIN) is not supported; install Docker CE and re-run" >&2; exit 1 ;;
+    esac
+    if docker --version 2>/dev/null | grep -qi podman; then
+      echo "error: 'docker' is a Podman shim; install Docker CE and re-run" >&2; exit 1
+    fi
+    if ! docker info >/dev/null 2>&1; then
+      log "Docker daemon not reachable; trying to start it"
+      systemctl enable --now docker >/dev/null 2>&1 || true
+      sleep 2
+    fi
+    if ! docker info >/dev/null 2>&1; then
+      echo "error: Docker daemon is not reachable (docker info failed)." >&2
+      echo "Check: systemctl status docker; rootless Docker is not supported (agent needs /var/run/docker.sock)." >&2
+      exit 1
+    fi
+    if docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -qi rootless; then
+      echo "error: rootless Docker is not supported; install rootful Docker CE and re-run" >&2; exit 1
+    fi
+    log "Docker daemon reachable: $(docker version --format '{{.Server.Version}}' 2>/dev/null || echo ok)"
+  elif [ "$SKIP_DOCKER" != "1" ]; then
+    echo "error: Docker installation did not provide a docker binary" >&2; exit 1
+  fi
+  # git: Node.js template clones repositories on the host.
+  if ! command -v git >/dev/null 2>&1; then
+    log "installing git (needed for Node.js git deploys)"
+    if [ "$OS_FAMILY" = "rhel" ]; then
+      dnf -y install git
+    else
+      DEBIAN_FRONTEND=noninteractive apt-get install -y git
+    fi
+  fi
+  # Disk: measure the filesystem holding Docker's root dir, not /
+  # (LVM layouts often put /var on its own small volume).
+  DOCKER_ROOT="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)"
+  [ -d "$DOCKER_ROOT" ] || DOCKER_ROOT="/var/lib/docker"
+  FREE_MB="$(df -Pm "$DOCKER_ROOT" 2>/dev/null | awk 'NR==2 {print $4}')"
+  if [ -n "${FREE_MB:-}" ]; then
+    if [ "$FREE_MB" -lt 2048 ]; then
+      echo "error: only ${FREE_MB}MB free on $DOCKER_ROOT filesystem; need at least 2048MB for images/apps" >&2; exit 1
+    elif [ "$FREE_MB" -lt 5120 ]; then
+      log "warning: only ${FREE_MB}MB free on $DOCKER_ROOT filesystem; app images may fill it quickly"
+    else
+      log "disk ok: ${FREE_MB}MB free on $DOCKER_ROOT filesystem"
+    fi
+  fi
+  RAM_MB="$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+  if [ "${RAM_MB:-0}" -gt 0 ] && [ "$RAM_MB" -lt 512 ]; then
+    echo "error: only ${RAM_MB}MB RAM; need at least 512MB" >&2; exit 1
+  elif [ "${RAM_MB:-0}" -lt 1024 ]; then
+    log "warning: ${RAM_MB}MB RAM is low; only small apps will fit"
+  fi
 fi
 
 # --- agent binary ------------------------------------------------------------
@@ -242,10 +330,16 @@ RestartSec=5
 # The agent manages Docker on this machine, so it runs as root.
 User=root
 NoNewPrivileges=false
-ProtectSystem=full
-# /usr/local/bin must stay writable so the agent can self-update
-# (download + atomic rename over its own binary; ProtectSystem=full
-# would otherwise mount /usr read-only for the service).
+# ProtectSystem must stay off (#62): the VPS console is a root shell
+# whose whole point is editing /etc and installing packages; "full"
+# mounted /usr+/etc read-only and crippled it. The agent already runs
+# as root managing Docker, so this is not a privilege boundary — the
+# panel-side opt-in + role gate + audit are.
+ProtectSystem=false
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+LockPersonality=true
 ReadWritePaths=/var/lib/omeluvo-zone /usr/local/bin
 
 [Install]

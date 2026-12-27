@@ -298,12 +298,17 @@ func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
 // never silently left pending, never granted. Returns true when the
 // subscription was granted/renewed.
 func (s *Server) applyPaidInvoice(invoice store.Invoice, payment store.Payment, now time.Time) bool {
-	// Re-read: the caller's copy may be stale (concurrent webhook +
-	// callback, admin void racing a gateway session).
-	if fresh, ok := s.store.InvoiceByID(invoice.ID); ok {
-		invoice = fresh
+	// #65 atomic claim: conditional open/overdue -> paid transition;
+	// exactly one concurrent webhook/callback/admin caller wins the
+	// grant, losers fall into the non-open handling below.
+	claimed, won, err := s.store.ClaimInvoicePaid(invoice.ID, payment.Gateway, now)
+	if err == nil {
+		invoice = claimed
 	}
-	if invoice.Status != "open" && invoice.Status != "overdue" {
+	if err != nil || !won {
+		if fresh, ok := s.store.InvoiceByID(invoice.ID); ok {
+			invoice = fresh
+		}
 		if invoice.Status == "paid" && payment.Status == "paid" {
 			return false // webhook replay of the granting payment: no-op
 		}
@@ -325,11 +330,6 @@ func (s *Server) applyPaidInvoice(invoice store.Invoice, payment store.Payment, 
 	payment.Status = "paid"
 	payment.UpdatedAt = now
 	_ = s.store.UpdatePayment(payment)
-	invoice.Status = "paid"
-	invoice.PaidAt = &now
-	invoice.Gateway = payment.Gateway
-	invoice.UpdatedAt = now
-	_ = s.store.UpdateInvoice(invoice)
 
 	user, ok := s.store.UserByID(invoice.UserID)
 	if !ok {
@@ -666,6 +666,10 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		payment.RawPayload = string(body)
 		payment.UpdatedAt = now
 		_ = s.store.UpdatePayment(payment)
+		if event.Type == "charge.dispute.created" {
+			// #65 policy: dispute = immediate downgrade to Free.
+			s.downgradeForRefundOrDispute(payment, now, true)
+		}
 		s.audit(payment.UserID, "billing.stripe_dispute",
 			fmt.Sprintf("%s event=%s dispute=%s charge=%s amount=%d %s reason=%s status=%s",
 				payment.ID, event.Type, obj.ID, obj.Charge, obj.Amount, obj.Currency, obj.Reason, obj.Status))
@@ -956,6 +960,40 @@ func (s *Server) billingTick(now time.Time) {
 			_ = s.store.UpdateInvoice(inv)
 		}
 	}
+}
+
+// downgradeForRefundOrDispute applies the #65 plan policy: full refund
+// keeps the plan until period end (cancel scheduled), dispute drops to
+// Free immediately. Only when the subscription still runs the refunded
+// invoice's plan (a later upgrade is not clobbered).
+func (s *Server) downgradeForRefundOrDispute(payment store.Payment, now time.Time, immediate bool) {
+	invoice, ok := s.store.InvoiceByID(payment.InvoiceID)
+	if !ok {
+		return
+	}
+	user, ok := s.store.UserByID(payment.UserID)
+	if !ok {
+		return
+	}
+	sub := s.ensureSubscription(user)
+	if sub.PlanSlug != invoice.PlanSlug || sub.PlanSlug == "free" {
+		return
+	}
+	if immediate || sub.CurrentPeriodEnd == nil || !sub.CurrentPeriodEnd.After(now) {
+		status := "refunded"
+		if immediate {
+			status = "disputed"
+		}
+		s.downgradeToFree(sub, user, now, status)
+		s.audit(user.ID, "billing.downgrade_"+status, invoice.Number+" immediate")
+		return
+	}
+	sub.CancelAtPeriodEnd = true
+	sub.PendingPlanSlug = "free"
+	sub.UpdatedAt = now
+	_ = s.store.SaveSubscription(sub)
+	s.audit(user.ID, "billing.downgrade_refunded_scheduled",
+		invoice.Number+" at "+sub.CurrentPeriodEnd.Format(time.RFC3339))
 }
 
 func (s *Server) downgradeToFree(sub store.Subscription, user store.User, now time.Time, status string) {

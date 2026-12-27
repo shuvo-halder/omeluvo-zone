@@ -15,8 +15,8 @@ import (
 
 // Bkash adapter: tokenized checkout (grant token → create payment →
 // customer authorizes on bKash page → callback → execute → query).
-// Default base URL is the bKash sandbox; production needs merchant
-// credentials + the production base URL in env (docs/PHASE4.md).
+// Default base URL is bKash production (#64); sandbox only when
+// BKASH_BASE_URL is set explicitly (docs/PHASE4.md).
 type Bkash struct {
 	cfg  config.Config
 	http *http.Client

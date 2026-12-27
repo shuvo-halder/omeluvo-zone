@@ -83,8 +83,8 @@ type Payment struct {
 	DisputeStatus string
 	DisputeRef    string
 	DisputedAt    *time.Time
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 type WebhookEvent struct {
@@ -351,6 +351,27 @@ func (s *MemoryStore) UpdateInvoice(v Invoice) error {
 	}
 	s.invoicesByID[v.ID] = v
 	return nil
+}
+
+// ClaimInvoicePaid atomically transitions open/overdue -> paid (#65):
+// exactly one concurrent caller wins and may grant the subscription.
+func (s *MemoryStore) ClaimInvoicePaid(id, gateway string, now time.Time) (Invoice, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.phase4Init()
+	v, ok := s.invoicesByID[id]
+	if !ok {
+		return Invoice{}, false, ErrNotFound
+	}
+	if v.Status != "open" && v.Status != "overdue" {
+		return v, false, nil
+	}
+	v.Status = "paid"
+	v.PaidAt = &now
+	v.Gateway = gateway
+	v.UpdatedAt = now
+	s.invoicesByID[id] = v
+	return v, true, nil
 }
 
 func (s *MemoryStore) CreatePayment(v Payment) error {

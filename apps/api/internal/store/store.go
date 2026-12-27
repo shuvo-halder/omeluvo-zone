@@ -274,6 +274,7 @@ type Store interface {
 	ListInvoicesByUser(userID string) []Invoice
 	ListAllInvoices() []Invoice
 	UpdateInvoice(v Invoice) error
+	ClaimInvoicePaid(id, gateway string, now time.Time) (Invoice, bool, error)
 	CreatePayment(v Payment) error
 	PaymentByID(id string) (Payment, bool)
 	PaymentByIdempotencyKey(key string) (Payment, bool)

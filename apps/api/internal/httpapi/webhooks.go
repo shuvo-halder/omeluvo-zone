@@ -41,20 +41,27 @@ const maxDeliveryAttempts = 5
 
 var deliveryBackoff = []time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minute, 30 * time.Minute}
 
-// webhookHTTPClient is swapped in tests if needed.
-var webhookHTTPClient = &http.Client{
-	Timeout: 10 * time.Second,
-	Transport: &http.Transport{
-		DialContext:         guardedDialContext,
-		TLSHandshakeTimeout: 5 * time.Second,
-	},
-	CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		return http.ErrUseLastResponse // never follow into private space
-	},
+// webhookClient builds the delivery client. Loopback targets are
+// allowed only outside production (#57: explicit dev env); in
+// production the dialer rejects loopback/private at connect time too,
+// so a stored dev webhook cannot SSRF the panel after go-live.
+func (s *Server) webhookClient() *http.Client {
+	return &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			DialContext:         strictGuardedDialContext(!s.cfg.IsProduction()),
+			TLSHandshakeTimeout: 5 * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse // never follow into private space
+		},
+	}
 }
 
-// validateWebhookURL enforces https (http loopback only) and public IPs.
-func validateWebhookURL(raw string) (string, string) {
+// validateWebhookURL enforces https and public IPs. http loopback is
+// a dev convenience only: allowLoopback must be false in production
+// (#57), where loopback/private targets are SSRF into the panel host.
+func validateWebhookURL(raw string, allowLoopback bool) (string, string) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
@@ -62,8 +69,8 @@ func validateWebhookURL(raw string) (string, string) {
 	}
 	host := u.Hostname()
 	if u.Scheme == "http" {
-		if !isLoopbackHost(host) {
-			return "", "Webhook URL must use https (http is allowed only for localhost)."
+		if !allowLoopback || !isLoopbackHost(host) {
+			return "", "Webhook URL must use https."
 		}
 		return raw, ""
 	}
@@ -99,16 +106,27 @@ func validateWebhookURL(raw string) (string, string) {
 // (loopback allowed only when the target itself is loopback), and
 // dials a checked IP directly so DNS cannot rebind between check
 // and connect.
-func guardedDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+// strictGuardedDialContext is guardedDialContext with loopback allowed
+// only when allowLoopback (non-production dev mirrors).
+func strictGuardedDialContext(allowLoopback bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return dialGuarded(ctx, network, addr, allowLoopback)
+	}
+}
+
+func dialGuarded(ctx context.Context, network, addr string, allowLoopback bool) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	if ip := net.ParseIP(host); ip != nil {
-		if !isPublicIP(ip) && !ip.IsLoopback() {
-			return nil, fmt.Errorf("webhook target %s is not public", host)
+		if !isPublicIP(ip) && !(allowLoopback && ip.IsLoopback()) {
+			return nil, fmt.Errorf("target %s is not public", host)
 		}
+		return dialer.DialContext(ctx, network, addr)
+	}
+	if allowLoopback && strings.EqualFold(host, "localhost") {
 		return dialer.DialContext(ctx, network, addr)
 	}
 	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
@@ -116,11 +134,11 @@ func guardedDialContext(ctx context.Context, network, addr string) (net.Conn, er
 		return nil, err
 	}
 	if len(ips) == 0 {
-		return nil, fmt.Errorf("webhook host %s does not resolve", host)
+		return nil, fmt.Errorf("host %s does not resolve", host)
 	}
 	for _, ip := range ips {
 		if !isPublicIP(ip) {
-			return nil, fmt.Errorf("webhook host %s resolves to a non-public address", host)
+			return nil, fmt.Errorf("host %s resolves to a non-public address", host)
 		}
 	}
 	var lastErr error
@@ -202,7 +220,7 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	rawURL, msg := validateWebhookURL(req.URL)
+	rawURL, msg := validateWebhookURL(req.URL, !s.cfg.IsProduction())
 	if msg != "" {
 		writeError(w, http.StatusBadRequest, "validation_error", msg)
 		return
@@ -276,7 +294,7 @@ func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(req.URL) != "" {
-		rawURL, msg := validateWebhookURL(req.URL)
+		rawURL, msg := validateWebhookURL(req.URL, !s.cfg.IsProduction())
 		if msg != "" {
 			writeError(w, http.StatusBadRequest, "validation_error", msg)
 			return
@@ -428,7 +446,7 @@ func (s *Server) deliverWebhook(d store.WebhookDelivery) {
 		}
 		_ = s.store.UpdateWebhookDelivery(d)
 	}
-	if _, msg := validateWebhookURL(v.URL); msg != "" {
+	if _, msg := validateWebhookURL(v.URL, !s.cfg.IsProduction()); msg != "" {
 		fail(0, msg)
 		return
 	}
@@ -447,7 +465,7 @@ func (s *Server) deliverWebhook(d store.WebhookDelivery) {
 	req.Header.Set("X-Omeluvo-Event", d.Event)
 	req.Header.Set("X-Omeluvo-Delivery", d.ID)
 	req.Header.Set("X-Omeluvo-Signature", signWebhookBody(secret, []byte(d.Payload)))
-	resp, err := webhookHTTPClient.Do(req)
+	resp, err := s.webhookClient().Do(req)
 	if err != nil {
 		fail(0, err.Error())
 		return

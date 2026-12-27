@@ -3,6 +3,7 @@ package httpapi
 import (
 	"fmt"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -152,5 +153,79 @@ func TestStripeWebhookFailureRetriesAndGrants(t *testing.T) {
 		if e.Action == "billing.double_charge" {
 			t.Fatal("replay raised double_charge alarm")
 		}
+	}
+}
+
+// #65: concurrent applyPaidInvoice grants exactly once (no double
+// period extension); full refund schedules Free at period end.
+func TestApplyPaidInvoiceConcurrentAndRefundDowngrade(t *testing.T) {
+	srv, st, h := phase4Server(t)
+	_, userID := registerUser(t, h, "race@example.com")
+	now := time.Now().UTC()
+	inv, err := st.CreateInvoice(store.Invoice{
+		ID: auth.NewID(), UserID: userID, PlanSlug: "pro", Description: "Pro",
+		AmountMinor: 499, Currency: "USD", Status: "open",
+		IdempotencyKey: "inv-" + auth.NewID(), CreatedAt: now, UpdatedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkPay := func() store.Payment {
+		pay := store.Payment{
+			ID: auth.NewID(), InvoiceID: inv.ID, UserID: userID, Gateway: "stripe",
+			Currency: "USD", AmountMinor: 499, Status: "pending",
+			IdempotencyKey: "pay-" + auth.NewID(), CreatedAt: now, UpdatedAt: now,
+		}
+		if err := st.CreatePayment(pay); err != nil {
+			t.Fatal(err)
+		}
+		return pay
+	}
+	pays := []store.Payment{mkPay(), mkPay(), mkPay(), mkPay()}
+	grants := make([]bool, len(pays))
+	var wg sync.WaitGroup
+	for i, pay := range pays {
+		wg.Add(1)
+		go func(i int, pay store.Payment) {
+			defer wg.Done()
+			grants[i] = srv.applyPaidInvoice(inv, pay, now)
+		}(i, pay)
+	}
+	wg.Wait()
+	won := 0
+	for _, g := range grants {
+		if g {
+			won++
+		}
+	}
+	if won != 1 {
+		t.Fatalf("grants = %d, want exactly 1", won)
+	}
+	sub, _ := st.SubscriptionByUser(userID)
+	if sub.PlanSlug != "pro" || sub.CurrentPeriodEnd == nil ||
+		sub.CurrentPeriodEnd.After(now.AddDate(0, 1, 1)) {
+		t.Fatalf("subscription after race: %+v", sub)
+	}
+	// Full refund of the granting payment: plan kept till period end,
+	// cancel scheduled.
+	var granting store.Payment
+	for _, pay := range pays {
+		if p, _ := st.PaymentByID(pay.ID); p.Status == "paid" {
+			granting = p
+			break
+		}
+	}
+	srv.applyRefund(&granting, granting.AmountMinor, "", now)
+	sub, _ = st.SubscriptionByUser(userID)
+	if sub.PlanSlug != "pro" || !sub.CancelAtPeriodEnd || sub.PendingPlanSlug != "free" {
+		t.Fatalf("refund must schedule Free at period end: %+v", sub)
+	}
+	if inv2, _ := st.InvoiceByID(inv.ID); inv2.Status != "refunded" {
+		t.Fatalf("invoice status = %s, want refunded", inv2.Status)
+	}
+	// Dispute: immediate Free.
+	srv.downgradeForRefundOrDispute(granting, now, true)
+	if u, _ := st.UserByID(userID); u.PlanSlug != "free" {
+		t.Fatalf("dispute must downgrade immediately, plan = %s", u.PlanSlug)
 	}
 }

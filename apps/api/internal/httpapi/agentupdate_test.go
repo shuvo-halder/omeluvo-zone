@@ -75,9 +75,15 @@ func TestAgentUpdateEndpointGatesAndDispatch(t *testing.T) {
 		map[string]any{"version": "latest; rm -rf"}); code != 400 {
 		t.Fatalf("bad version: %d, want 400", code)
 	}
+	// #56: owner/team-admin custom URL or sha256 is forbidden outright
+	// (arbitrary root binary); only platform admins may pass them.
 	if code, _ := doJSON(t, f.h, "POST", base, ownerToken,
-		map[string]any{"download_url": "http://example.com/zone-agent", "sha256": wantSHA}); code != 400 {
-		t.Fatalf("http url: %d, want 400", code)
+		map[string]any{"download_url": "https://example.com/zone-agent", "sha256": wantSHA}); code != 403 {
+		t.Fatalf("owner custom url: %d, want 403", code)
+	}
+	if code, _ := doJSON(t, f.h, "POST", base, adminToken,
+		map[string]any{"sha256": wantSHA}); code != 403 {
+		t.Fatalf("team-admin custom sha: %d, want 403", code)
 	}
 
 	// Fake agent online; capture the command.
@@ -176,7 +182,19 @@ func TestFetchReleaseChecksumMissing(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	defer srv.Close()
 	if _, err := fetchReleaseChecksum(context.Background(),
-		srv.URL+"/v9.9.9/sha256sums.txt", "zone-agent-linux-amd64"); err == nil {
+		srv.URL+"/v9.9.9/sha256sums.txt", "zone-agent-linux-amd64", true); err == nil {
 		t.Fatal("expected error for unpublished release")
+	}
+	// #56 SSRF: loopback/private checksum URLs refused when loopback
+	// is not allowed (production), http refused even for public hosts.
+	for _, u := range []string{
+		srv.URL + "/sha256sums.txt",
+		"https://127.0.0.1/sha256sums.txt",
+		"https://10.0.0.5/sha256sums.txt",
+		"http://example.com/sha256sums.txt",
+	} {
+		if _, err := fetchReleaseChecksum(context.Background(), u, "zone-agent-linux-amd64", false); err == nil {
+			t.Fatalf("checksum fetch %s allowed, want SSRF refusal", u)
+		}
 	}
 }

@@ -340,6 +340,15 @@ func (s *Server) handleAcceptTeamInvite(w http.ResponseWriter, r *http.Request) 
 	if !s.requireNotSuspended(w, actor) {
 		return
 	}
+	// #55: registration alone does not prove ownership of the invited
+	// email — an attacker could register the invited address first.
+	// Require a verified email before the invite can be accepted; the
+	// token is not burned, so verifying then retrying works.
+	if actor.EmailVerifiedAt == nil {
+		writeError(w, http.StatusForbidden, "email_not_verified",
+			"Verify your email address first (check your inbox for the verification link), then accept the invite again.")
+		return
+	}
 	// The limit depends on the (unknown until lookup) owner's plan, so
 	// peek via pending invites is not possible by token; instead try
 	// with the invite owner's limit by resolving through a store probe:

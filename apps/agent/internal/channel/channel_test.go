@@ -353,10 +353,13 @@ func TestProxySyncCaddyConfigAndConflict(t *testing.T) {
 		t.Fatal("caddy proxy container not created")
 	}
 	bindings := jsonString(proxyPayload["HostConfig"].(map[string]any)["PortBindings"])
-	for _, want := range []string{`"HostPort":"80"`, `"HostPort":"443"`, `"HostIp":"127.0.0.1"`, `"HostPort":"2019"`} {
+	for _, want := range []string{`"HostPort":"80"`, `"HostPort":"443"`} {
 		if !strings.Contains(bindings, want) {
 			t.Fatalf("proxy bindings missing %s: %s", want, bindings)
 		}
+	}
+	if strings.Contains(bindings, "2019") {
+		t.Fatalf("caddy admin port must not be published (#62 unix socket): %s", bindings)
 	}
 	mu.Lock()
 	foundActive := false
@@ -402,10 +405,13 @@ func TestProxySyncCaddyConfigAndConflict(t *testing.T) {
 func TestBuildCaddyConfig(t *testing.T) {
 	cfg := BuildCaddyConfig([]ProxyRoute{{Domain: "a.example.com", Upstream: "oz-x-main:80"}})
 	data := jsonString(cfg)
-	for _, want := range []string{"a.example.com", "oz-x-main:80", ":443", "reverse_proxy"} {
+	for _, want := range []string{"a.example.com", "oz-x-main:80", ":443", "reverse_proxy", "unix//config/caddy-admin.sock"} {
 		if !strings.Contains(data, want) {
 			t.Fatalf("config missing %s: %s", want, data)
 		}
+	}
+	if strings.Contains(data, "0.0.0.0:2019") {
+		t.Fatalf("caddy admin must not listen on TCP (#62): %s", data)
 	}
 }
 

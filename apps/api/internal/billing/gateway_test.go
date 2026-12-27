@@ -55,7 +55,7 @@ func TestStripeCheckoutFakeServer(t *testing.T) {
 		_, _ = w.Write([]byte(`{"id":"cs_test_1","url":"https://checkout.stripe.test/pay"}`))
 	}))
 	defer srv.Close()
-	g := &Stripe{cfg: config.Config{StripeSecretKey: "sk_test_x", StripeAPIBase: srv.URL}, http: srv.Client()}
+	g := &Stripe{cfg: config.Config{StripeSecretKey: "sk_test_x", StripeWebhookSecret: "whsec_test", StripeAPIBase: srv.URL}, http: srv.Client()}
 	res, err := g.CreateCheckout(context.Background(), CheckoutRequest{
 		InvoiceID: "inv1", InvoiceNumber: "OZ-2026-000001", UserID: "u1", PlanName: "Pro",
 		AmountMinor: 499, Currency: "USD", SuccessURL: "https://panel/ok", CancelURL: "https://panel/no",
