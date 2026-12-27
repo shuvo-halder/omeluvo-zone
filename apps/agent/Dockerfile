@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # NOTE: the agent normally runs directly on the customer's VPS (it will
 # manage Docker in Phase 1). This image is for local testing only.
-FROM golang:1.23-alpine AS build
+FROM golang:1.26-alpine AS build
 WORKDIR /src
 COPY go.mod ./
 RUN go mod download
