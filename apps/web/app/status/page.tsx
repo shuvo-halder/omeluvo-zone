@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { PublicPage } from "@/components/PublicPage";
 import { publicStatus, type PublicStatus } from "@/lib/api";
+import { useVisiblePolling } from "@/lib/useVisiblePolling";
 
 const LABEL: Record<string, string> = {
   operational: "All systems operational",
@@ -30,11 +31,8 @@ export default function StatusPage() {
       setError("Could not reach the status service. The panel API may be down.");
     }
   }, []);
-  useEffect(() => {
-    void load();
-    const t = setInterval(() => void load(), 60_000);
-    return () => clearInterval(t);
-  }, [load]);
+  useEffect(() => { void load(); }, [load]);
+  useVisiblePolling(load, 60_000);
 
   const overall = data?.status ?? (error ? "down" : "operational");
   return (

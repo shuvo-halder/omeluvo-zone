@@ -1,6 +1,7 @@
 "use client";
 
 import { useT } from "@/lib/i18n";
+import { useVisiblePolling } from "@/lib/useVisiblePolling";
 import { useConfirm } from "@/components/ui";
 
 /**
@@ -153,24 +154,18 @@ export default function AppDetailPage() {
     };
   }, [id]);
 
-  // Poll stats (also nudges the agent for a fresh snapshot).
-  useEffect(() => {
-    let cancelled = false;
-    async function poll() {
-      try {
-        const result = await appStats(id);
-        if (!cancelled && result.stats) setStats(result.stats);
-      } catch {
-        // Stats are best-effort.
-      }
+  // Poll stats (also nudges the agent for a fresh snapshot);
+  // visibility-aware so hidden tabs stop hitting the agent (#81).
+  const pollStats = useCallback(async () => {
+    try {
+      const result = await appStats(id);
+      if (result.stats) setStats(result.stats);
+    } catch {
+      // Stats are best-effort.
     }
-    void poll();
-    const timer = setInterval(() => void poll(), 5000);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
   }, [id]);
+  useEffect(() => { void pollStats(); }, [pollStats]);
+  useVisiblePolling(pollStats, 5000);
 
   useEffect(() => {
     const el = consoleRef.current;

@@ -29,6 +29,9 @@ export default function SettingsPhase3() {
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [busyStorage, setBusyStorage] = useState(false);
+  const [busyAlerts, setBusyAlerts] = useState(false);
+  const [busyTest, setBusyTest] = useState(false);
 
   useEffect(() => {
     void (async () => {
@@ -61,6 +64,8 @@ export default function SettingsPhase3() {
 
   async function saveStorage(e: FormEvent) {
     e.preventDefault();
+    if (busyStorage) return;
+    setBusyStorage(true);
     setError(null);
     try {
       await putStorageSettings({
@@ -72,11 +77,15 @@ export default function SettingsPhase3() {
       setStorage((p) => ({ ...p, s3_secret_key: "", secretSet: p.secretSet || Boolean(p.s3_secret_key) }));
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Save failed.");
+    } finally {
+      setBusyStorage(false);
     }
   }
 
   async function saveAlerts(e: FormEvent) {
     e.preventDefault();
+    if (busyAlerts) return;
+    setBusyAlerts(true);
     setError(null);
     try {
       await putAlertSettings({
@@ -89,10 +98,14 @@ export default function SettingsPhase3() {
       setAlertsForm((p) => ({ ...p, telegram_bot_token: "", tokenSet: p.tokenSet || Boolean(p.telegram_bot_token) }));
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Save failed.");
+    } finally {
+      setBusyAlerts(false);
     }
   }
 
   async function onTest() {
+    if (busyTest) return;
+    setBusyTest(true);
     setError(null);
     try {
       const res = await testAlert();
@@ -105,6 +118,8 @@ export default function SettingsPhase3() {
       setAlerts(list.alerts ?? []);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Test alert failed.");
+    } finally {
+      setBusyTest(false);
     }
   }
 
@@ -136,7 +151,7 @@ export default function SettingsPhase3() {
             placeholder={storage.secretSet ? "Secret key (saved — blank keeps it only if endpoint unchanged)" : "Secret key"}
             value={storage.s3_secret_key}
             onChange={(e) => setStorage({ ...storage, s3_secret_key: e.target.value })} />
-          <button type="submit" className="btn btn-primary btn-sm">Save storage</button>
+          <button type="submit" className="btn btn-primary btn-sm" disabled={busyStorage}>{busyStorage ? "Saving…" : "Save storage"}</button>
         </form>
       </section>
 
@@ -165,9 +180,9 @@ export default function SettingsPhase3() {
             Alerts enabled
           </label>
           <div className="actions-row">
-            <button type="submit" className="btn btn-primary btn-sm">Save alerts</button>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void onTest()}>
-              Send test alert
+            <button type="submit" className="btn btn-primary btn-sm" disabled={busyAlerts}>{busyAlerts ? "Saving…" : "Save alerts"}</button>
+            <button type="button" className="btn btn-ghost btn-sm" disabled={busyTest} onClick={() => void onTest()}>
+              {busyTest ? "Sending…" : "Send test alert"}
             </button>
           </div>
         </form>

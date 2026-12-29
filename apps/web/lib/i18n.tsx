@@ -211,6 +211,9 @@ const en: Dict = {
   "settings.smtpSecretClearWarning": "Warning: if you change the SMTP host or username without re-entering the password, the saved password is cleared for security — enter it again before saving.",
   "settings.s3SecretClearWarning": "Warning: if you change the S3 endpoint without re-entering the secret key, the saved secret key is cleared for security — enter it again before saving.",
   "settings.passwordKeysRevoked": "Changing or resetting your password also revokes all your API keys.",
+  "home.loadError": "Could not load your apps and activity. Your data is safe — this is a connection problem.",
+  "home.retry": "Retry",
+  "common.copyFailed": "Copy failed — select the text above and copy it manually before clicking Done.",
   "settings.passwordChangedKeysRevoked": "Password changed. Other sessions have been signed out and all API keys have been revoked.",
 };
 
@@ -389,6 +392,9 @@ const bn: Dict = {
   "settings.smtpSecretClearWarning": "সতর্কতা: পাসওয়ার্ড আবার না দিয়ে SMTP host বা username বদলালে নিরাপত্তার জন্য সংরক্ষিত পাসওয়ার্ড মুছে যাবে — সেভ করার আগে আবার পাসওয়ার্ড দিন।",
   "settings.s3SecretClearWarning": "সতর্কতা: secret key আবার না দিয়ে S3 endpoint বদলালে নিরাপত্তার জন্য সংরক্ষিত secret key মুছে যাবে — সেভ করার আগে আবার secret key দিন।",
   "settings.passwordKeysRevoked": "পাসওয়ার্ড বদলালে বা reset করলে আপনার সব API key-ও বাতিল হয়ে যাবে।",
+  "home.loadError": "আপনার অ্যাপ ও কার্যকলাপ লোড করা যায়নি। আপনার ডেটা নিরাপদ আছে — এটি একটি সংযোগ সমস্যা।",
+  "home.retry": "আবার চেষ্টা করুন",
+  "common.copyFailed": "কপি ব্যর্থ হয়েছে — Done ক্লিক করার আগে উপরের লেখাটি select করে নিজে কপি করুন।",
   "settings.passwordChangedKeysRevoked": "পাসওয়ার্ড বদলানো হয়েছে। অন্য সব session sign out হয়েছে এবং সব API key বাতিল হয়েছে।",
 };
 

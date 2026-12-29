@@ -18,6 +18,7 @@ import {
   type Deployment,
   type PanelApp,
 } from "@/lib/api";
+import { useVisiblePolling } from "@/lib/useVisiblePolling";
 
 export default function GitDeployPanel({ app }: { app: PanelApp }) {
   const [services, setServices] = useState<AppService[] | null>(null);
@@ -49,11 +50,8 @@ export default function GitDeployPanel({ app }: { app: PanelApp }) {
     }
   }, [app.id, app.git, app.services]);
 
-  useEffect(() => {
-    void load();
-    const timer = setInterval(() => void load(), 10000);
-    return () => clearInterval(timer);
-  }, [load]);
+  useEffect(() => { void load(); }, [load]);
+  useVisiblePolling(load, 10_000);
 
   async function onRedeploy(): Promise<void> {
     setBusy(true);

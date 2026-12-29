@@ -24,7 +24,9 @@ import { useT } from "@/lib/i18n";
 import StepUpFields, { emptyStepUp, stepUpErrText } from "@/components/StepUpFields";
 
 function CopyOnce({ label, value, onDone }: { label: string; value: string; onDone: () => void }) {
+  const { t } = useT();
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   return (
     <div className="alert" role="status">
       <p>
@@ -35,8 +37,17 @@ function CopyOnce({ label, value, onDone }: { label: string; value: string; onDo
         type="button"
         className="btn btn-ghost"
         onClick={() => {
-          void navigator.clipboard?.writeText(value);
-          setCopied(true);
+          void (async () => {
+            try {
+              if (!navigator.clipboard?.writeText) throw new Error("clipboard unavailable");
+              await navigator.clipboard.writeText(value);
+              setCopied(true);
+              setCopyFailed(false);
+            } catch {
+              setCopied(false);
+              setCopyFailed(true);
+            }
+          })();
         }}
       >
         {copied ? "Copied" : "Copy"}
@@ -44,6 +55,7 @@ function CopyOnce({ label, value, onDone }: { label: string; value: string; onDo
       <button type="button" className="btn btn-ghost" onClick={onDone}>
         Done
       </button>
+      {copyFailed ? <p className="small" role="alert">{t("common.copyFailed")}</p> : null}
     </div>
   );
 }

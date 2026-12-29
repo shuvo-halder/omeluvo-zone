@@ -52,18 +52,23 @@ export default function DashboardPage() {
   const { t } = useT();
   const [appList, setAppList] = useState<PanelApp[] | null>(null);
   const [activityList, setActivityList] = useState<ActivityEntry[] | null>(null);
+  const [loadError, setLoadError] = useState(false);
 
   const load = useCallback(async (initial = false) => {
-    // Poll failures keep the last good lists; only the initial load
-    // falls back to empty so the page can render its empty states.
+    // Poll failures keep the last good lists silently. An initial-load
+    // failure surfaces an error + retry instead of a misleading empty
+    // state (issue #81); a later success clears it.
+    let failed = false;
     await Promise.allSettled([
       apps()
         .then((r) => setAppList(r.apps))
-        .catch(() => { if (initial) setAppList([]); }),
+        .catch(() => { failed = true; if (initial) setAppList([]); }),
       activity()
         .then((r) => setActivityList(r.activity.slice(0, 8)))
-        .catch(() => { if (initial) setActivityList([]); }),
+        .catch(() => { failed = true; if (initial) setActivityList([]); }),
     ]);
+    if (initial) setLoadError(failed);
+    else if (!failed) setLoadError(false);
   }, []);
 
   useEffect(() => {
@@ -98,6 +103,15 @@ export default function DashboardPage() {
         <h1>{t("home.title")}</h1>
         <p>{t("home.welcome", { name: user.name ? `, ${user.name}` : "", plan: plan.name })}</p>
       </div>
+
+      {loadError ? (
+        <div className="alert alert-error" role="alert">
+          {t("home.loadError")}{" "}
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => void load(true)}>
+            {t("home.retry")}
+          </button>
+        </div>
+      ) : null}
 
       {!user.email_verified ? (
         <div className="alert alert-info" role="status">

@@ -30,6 +30,7 @@ import {
   type MetricPoint,
 } from "@/lib/api";
 import { useConfirm } from "@/components/ui";
+import { useVisiblePolling } from "@/lib/useVisiblePolling";
 
 function errText(err: unknown, fallback: string): string {
   return err instanceof ApiError ? err.message : fallback;
@@ -62,6 +63,8 @@ export function FilesPanel({ appId }: { appId: string }) {
   const [editing, setEditing] = useState<{ path: string; content: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [renaming, setRenaming] = useState<{ path: string; value: string } | null>(null);
+  const [newFolder, setNewFolder] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
 
   const list = useCallback(
@@ -131,6 +134,9 @@ export function FilesPanel({ appId }: { appId: string }) {
   }
 
   async function act(op: string, entry: FileEntry) {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
     try {
       if (op === "download") {
         const res = await fileOp<{ data_b64: string; filename: string }>(appId, {
@@ -140,28 +146,61 @@ export function FilesPanel({ appId }: { appId: string }) {
         return;
       }
       if (op === "delete" && !(await confirm({ message: `Delete ${entry.path}?`, confirmLabel: "Delete", danger: true }))) return;
-      if (op === "rename") {
-        const to = window.prompt("New path", entry.path);
-        if (!to || to === entry.path) return;
-        await fileOp(appId, { op, volume, path: entry.path, to });
-      } else {
-        await fileOp(appId, { op, volume, path: entry.path });
-      }
+      await fileOp(appId, { op, volume, path: entry.path });
       await list(volume, path);
     } catch (err) {
       setError(errText(err, "Operation failed."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitRename() {
+    if (!renaming || busy) return;
+    const to = renaming.value.trim();
+    if (!to || to === renaming.path) { setRenaming(null); return; }
+    setBusy(true);
+    setError(null);
+    try {
+      await fileOp(appId, { op: "rename", volume, path: renaming.path, to });
+      setRenaming(null);
+      await list(volume, path);
+    } catch (err) {
+      setError(errText(err, "Rename failed."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitMkdir() {
+    if (newFolder === null || busy) return;
+    const name = newFolder.trim();
+    if (!name) { setNewFolder(null); return; }
+    setBusy(true);
+    setError(null);
+    try {
+      await fileOp(appId, { op: "mkdir", volume, path: path ? `${path}/${name}` : name });
+      setNewFolder(null);
+      await list(volume, path);
+    } catch (err) {
+      setError(errText(err, "Mkdir failed."));
+    } finally {
+      setBusy(false);
     }
   }
 
   async function onUpload(file: File) {
+    if (busy) return;
     if (file.size > 50 * 1024 * 1024) {
       setError("Upload limit is 50 MB.");
       return;
     }
-    const buf = new Uint8Array(await file.arrayBuffer());
-    let binary = "";
-    buf.forEach((b) => { binary += String.fromCharCode(b); });
+    setBusy(true);
+    setError(null);
     try {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      let binary = "";
+      buf.forEach((b) => { binary += String.fromCharCode(b); });
       await fileOp(appId, {
         op: "upload",
         volume,
@@ -171,6 +210,8 @@ export function FilesPanel({ appId }: { appId: string }) {
       await list(volume, path);
     } catch (err) {
       setError(errText(err, "Upload failed."));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -200,12 +241,7 @@ export function FilesPanel({ appId }: { appId: string }) {
           ↑ Up
         </button>
         <button type="button" className="btn btn-ghost btn-sm" disabled={busy}
-          onClick={() => {
-            const name = window.prompt("New folder name");
-            if (name) void fileOp(appId, { op: "mkdir", volume, path: path ? `${path}/${name}` : name })
-              .then(() => list(volume, path))
-              .catch((err) => setError(errText(err, "Mkdir failed.")));
-          }}>
+          onClick={() => setNewFolder(newFolder === null ? "" : null)}>
           New folder
         </button>
         <button type="button" className="btn btn-ghost btn-sm" disabled={busy}
@@ -215,6 +251,34 @@ export function FilesPanel({ appId }: { appId: string }) {
         <input ref={fileInput} type="file" hidden
           onChange={(e) => { const f = e.target.files?.[0]; if (f) void onUpload(f); e.target.value = ""; }} />
       </div>
+      {newFolder !== null ? (
+        <form className="actions-row" style={{ marginTop: "0.75rem" }}
+          onSubmit={(e) => { e.preventDefault(); void submitMkdir(); }}>
+          <input className="input mono" autoFocus placeholder="New folder name" value={newFolder}
+            aria-label="New folder name"
+            onChange={(e) => setNewFolder(e.target.value)} />
+          <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !newFolder.trim()}>
+            Create folder
+          </button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setNewFolder(null)}>
+            Cancel
+          </button>
+        </form>
+      ) : null}
+      {renaming ? (
+        <form className="actions-row" style={{ marginTop: "0.75rem" }}
+          onSubmit={(e) => { e.preventDefault(); void submitRename(); }}>
+          <input className="input mono" autoFocus placeholder="New path" value={renaming.value}
+            aria-label="New path"
+            onChange={(e) => setRenaming({ ...renaming, value: e.target.value })} />
+          <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !renaming.value.trim()}>
+            Rename
+          </button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setRenaming(null)}>
+            Cancel
+          </button>
+        </form>
+      ) : null}
       {editing ? (
         <div style={{ marginTop: "0.75rem" }}>
           <p className="mono small">{editing.path}</p>
@@ -248,12 +312,12 @@ export function FilesPanel({ appId }: { appId: string }) {
                   <td className="small">{formatDateTime(entry.mod_time)}</td>
                   <td>
                     {!entry.is_dir ? (
-                      <button type="button" className="btn btn-ghost btn-sm"
+                      <button type="button" className="btn btn-ghost btn-sm" disabled={busy}
                         onClick={() => void act("download", entry)}>Download</button>
                     ) : null}
-                    <button type="button" className="btn btn-ghost btn-sm"
-                      onClick={() => void act("rename", entry)}>Rename</button>
-                    <button type="button" className="btn btn-danger btn-sm"
+                    <button type="button" className="btn btn-ghost btn-sm" disabled={busy}
+                      onClick={() => setRenaming({ path: entry.path, value: entry.path })}>Rename</button>
+                    <button type="button" className="btn btn-danger btn-sm" disabled={busy}
                       onClick={() => void act("delete", entry)}>Delete</button>
                   </td>
                 </tr>
@@ -382,11 +446,11 @@ export function BackupsPanel({ appId }: { appId: string }) {
   }, [appId]);
 
   useEffect(() => { void reload(); }, [reload]);
-  useEffect(() => {
-    if (!backups.some((b) => b.status === "pending" || b.status === "running")) return;
-    const t = setInterval(() => void reload(), 4000);
-    return () => clearInterval(t);
-  }, [backups, reload]);
+  useVisiblePolling(
+    reload,
+    4000,
+    backups.some((b) => b.status === "pending" || b.status === "running"),
+  );
 
   async function act(fn: () => Promise<unknown>) {
     setBusy(true);
