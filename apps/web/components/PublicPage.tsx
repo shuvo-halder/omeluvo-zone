@@ -51,8 +51,8 @@ export function SiteFooter() {
         <div><h4>Zone</h4><Link href="/status">Status</Link><Link href="/terms">Terms</Link><Link href="/privacy">Privacy</Link><Link href="/refund">Refunds</Link><Link href="/login">Log in</Link></div>
       </div>
       <div className="site-foot-bottom">
-        <span>© 2026 Omeluvo Zone. Built for zone.omeluvo.online.</span>
-        <span className="site-mono">● panel live · v0.6</span>
+        <span>© {new Date().getFullYear()} Omeluvo Zone. Built for zone.omeluvo.online.</span>
+        <span className="site-mono">● panel live</span>
       </div>
     </footer>
   );

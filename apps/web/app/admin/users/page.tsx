@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError, adminDeleteUser, adminRevokeUserSessions, adminSetUserPlan,
   adminSetUserRole, adminSuspendUser, adminUnsuspendUser, adminVerifyUserEmail,
@@ -23,6 +23,7 @@ export default function AdminUsersPage() {
   const [statusFilter, setStatusFilter] = useState("all");
   const [reason, setReason] = useState("");
   const [resetLink, setResetLink] = useState<string | null>(null);
+  const drawerRef = useRef<HTMLElement>(null);
   const load = useCallback(async () => {
     try { setList((await adminUsers()).users); }
     catch (e) { setError(e instanceof ApiError ? e.message : "Could not load users."); }
@@ -43,6 +44,17 @@ export default function AdminUsersPage() {
     try { await fn(); await load(); toast(ok); }
     catch (e) { toast(e instanceof ApiError ? e.message : "Action failed.", "error"); }
   }
+  // Drawer a11y (#81): Escape closes, focus moves into the drawer.
+  useEffect(() => {
+    if (!detail) return;
+    drawerRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDetail(null);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [detail]);
+
   async function openDetail(u: AdminUser) {
     setResetLink(null); setReason("");
     try { setDetail(await adminUserDetail(u.id)); }
@@ -94,7 +106,7 @@ export default function AdminUsersPage() {
       {detail ? (
         <>
           <div className="drawer-backdrop" onClick={() => setDetail(null)} />
-          <aside className="drawer" aria-label={`User ${detail.user.email}`}>
+          <aside className="drawer" role="dialog" aria-modal="true" tabIndex={-1} ref={drawerRef} aria-label={`User ${detail.user.email}`}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start" }}>
               <h2>{detail.user.name || detail.user.email}</h2>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDetail(null)}>Close</button>

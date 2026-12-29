@@ -9,7 +9,6 @@
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useState } from "react";
-import { BrandMark } from "@/components/PanelShell";
 import { AuthArt } from "@/components/AuthArt";
 import { AuthFooter, AuthNav } from "@/components/PublicPage";
 import { ApiError, acceptTeamInvite, getToken, type TeamMember } from "@/lib/api";

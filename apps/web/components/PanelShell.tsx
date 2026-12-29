@@ -403,12 +403,26 @@ function CommandPalette({ sections }: { sections: NavSection[] }) {
 /* Notification bell: announcements + recent alerts                    */
 /* ------------------------------------------------------------------ */
 
+const BELL_SEEN_KEY = "oz-bell-last-seen";
+
 function NotificationBell() {
   const { t } = useT();
   const [open, setOpen] = useState(false);
   const [notes, setNotes] = useState<Announcement[]>([]);
   const [alertItems, setAlertItems] = useState<AlertItem[]>([]);
+  // Issue #81: badge counts only items newer than the last time the
+  // bell was opened (persisted), instead of the total forever.
+  const [lastSeen, setLastSeen] = useState<number>(0);
   const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    try {
+      const saved = Number(window.localStorage.getItem(BELL_SEEN_KEY));
+      if (Number.isFinite(saved) && saved > 0) setLastSeen(saved);
+    } catch {
+      /* localStorage unavailable — badge counts everything this session */
+    }
+  }, []);
 
   const load = useCallback(async () => {
     const [ann, al] = await Promise.allSettled([announcements(), listAlerts()]);
@@ -429,7 +443,10 @@ function NotificationBell() {
     return () => document.removeEventListener("mousedown", onClick);
   }, [open]);
 
-  const count = notes.length + alertItems.length;
+  const total = notes.length + alertItems.length;
+  const count =
+    notes.filter((a) => Date.parse(a.created_at) > lastSeen).length +
+    alertItems.filter((a) => Date.parse(a.created_at) > lastSeen).length;
 
   return (
     <div className="bell-wrap" ref={wrapRef}>
@@ -439,8 +456,18 @@ function NotificationBell() {
         aria-label={t("ui.notifications")}
         aria-expanded={open}
         onClick={() => {
-          setOpen((prev) => !prev);
+          const next = !open;
+          setOpen(next);
           void load();
+          if (next) {
+            const now = Date.now();
+            setLastSeen(now);
+            try {
+              window.localStorage.setItem(BELL_SEEN_KEY, String(now));
+            } catch {
+              /* non-fatal */
+            }
+          }
         }}
       >
         <span aria-hidden="true">🔔</span>
@@ -449,7 +476,7 @@ function NotificationBell() {
       {open ? (
         <div className="bell-dropdown" role="menu" aria-label={t("ui.notifications")}>
           <h3>{t("ui.notifications")}</h3>
-          {count === 0 ? (
+          {total === 0 ? (
             <p className="muted small">{t("ui.noNotifications")}</p>
           ) : (
             <>
