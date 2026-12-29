@@ -4,6 +4,7 @@ package httpapi
 // recovery codes, email verification, password policy, session management.
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -33,17 +34,23 @@ func (s *Server) encryptSecretsMap(in map[string]string) (map[string]string, err
 }
 
 // decryptSecretsMap reverses encryptSecretsMap. Legacy plaintext rows
-// (pre-Phase 5) pass through decryptSecret unchanged.
+// (pre-Phase 5) pass through in development; in production
+// decryptSecret refuses them (audit #80) and they are blanked here so
+// the plaintext never reaches an app spec or API response.
 func (s *Server) decryptSecretsMap(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
 	for k, v := range in {
 		plain, err := s.decryptSecret(v)
 		if err != nil {
-			// Wrong/missing key: leave the ciphertext in place rather
-			// than silently blanking the secret; the app will fail
-			// loudly and the operator can fix the key.
 			s.logger.Printf("decrypt app secret %s: %v", k, err)
-			plain = v
+			if isEncryptedSecret(v) {
+				// Wrong/missing key: leave the ciphertext in place
+				// rather than silently blanking the secret; the app
+				// will fail loudly and the operator can fix the key.
+				plain = v
+			} else {
+				plain = ""
+			}
 		}
 		out[k] = plain
 	}
@@ -66,33 +73,70 @@ func isEncryptedSecret(v string) bool {
 	return strings.HasPrefix(v, "enc:v1:") || strings.HasPrefix(v, "plain:")
 }
 
+// migrateSecretsMap re-encrypts a secrets/env map value by value
+// (audit #80): enc:v1: values are left byte-identical (the old sweep
+// re-encrypted the whole map, double-encrypting already-encrypted
+// values whenever one plaintext sibling existed), plain: values are
+// decoded and properly encrypted when a key is configured, and
+// unprefixed legacy plaintext is encrypted. Returns the new map and
+// whether anything changed.
+func (s *Server) migrateSecretsMap(in map[string]string) (map[string]string, bool, error) {
+	out := make(map[string]string, len(in))
+	changed := false
+	for k, v := range in {
+		switch {
+		case v == "" || strings.HasPrefix(v, "enc:v1:"):
+			out[k] = v
+		case strings.HasPrefix(v, "plain:"):
+			if s.cfg.SecretEncryptionKey == "" {
+				// Dev without a key: plain: is the storage format;
+				// production without a key cannot encrypt either
+				// (startup validation refuses that config anyway).
+				out[k] = v
+				continue
+			}
+			raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(v, "plain:"))
+			if err != nil {
+				return nil, false, fmt.Errorf("decode plain: secret %s: %w", k, err)
+			}
+			enc, err := s.encryptSecret(string(raw))
+			if err != nil {
+				return nil, false, err
+			}
+			out[k] = enc
+			changed = true
+		default: // legacy unprefixed plaintext
+			enc, err := s.encryptSecret(v)
+			if err != nil {
+				return nil, false, err
+			}
+			out[k] = enc
+			changed = true
+		}
+	}
+	return out, changed, nil
+}
+
 // MigratePlaintextSecrets re-encrypts any pre-Phase 5 plaintext app
-// secrets and any plaintext app env vars (audit #69) in place. Called
-// once at API startup; returns rows updated.
+// secrets and any plaintext app env vars (audit #69) in place, plus
+// plain: values when an encryption key is configured (audit #80).
+// Called once at API startup; returns rows updated.
 func (s *Server) MigratePlaintextSecrets() int {
 	updated := 0
 	for _, srv := range s.store.ListAllServers() {
 		changed := false
-		for _, v := range srv.Secrets {
-			if v != "" && !isEncryptedSecret(v) {
-				enc, err := s.encryptSecretsMap(srv.Secrets)
-				if err != nil {
-					s.logger.Printf("migrate plaintext secrets for server %s: %v", srv.ID, err)
-				} else if err := s.store.UpdateServerSecrets(srv.ID, enc); err == nil {
-					changed = true
-				}
-				break
+		if enc, didChange, err := s.migrateSecretsMap(srv.Secrets); err != nil {
+			s.logger.Printf("migrate plaintext secrets for server %s: %v", srv.ID, err)
+		} else if didChange {
+			if err := s.store.UpdateServerSecrets(srv.ID, enc); err == nil {
+				changed = true
 			}
 		}
-		for _, v := range srv.Env {
-			if v != "" && !isEncryptedSecret(v) {
-				enc, err := s.encryptEnvMap(srv.Env)
-				if err != nil {
-					s.logger.Printf("migrate plaintext env for server %s: %v", srv.ID, err)
-				} else if err := s.store.UpdateServerEnv(srv.ID, enc); err == nil {
-					changed = true
-				}
-				break
+		if enc, didChange, err := s.migrateSecretsMap(srv.Env); err != nil {
+			s.logger.Printf("migrate plaintext env for server %s: %v", srv.ID, err)
+		} else if didChange {
+			if err := s.store.UpdateServerEnv(srv.ID, enc); err == nil {
+				changed = true
 			}
 		}
 		if changed {
@@ -209,6 +253,15 @@ func (s *Server) handleTwoFactorEnroll(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Audit #77: enrolling 2FA is step-up gated — a stolen session
+	// must not be able to attach the attacker's authenticator.
+	var req stepUpFields
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if !s.requireStepUp(w, r, user, req, "two_factor_enroll") {
+		return
+	}
 	if user.TOTPEnabled {
 		writeError(w, http.StatusConflict, "two_factor_enabled", "Two-factor authentication is already enabled. Disable it first to re-enroll.")
 		return
@@ -288,21 +341,16 @@ func (s *Server) handleTwoFactorDisable(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	var req struct {
-		Password string `json:"password"`
-		Code     string `json:"code"`
-	}
+	var req stepUpFields
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if !auth.VerifyPassword(req.Password, user.PasswordHash) {
-		s.audit(user.ID, "auth.two_factor_disable_failed", user.Email+" bad_password")
-		writeError(w, http.StatusUnauthorized, "invalid_credentials", "Password is incorrect.")
-		return
-	}
-	if user.TOTPEnabled && !s.verifyAndClaimTOTP(user, req.Code) {
-		s.audit(user.ID, "auth.two_factor_disable_failed", user.Email+" bad_code")
-		writeError(w, http.StatusUnauthorized, "invalid_totp", "A valid authenticator code is required to disable 2FA.")
+	// Audit #77: password + TOTP (when enabled), unified as
+	// 403 step_up_required. Recovery codes are accepted too, so a
+	// user who lost their authenticator is not locked out of
+	// disabling 2FA.
+	if !s.requireStepUp(w, r, user, req, "two_factor_disable") {
+		s.audit(user.ID, "auth.two_factor_disable_failed", user.Email)
 		return
 	}
 	user.TOTPSecret = ""

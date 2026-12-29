@@ -15,6 +15,7 @@ import {
   type AdminSMTPSettings,
 } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
+import { useT } from "@/lib/i18n";
 import { SkeletonRows, useConfirm, useToast } from "@/components/ui";
 
 const SMTP_PRESETS = [
@@ -24,6 +25,7 @@ const SMTP_PRESETS = [
 ] as const;
 
 function SMTPSection() {
+  const { t } = useT();
   const { user } = useAuth();
   const toast = useToast();
   const confirm = useConfirm();
@@ -69,6 +71,7 @@ function SMTPSection() {
     <section className="card" style={{ marginTop: "1.25rem" }}>
       <h2>Email (SMTP)</h2>
       <p className="small muted">{statusLine}</p>
+      <p className="alert" role="alert">{t("settings.smtpSecretClearWarning")}</p>
       {error ? <div className="alert alert-error" role="alert">{error}</div> : null}
       {notice ? <div className="alert alert-success" role="status">{notice}</div> : null}
       <p>
@@ -118,7 +121,7 @@ function SMTPSection() {
             type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            placeholder={smtp?.password_set ? "•••••• (saved — blank keeps it)" : "App password"}
+            placeholder={smtp?.password_set ? "•••••• (saved — blank keeps it only if host/username unchanged)" : "App password"}
             autoComplete="new-password"
             style={{ width: "100%" }}
           /></label></p>

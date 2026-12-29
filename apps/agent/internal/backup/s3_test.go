@@ -183,7 +183,7 @@ func TestS3ConfigValidationAndPresignedURL(t *testing.T) {
 		!strings.Contains(err.Error(), "bucket is not configured") {
 		t.Fatalf("missing bucket error: %v", err)
 	}
-	bad := S3Config{Endpoint: "not a url", Bucket: "b", AccessKey: "a", SecretKey: "s"}
+	bad := S3Config{Endpoint: "not a url", Bucket: "backups", AccessKey: "a", SecretKey: "s"}
 	if err := bad.Upload(context.Background(), "k", strings.NewReader("x"), 1); err == nil ||
 		!strings.Contains(err.Error(), "not a valid http(s) URL") {
 		t.Fatalf("bad endpoint error: %v", err)

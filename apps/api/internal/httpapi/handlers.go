@@ -347,6 +347,11 @@ func (s *Server) handleCreateJoinToken(w http.ResponseWriter, r *http.Request) {
 	if !s.requireNotSuspended(w, user) {
 		return
 	}
+	// Audit #77: join tokens attach a VPS to the account; require a
+	// verified email first.
+	if !s.requireVerifiedEmail(w, user) {
+		return
+	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		name = "My Node"

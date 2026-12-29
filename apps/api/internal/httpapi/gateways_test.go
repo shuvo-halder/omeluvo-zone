@@ -69,3 +69,32 @@ func TestAdminGatewaysSettings(t *testing.T) {
 		t.Fatalf("after clear: %d %s", code, raw)
 	}
 }
+
+// #80: gateway base URLs must be https (http only for loopback dev),
+// since gateway credentials are sent to them.
+func TestAdminGatewaysBaseURLHTTPSOnly(t *testing.T) {
+	_, st, h := phase4Server(t)
+	makeAdmin(t, st, "gw-https@example.com")
+	adminTok := login(t, h, "gw-https@example.com")
+	for _, tc := range []struct {
+		url  string
+		want int
+	}{
+		{"http://evil.example.com", 400},
+		{"http://192.168.1.10:8080", 400},
+		{"ftp://example.com", 400},
+		{"https://user:pass@example.com", 400},
+		{"https://api.example.com?x=1", 400},
+		{"https://tokenized.pay.bka.sh/v1.2.0-beta", 200},
+		{"http://localhost:9999", 200},
+		{"http://127.0.0.1:9999", 200},
+		{"http://[::1]:9999", 200},
+	} {
+		code, body := doJSON(t, h, "PUT", "/api/v1/admin/gateways", adminTok, map[string]any{
+			"fields": map[string]any{"bkash_base_url": tc.url},
+		})
+		if code != tc.want {
+			t.Fatalf("bkash_base_url %q: %d want %d (%v)", tc.url, code, tc.want, body)
+		}
+	}
+}

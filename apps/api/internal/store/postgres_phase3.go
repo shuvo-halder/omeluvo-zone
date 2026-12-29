@@ -62,6 +62,9 @@ func (s *PostgresStore) ListBackupsByServer(serverID string) []Backup {
 			out = append(out, b)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		s.logErr("ListBackupsByServer", err)
+	}
 	return out
 }
 func (s *PostgresStore) UpdateBackup(b Backup) error {
@@ -86,17 +89,20 @@ func (s *PostgresStore) DeleteBackup(id string) error {
 	return nil
 }
 
-const backupSchedCols = `id::text,server_id::text,owner_id::text,cron,storage,retention,is_active,last_run_at,next_run_at,created_at`
+const backupSchedCols = `id::text,server_id::text,owner_id::text,cron,storage,retention,is_active,last_run_at,next_run_at,running_since,created_at`
 
 func scanBackupSchedule(row interface{ Scan(...any) error }) (BackupSchedule, error) {
 	var v BackupSchedule
-	var last, next sql.NullTime
-	err := row.Scan(&v.ID, &v.ServerID, &v.OwnerID, &v.Cron, &v.Storage, &v.Retention, &v.Active, &last, &next, &v.CreatedAt)
+	var last, next, running sql.NullTime
+	err := row.Scan(&v.ID, &v.ServerID, &v.OwnerID, &v.Cron, &v.Storage, &v.Retention, &v.Active, &last, &next, &running, &v.CreatedAt)
 	if last.Valid {
 		v.LastRunAt = &last.Time
 	}
 	if next.Valid {
 		v.NextRunAt = &next.Time
+	}
+	if running.Valid {
+		v.RunningSince = &running.Time
 	}
 	return v, err
 }
@@ -113,12 +119,15 @@ func (s *PostgresStore) listBackupSchedules(where string, args ...any) []BackupS
 			out = append(out, v)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		s.logErr("listBackupSchedules", err)
+	}
 	return out
 }
 func (s *PostgresStore) CreateBackupSchedule(v BackupSchedule) error {
-	_, err := s.db.Exec(`INSERT INTO backup_schedules(id,server_id,owner_id,cron,storage,retention,is_active,last_run_at,next_run_at,created_at)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-		v.ID, v.ServerID, v.OwnerID, v.Cron, v.Storage, v.Retention, v.Active, nullTime(v.LastRunAt), nullTime(v.NextRunAt), v.CreatedAt)
+	_, err := s.db.Exec(`INSERT INTO backup_schedules(id,server_id,owner_id,cron,storage,retention,is_active,last_run_at,next_run_at,running_since,created_at)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+		v.ID, v.ServerID, v.OwnerID, v.Cron, v.Storage, v.Retention, v.Active, nullTime(v.LastRunAt), nullTime(v.NextRunAt), nullTime(v.RunningSince), v.CreatedAt)
 	return err
 }
 func (s *PostgresStore) ListBackupSchedulesByServer(serverID string) []BackupSchedule {
@@ -128,8 +137,8 @@ func (s *PostgresStore) ListDueBackupSchedules(now time.Time) []BackupSchedule {
 	return s.listBackupSchedules(`is_active AND next_run_at IS NOT NULL AND next_run_at <= $1`, now)
 }
 func (s *PostgresStore) UpdateBackupSchedule(v BackupSchedule) error {
-	res, err := s.db.Exec(`UPDATE backup_schedules SET cron=$2,storage=$3,retention=$4,is_active=$5,last_run_at=$6,next_run_at=$7 WHERE id=$1`,
-		v.ID, v.Cron, v.Storage, v.Retention, v.Active, nullTime(v.LastRunAt), nullTime(v.NextRunAt))
+	res, err := s.db.Exec(`UPDATE backup_schedules SET cron=$2,storage=$3,retention=$4,is_active=$5,last_run_at=$6,next_run_at=$7,running_since=$8 WHERE id=$1`,
+		v.ID, v.Cron, v.Storage, v.Retention, v.Active, nullTime(v.LastRunAt), nullTime(v.NextRunAt), nullTime(v.RunningSince))
 	if err != nil {
 		return err
 	}
@@ -194,6 +203,9 @@ func (s *PostgresStore) ListMetrics(nodeID, serverID string, since time.Time, li
 			out = append(out, m)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		s.logErr("ListMetrics", err)
+	}
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}
@@ -215,6 +227,9 @@ func (s *PostgresStore) ListAllNodes() []Node {
 		if n, err := scanNode(rows); err == nil {
 			out = append(out, n)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		s.logErr("ListAllNodes", err)
 	}
 	return out
 }
@@ -261,6 +276,9 @@ func (s *PostgresStore) ListAlertsByOwner(ownerID string, limit int) []Alert {
 			out = append(out, a)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		s.logErr("ListAlertsByOwner", err)
+	}
 	return out
 }
 func (s *PostgresStore) LastAlertAt(ownerID, kind, serverID, nodeID string) (time.Time, bool) {
@@ -274,18 +292,21 @@ func (s *PostgresStore) LastAlertAt(ownerID, kind, serverID, nodeID string) (tim
 	return t.Time, t.Valid
 }
 
-const cronCols = `id::text,server_id::text,owner_id::text,name,cron,action,command,is_active,last_run_at,next_run_at,last_status,last_output,created_at`
+const cronCols = `id::text,server_id::text,owner_id::text,name,cron,action,command,is_active,last_run_at,next_run_at,last_status,last_output,running_since,created_at`
 
 func scanCronJob(row interface{ Scan(...any) error }) (CronJob, error) {
 	var v CronJob
-	var last, next sql.NullTime
+	var last, next, running sql.NullTime
 	err := row.Scan(&v.ID, &v.ServerID, &v.OwnerID, &v.Name, &v.Cron, &v.Action, &v.Command, &v.Active,
-		&last, &next, &v.LastStatus, &v.LastOutput, &v.CreatedAt)
+		&last, &next, &v.LastStatus, &v.LastOutput, &running, &v.CreatedAt)
 	if last.Valid {
 		v.LastRunAt = &last.Time
 	}
 	if next.Valid {
 		v.NextRunAt = &next.Time
+	}
+	if running.Valid {
+		v.RunningSince = &running.Time
 	}
 	return v, err
 }
@@ -302,13 +323,16 @@ func (s *PostgresStore) listCronJobs(where string, args ...any) []CronJob {
 			out = append(out, v)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		s.logErr("listCronJobs", err)
+	}
 	return out
 }
 func (s *PostgresStore) CreateCronJob(v CronJob) error {
-	_, err := s.db.Exec(`INSERT INTO cron_jobs(id,server_id,owner_id,name,cron,action,command,is_active,last_run_at,next_run_at,last_status,last_output,created_at)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+	_, err := s.db.Exec(`INSERT INTO cron_jobs(id,server_id,owner_id,name,cron,action,command,is_active,last_run_at,next_run_at,last_status,last_output,running_since,created_at)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
 		v.ID, v.ServerID, v.OwnerID, v.Name, v.Cron, v.Action, v.Command, v.Active,
-		nullTime(v.LastRunAt), nullTime(v.NextRunAt), v.LastStatus, v.LastOutput, v.CreatedAt)
+		nullTime(v.LastRunAt), nullTime(v.NextRunAt), v.LastStatus, TruncateCronOutput(v.LastOutput), nullTime(v.RunningSince), v.CreatedAt)
 	return err
 }
 func (s *PostgresStore) ListCronJobsByServer(serverID string) []CronJob {
@@ -319,8 +343,8 @@ func (s *PostgresStore) ListDueCronJobs(now time.Time) []CronJob {
 }
 func (s *PostgresStore) UpdateCronJob(v CronJob) error {
 	res, err := s.db.Exec(`UPDATE cron_jobs SET name=$2,cron=$3,action=$4,command=$5,is_active=$6,last_run_at=$7,
-		next_run_at=$8,last_status=$9,last_output=$10 WHERE id=$1`,
-		v.ID, v.Name, v.Cron, v.Action, v.Command, v.Active, nullTime(v.LastRunAt), nullTime(v.NextRunAt), v.LastStatus, v.LastOutput)
+		next_run_at=$8,last_status=$9,last_output=$10,running_since=$11 WHERE id=$1`,
+		v.ID, v.Name, v.Cron, v.Action, v.Command, v.Active, nullTime(v.LastRunAt), nullTime(v.NextRunAt), v.LastStatus, TruncateCronOutput(v.LastOutput), nullTime(v.RunningSince))
 	if err != nil {
 		return err
 	}
@@ -341,12 +365,12 @@ func (s *PostgresStore) DeleteCronJob(id, ownerID string) error {
 }
 func (s *PostgresStore) AddCronRun(r CronRun) {
 	_, err := s.db.Exec(`INSERT INTO cron_runs(id,job_id,status,output,started_at,finished_at) VALUES($1,$2,$3,$4,$5,$6)`,
-		r.ID, r.JobID, r.Status, r.Output, r.StartedAt, nullTime(r.FinishedAt))
+		r.ID, r.JobID, r.Status, TruncateCronOutput(r.Output), r.StartedAt, nullTime(r.FinishedAt))
 	s.logErr("AddCronRun", err)
 }
 func (s *PostgresStore) UpdateCronRun(r CronRun) {
 	_, err := s.db.Exec(`UPDATE cron_runs SET status=$2,output=$3,finished_at=$4 WHERE id=$1`,
-		r.ID, r.Status, r.Output, nullTime(r.FinishedAt))
+		r.ID, r.Status, TruncateCronOutput(r.Output), nullTime(r.FinishedAt))
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.logErr("UpdateCronRun", err)
 	}
@@ -373,5 +397,155 @@ func (s *PostgresStore) ListCronRuns(jobID string, limit int) []CronRun {
 			out = append(out, r)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		s.logErr("ListCronRuns", err)
+	}
 	return out
+}
+
+// --- scheduler claims, caps, retention (audit #79) -------------------------
+
+// createWithinLimits serializes creates per owner (owner row lock,
+// same pattern as CreateServerWithinLimit) so caps cannot be raced.
+func (s *PostgresStore) createWithinLimits(ownerID, table string, perApp, perOwner int, serverID string, insert func(tx *sql.Tx) error) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var id string
+	if err := tx.QueryRow(`SELECT id::text FROM users WHERE id=$1 FOR UPDATE`, ownerID).Scan(&id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	var app, owner int
+	// table is a compile-time constant at both call sites.
+	if err := tx.QueryRow(`SELECT count(*) FILTER (WHERE server_id=$2), count(*) FROM `+table+` WHERE owner_id=$1`,
+		ownerID, serverID).Scan(&app, &owner); err != nil {
+		return err
+	}
+	if (perApp > 0 && app >= perApp) || (perOwner > 0 && owner >= perOwner) {
+		return ErrPlanLimitExceeded
+	}
+	if err := insert(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *PostgresStore) CreateBackupScheduleWithinLimits(v BackupSchedule, perApp, perOwner int) error {
+	return s.createWithinLimits(v.OwnerID, "backup_schedules", perApp, perOwner, v.ServerID, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO backup_schedules(id,server_id,owner_id,cron,storage,retention,is_active,last_run_at,next_run_at,running_since,created_at)
+			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+			v.ID, v.ServerID, v.OwnerID, v.Cron, v.Storage, v.Retention, v.Active,
+			nullTime(v.LastRunAt), nullTime(v.NextRunAt), nullTime(v.RunningSince), v.CreatedAt)
+		return err
+	})
+}
+
+func (s *PostgresStore) CreateCronJobWithinLimits(v CronJob, perApp, perOwner int) error {
+	return s.createWithinLimits(v.OwnerID, "cron_jobs", perApp, perOwner, v.ServerID, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO cron_jobs(id,server_id,owner_id,name,cron,action,command,is_active,last_run_at,next_run_at,last_status,last_output,running_since,created_at)
+			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+			v.ID, v.ServerID, v.OwnerID, v.Name, v.Cron, v.Action, v.Command, v.Active,
+			nullTime(v.LastRunAt), nullTime(v.NextRunAt), v.LastStatus,
+			TruncateCronOutput(v.LastOutput), nullTime(v.RunningSince), v.CreatedAt)
+		return err
+	})
+}
+
+// ClaimBackupSchedule: conditional advance — only the tick that
+// still sees the expected next_run_at (and no live running marker)
+// wins; everyone else matches zero rows and skips.
+func (s *PostgresStore) ClaimBackupSchedule(id string, expectedNext, newNext, now, staleBefore time.Time) bool {
+	res, err := s.db.Exec(`UPDATE backup_schedules
+		SET next_run_at=$3, last_run_at=$4, running_since=$4
+		WHERE id=$1 AND is_active AND next_run_at=$2
+		  AND (running_since IS NULL OR running_since<$5)`,
+		id, expectedNext, newNext, now, staleBefore)
+	if err != nil {
+		s.logErr("ClaimBackupSchedule", err)
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n > 0
+}
+
+func (s *PostgresStore) FinishBackupSchedule(id string, claimedAt time.Time) bool {
+	res, err := s.db.Exec(`UPDATE backup_schedules SET running_since=NULL
+		WHERE id=$1 AND running_since=$2`, id, claimedAt)
+	if err != nil {
+		s.logErr("FinishBackupSchedule", err)
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n > 0
+}
+
+func (s *PostgresStore) DisableBackupSchedule(id string, expectedNext time.Time) bool {
+	res, err := s.db.Exec(`UPDATE backup_schedules
+		SET is_active=false, next_run_at=NULL, running_since=NULL
+		WHERE id=$1 AND is_active AND next_run_at=$2`, id, expectedNext)
+	if err != nil {
+		s.logErr("DisableBackupSchedule", err)
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n > 0
+}
+
+func (s *PostgresStore) ClaimCronJob(id string, expectedNext, newNext, now, staleBefore time.Time) bool {
+	res, err := s.db.Exec(`UPDATE cron_jobs
+		SET next_run_at=$3, last_run_at=$4, running_since=$4
+		WHERE id=$1 AND is_active AND next_run_at=$2
+		  AND (running_since IS NULL OR running_since<$5)`,
+		id, expectedNext, newNext, now, staleBefore)
+	if err != nil {
+		s.logErr("ClaimCronJob", err)
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n > 0
+}
+
+// FinishCronJob updates only last_* + the running marker, never
+// next_run_at/cron/command (audit #79).
+func (s *PostgresStore) FinishCronJob(id string, claimedAt time.Time, status, output string) bool {
+	res, err := s.db.Exec(`UPDATE cron_jobs
+		SET last_status=$3, last_output=$4, running_since=NULL
+		WHERE id=$1 AND running_since=$2`,
+		id, claimedAt, status, TruncateCronOutput(output))
+	if err != nil {
+		s.logErr("FinishCronJob", err)
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n > 0
+}
+
+func (s *PostgresStore) DisableCronJob(id string, expectedNext time.Time) bool {
+	res, err := s.db.Exec(`UPDATE cron_jobs
+		SET is_active=false, next_run_at=NULL, running_since=NULL
+		WHERE id=$1 AND is_active AND next_run_at=$2`, id, expectedNext)
+	if err != nil {
+		s.logErr("DisableCronJob", err)
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n > 0
+}
+
+func (s *PostgresStore) PruneAlerts(before time.Time) {
+	_, err := s.db.Exec(`DELETE FROM alerts WHERE id IN (
+		SELECT id FROM alerts WHERE created_at<$1 LIMIT 1000)`, before)
+	s.logErr("PruneAlerts", err)
+}
+
+func (s *PostgresStore) PruneCronRuns(before time.Time) {
+	_, err := s.db.Exec(`DELETE FROM cron_runs WHERE id IN (
+		SELECT id FROM cron_runs
+		WHERE finished_at IS NOT NULL AND started_at<$1 LIMIT 1000)`, before)
+	s.logErr("PruneCronRuns", err)
 }

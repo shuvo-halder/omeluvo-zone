@@ -126,21 +126,62 @@ func serialMatches(presented, recorded string) bool {
 // It writes the 401 itself. The returned mode is "mtls-direct",
 // "mtls-forwarded" or "token-only" (for connect logging).
 func (s *Server) authenticateAgent(w http.ResponseWriter, r *http.Request) (store.Node, string, bool) {
-	return s.authenticateAgentMode(w, r, false)
+	node, mode, _, _, ok := s.authenticateAgentFull(w, r)
+	return node, mode, ok
+}
+
+// authenticateAgentFull additionally returns the credential hash and
+// certificate identity that were verified, so the WebSocket handler
+// can revalidate them at registration time (#78 token-rotation race).
+func (s *Server) authenticateAgentFull(w http.ResponseWriter, r *http.Request) (store.Node, string, string, certIdentity, bool) {
+	return s.authenticateAgentModeFull(w, r, false)
+}
+
+// agentStillAuthorized re-checks, at hub registration, that the
+// credential verified moments earlier is still the node's current
+// one: same token hash still resolves to the same node, the
+// recorded certificate serial has not changed, and a presented
+// identity still matches. Callers hold hub.mu (see handleAgentWS).
+func (s *Server) agentStillAuthorized(tokenHash string, node store.Node, identity certIdentity) bool {
+	current, ok := s.store.NodeByAgentTokenHash(tokenHash)
+	if !ok || current.ID != node.ID {
+		return false
+	}
+	if current.CertSerial != node.CertSerial {
+		return false
+	}
+	if identity.present() {
+		if identity.nodeID != "" && identity.nodeID != current.ID {
+			return false
+		}
+		if identity.serial != "" && current.CertSerial != "" &&
+			!serialMatches(identity.serial, current.CertSerial) {
+			return false
+		}
+	} else if current.CertSerial != "" {
+		return false // cert issued since auth: token-only no longer enough
+	}
+	return true
 }
 
 // authenticateAgentMode: certRotate allows the token-only recovery
 // grace for an expired/expiring cert (see authenticateAgent docs).
 func (s *Server) authenticateAgentMode(w http.ResponseWriter, r *http.Request, certRotate bool) (store.Node, string, bool) {
+	node, mode, _, _, ok := s.authenticateAgentModeFull(w, r, certRotate)
+	return node, mode, ok
+}
+
+func (s *Server) authenticateAgentModeFull(w http.ResponseWriter, r *http.Request, certRotate bool) (store.Node, string, string, certIdentity, bool) {
 	token := bearerToken(r)
 	if token == "" {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "Agent token required.")
-		return store.Node{}, "", false
+		return store.Node{}, "", "", certIdentity{}, false
 	}
-	node, ok := s.store.NodeByAgentTokenHash(auth.HashToken(token))
+	tokenHash := auth.HashToken(token)
+	node, ok := s.store.NodeByAgentTokenHash(tokenHash)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "Agent token is invalid.")
-		return store.Node{}, "", false
+		return store.Node{}, "", "", certIdentity{}, false
 	}
 	identity := s.requestCertIdentity(r)
 	if !identity.present() {
@@ -150,10 +191,10 @@ func (s *Server) authenticateAgentMode(w http.ResponseWriter, r *http.Request, c
 				s.audit(node.OwnerID, "agent.cert_required", node.ID+" token-only rejected (cert issued)")
 				writeError(w, http.StatusUnauthorized, "unauthorized",
 					"This node has an mTLS certificate; token-only agent auth is not accepted. Re-join the VPS or rotate the certificate.")
-				return store.Node{}, "", false
+				return store.Node{}, "", "", certIdentity{}, false
 			}
 		}
-		return node, "token-only", true
+		return node, "token-only", tokenHash, identity, true
 	}
 	mismatch := ""
 	switch {
@@ -166,9 +207,9 @@ func (s *Server) authenticateAgentMode(w http.ResponseWriter, r *http.Request, c
 	if mismatch != "" {
 		s.audit(node.OwnerID, "agent.cert_mismatch", node.ID+" "+mismatch+" via "+identity.source)
 		writeError(w, http.StatusUnauthorized, "unauthorized", "Agent certificate does not match this node.")
-		return store.Node{}, "", false
+		return store.Node{}, "", "", certIdentity{}, false
 	}
-	return node, "mtls-" + identity.source, true
+	return node, "mtls-" + identity.source, tokenHash, identity, true
 }
 
 // withClientCertHeaderGuard strips forwarded client-certificate

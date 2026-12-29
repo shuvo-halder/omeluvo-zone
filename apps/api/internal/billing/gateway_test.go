@@ -278,3 +278,29 @@ func TestAmountDecimal(t *testing.T) {
 		t.Fatalf("ParseDecimalMinor(int64 max)=%d,%v", got, err)
 	}
 }
+
+// #80: during webhook-secret rotation Stripe sends multiple v1
+// signatures; any matching one must verify.
+func TestStripeWebhookSignatureMultipleV1(t *testing.T) {
+	secret := "whsec_rotation"
+	payload := []byte(`{"id":"evt_rot","type":"checkout.session.completed"}`)
+	now := time.Now()
+	ts := fmt.Sprint(now.Unix())
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(ts + "."))
+	mac.Write(payload)
+	good := hex.EncodeToString(mac.Sum(nil))
+	bad := strings.Repeat("0", len(good))
+	for _, header := range []string{
+		"t=" + ts + ",v1=" + bad + ",v1=" + good,
+		"t=" + ts + ",v1=" + good + ",v1=" + bad,
+		"t=" + ts + ",v0=" + bad + ",v1=" + bad + ",v1=" + good,
+	} {
+		if err := VerifyWebhookSignature(payload, header, secret, now); err != nil {
+			t.Fatalf("header %q rejected: %v", header, err)
+		}
+	}
+	if err := VerifyWebhookSignature(payload, "t="+ts+",v1="+bad+",v1="+bad, secret, now); err == nil {
+		t.Fatal("all-bad v1 signatures accepted")
+	}
+}

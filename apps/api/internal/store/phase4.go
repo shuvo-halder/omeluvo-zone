@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"time"
@@ -12,8 +13,8 @@ type Subscription struct {
 	ID                    string
 	UserID                string
 	PlanSlug              string
-	Status                string // trialing|active|past_due|grace|canceled|expired
-	Gateway               string // bkash|nagad|stripe|manual|mock
+	Status                string // trialing|active|past_due|grace|canceled|expired|refunded|disputed
+	Gateway               string // bkash|nagad|stripe|manual|mock|lemonsqueezy|paddle
 	Currency              string // BDT|USD
 	GatewayCustomerID     string
 	GatewaySubscriptionID string
@@ -22,8 +23,11 @@ type Subscription struct {
 	GraceEndsAt           *time.Time
 	CancelAtPeriodEnd     bool
 	PendingPlanSlug       string
-	CreatedAt             time.Time
-	UpdatedAt             time.Time
+	// Version is the optimistic-concurrency token (#76, migration
+	// 0017): SaveSubscription on an existing row requires a match.
+	Version   int64
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 type Invoice struct {
@@ -46,7 +50,10 @@ type Invoice struct {
 	Status         string // draft|open|paid|void|overdue|failed|refunded
 	Gateway        string
 	GatewayInvoice string
-	IdempotencyKey string
+	// GrantingPaymentID is the payment that claimed this invoice
+	// paid (#76); "" for legacy/open invoices.
+	GrantingPaymentID string
+	IdempotencyKey    string
 	DueAt          *time.Time
 	PaidAt         *time.Time
 	PeriodStart    *time.Time
@@ -83,8 +90,85 @@ type Payment struct {
 	DisputeStatus string
 	DisputeRef    string
 	DisputedAt    *time.Time
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
+	// ProcessedRefundIDs is a JSON array of gateway refund ids
+	// already booked (#76, migration 0017); only ApplyPaymentRefund
+	// appends to it, UpdatePayment never erases it.
+	ProcessedRefundIDs string
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+}
+
+// processedRefundIDs parses the JSON ledger ("" / invalid = empty).
+func processedRefundIDs(raw string) []string {
+	var out []string
+	if json.Unmarshal([]byte(raw), &out) != nil {
+		return nil
+	}
+	return out
+}
+
+func refundIDProcessed(raw, refundID string) bool {
+	if refundID == "" {
+		return false
+	}
+	for _, id := range processedRefundIDs(raw) {
+		if id == refundID {
+			return true
+		}
+	}
+	return false
+}
+
+func appendProcessedRefundID(raw, refundID string) string {
+	ids := processedRefundIDs(raw)
+	if refundID != "" && !refundIDProcessed(raw, refundID) {
+		ids = append(ids, refundID)
+	}
+	if ids == nil {
+		ids = []string{}
+	}
+	b, _ := json.Marshal(ids)
+	return string(b)
+}
+
+// invoiceTransitionAllowed gates UpdateInvoice (#76): a stale copy
+// must never move a paid/refunded invoice back to open/overdue/void,
+// nor a void invoice anywhere. Same-status metadata updates pass.
+func invoiceTransitionAllowed(from, to string) bool {
+	if from == to {
+		return true
+	}
+	switch from {
+	case "draft":
+		return to == "open" || to == "void" || to == "failed"
+	case "open", "overdue":
+		return to == "open" || to == "overdue" || to == "paid" || to == "void" || to == "failed"
+	case "failed":
+		return to == "open" || to == "void"
+	case "paid":
+		return to == "refunded"
+	}
+	return false // refunded, void, unknown: terminal
+}
+
+// paymentTransitionAllowed gates UpdatePayment (#76). failed -> paid
+// stays legal: a late gateway webhook grants after stale-pending
+// expiry. paid/partially_refunded/refunded never go back.
+func paymentTransitionAllowed(from, to string) bool {
+	if from == to {
+		return true
+	}
+	switch from {
+	case "pending":
+		return to == "paid" || to == "failed"
+	case "failed":
+		return to == "paid"
+	case "paid":
+		return to == "partially_refunded" || to == "refunded"
+	case "partially_refunded":
+		return to == "refunded"
+	}
+	return false // refunded, unknown: terminal
 }
 
 type WebhookEvent struct {
@@ -274,6 +358,12 @@ func (s *MemoryStore) SaveSubscription(v Subscription) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.phase4Init()
+	if cur, ok := s.subsByID[v.ID]; ok {
+		if v.Version != cur.Version {
+			return ErrConflict
+		}
+		v.Version = cur.Version + 1
+	}
 	s.subsByID[v.ID] = v
 	return nil
 }
@@ -346,8 +436,29 @@ func (s *MemoryStore) UpdateInvoice(v Invoice) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.phase4Init()
-	if _, ok := s.invoicesByID[v.ID]; !ok {
+	cur, ok := s.invoicesByID[v.ID]
+	if !ok {
 		return ErrNotFound
+	}
+	if !invoiceTransitionAllowed(cur.Status, v.Status) {
+		return ErrConflict
+	}
+	// Money fields are immutable once paid/refunded.
+	if (cur.Status == "paid" || cur.Status == "refunded") && v.AmountMinor != cur.AmountMinor {
+		return ErrConflict
+	}
+	// A stale copy must not erase identity/grant fields.
+	if v.Number == "" {
+		v.Number = cur.Number
+	}
+	if v.IdempotencyKey == "" {
+		v.IdempotencyKey = cur.IdempotencyKey
+	}
+	if v.GrantingPaymentID == "" {
+		v.GrantingPaymentID = cur.GrantingPaymentID
+	}
+	if v.PaidAt == nil {
+		v.PaidAt = cur.PaidAt
 	}
 	s.invoicesByID[v.ID] = v
 	return nil
@@ -355,7 +466,9 @@ func (s *MemoryStore) UpdateInvoice(v Invoice) error {
 
 // ClaimInvoicePaid atomically transitions open/overdue -> paid (#65):
 // exactly one concurrent caller wins and may grant the subscription.
-func (s *MemoryStore) ClaimInvoicePaid(id, gateway string, now time.Time) (Invoice, bool, error) {
+// The granting payment is recorded (#76) so a concurrent duplicate
+// delivery of that same payment is not mistaken for a double charge.
+func (s *MemoryStore) ClaimInvoicePaid(id, gateway, paymentID string, now time.Time) (Invoice, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.phase4Init()
@@ -369,6 +482,7 @@ func (s *MemoryStore) ClaimInvoicePaid(id, gateway string, now time.Time) (Invoi
 	v.Status = "paid"
 	v.PaidAt = &now
 	v.Gateway = gateway
+	v.GrantingPaymentID = paymentID
 	v.UpdatedAt = now
 	s.invoicesByID[id] = v
 	return v, true, nil
@@ -467,11 +581,94 @@ func (s *MemoryStore) UpdatePayment(v Payment) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.phase4Init()
-	if _, ok := s.paymentsByID[v.ID]; !ok {
+	cur, ok := s.paymentsByID[v.ID]
+	if !ok {
 		return ErrNotFound
 	}
+	if !paymentTransitionAllowed(cur.Status, v.Status) {
+		return ErrConflict
+	}
+	// Refund booking is monotonic: a stale copy must not un-book it.
+	if v.RefundAmountMinor < cur.RefundAmountMinor {
+		return ErrConflict
+	}
+	// Captured references/statuses are never erased by a stale copy.
+	if v.GatewayTxnID == "" {
+		v.GatewayTxnID = cur.GatewayTxnID
+	}
+	if v.GatewayPaymentRef == "" {
+		v.GatewayPaymentRef = cur.GatewayPaymentRef
+	}
+	if v.RefundStatus == "" {
+		v.RefundStatus = cur.RefundStatus
+	}
+	if v.RefundGatewayRef == "" {
+		v.RefundGatewayRef = cur.RefundGatewayRef
+	}
+	if v.DisputeStatus == "" {
+		v.DisputeStatus = cur.DisputeStatus
+	}
+	if v.DisputeRef == "" {
+		v.DisputeRef = cur.DisputeRef
+	}
+	if v.RefundedAt == nil {
+		v.RefundedAt = cur.RefundedAt
+	}
+	if v.DisputedAt == nil {
+		v.DisputedAt = cur.DisputedAt
+	}
+	v.ProcessedRefundIDs = cur.ProcessedRefundIDs
 	s.paymentsByID[v.ID] = v
 	return nil
+}
+
+// ApplyPaymentRefund: see Store interface. The whole booking happens
+// under the store lock, so concurrent partial refunds serialize and
+// a replayed refund id books exactly once.
+func (s *MemoryStore) ApplyPaymentRefund(v Payment, delta int64, refundID, note string, now time.Time) (Payment, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.phase4Init()
+	cur, ok := s.paymentsByID[v.ID]
+	if !ok {
+		return Payment{}, 0, ErrNotFound
+	}
+	if refundIDProcessed(cur.ProcessedRefundIDs, refundID) {
+		return cur, 0, nil // replay: already booked
+	}
+	if delta <= 0 || (cur.Status != "paid" && cur.Status != "partially_refunded") {
+		return cur, 0, ErrConflict
+	}
+	applied := delta
+	if remainder := cur.AmountMinor - cur.RefundAmountMinor; applied > remainder {
+		applied = remainder
+	}
+	if applied <= 0 {
+		return cur, 0, ErrConflict
+	}
+	cur.RefundAmountMinor += applied
+	if cur.RefundAmountMinor >= cur.AmountMinor {
+		cur.Status = "refunded"
+	} else {
+		cur.Status = "partially_refunded"
+	}
+	if v.RefundStatus != "" {
+		cur.RefundStatus = v.RefundStatus
+	}
+	if v.RefundGatewayRef != "" {
+		cur.RefundGatewayRef = v.RefundGatewayRef
+	}
+	if v.RawPayload != "" {
+		cur.RawPayload = v.RawPayload
+	}
+	if note != "" {
+		cur.Reference = note
+	}
+	cur.RefundedAt = &now
+	cur.ProcessedRefundIDs = appendProcessedRefundID(cur.ProcessedRefundIDs, refundID)
+	cur.UpdatedAt = now
+	s.paymentsByID[cur.ID] = cur
+	return cur, applied, nil
 }
 
 func (s *MemoryStore) RecordWebhookEvent(v WebhookEvent) (bool, error) {

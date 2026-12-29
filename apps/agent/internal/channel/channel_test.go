@@ -136,7 +136,7 @@ func newFakeDaemon(t *testing.T) (*fakeDaemon, *docker.Client) {
 			f.mu.Lock()
 			health := f.health
 			f.mu.Unlock()
-			io.WriteString(w, `{"Id":"id-`+name+`","State":{"Status":"`+status+`","Running":`+
+			io.WriteString(w, `{"Id":"id-`+name+`","Name":"/`+name+`","Config":{"Image":"fake:latest","Labels":{}},"State":{"Status":"`+status+`","Running":`+
 				map[bool]string{true: "true", false: "false"}[running]+
 				`,"Health":{"Status":"`+health+`"}},"NetworkSettings":{"Networks":{"oz-net":{"IPAddress":"172.20.0.2"}}}}`)
 		case "logs":
@@ -449,10 +449,17 @@ func TestRunRedialsHalfOpenConnection(t *testing.T) {
 	defer srv.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
+	runDone := make(chan struct{})
 	go func() {
+		defer close(runDone)
 		_ = Run(ctx, Config{PanelURL: srv.URL, AgentToken: "tok", DockerSocket: "/nonexistent.sock"},
 			slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	// Wait for Run to fully exit before restoring the timer vars
+	// (deferred restore raced the heartbeat goroutine, #78).
+	defer func() {
+		cancel()
+		<-runDone
 	}()
 	deadline := time.Now().Add(7 * time.Second)
 	for time.Now().Before(deadline) {

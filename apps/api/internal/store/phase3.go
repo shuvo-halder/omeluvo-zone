@@ -3,7 +3,25 @@ package store
 import (
 	"sort"
 	"time"
+	"unicode/utf8"
 )
+
+// MaxCronOutputBytes caps stored cron output (last_output and run
+// history) so a chatty command cannot bloat the DB (audit #79).
+const MaxCronOutputBytes = 64 << 10
+
+// TruncateCronOutput caps output at MaxCronOutputBytes, keeping the
+// head and marking the cut. Exported for the httpapi layer.
+func TruncateCronOutput(output string) string {
+	if len(output) <= MaxCronOutputBytes {
+		return output
+	}
+	cut := output[:MaxCronOutputBytes]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut + "\n[omeluvo] output truncated"
+}
 
 // Phase 3 types: backups, metrics, alerts, cron.
 
@@ -32,7 +50,11 @@ type BackupSchedule struct {
 	Active    bool
 	LastRunAt *time.Time
 	NextRunAt *time.Time
-	CreatedAt time.Time
+	// RunningSince is the scheduler claim marker (audit #79): set
+	// atomically with the next_run_at advance, cleared on finish.
+	// A stale value means the claiming process died mid-run.
+	RunningSince *time.Time
+	CreatedAt    time.Time
 }
 
 type StorageSettings struct {
@@ -88,7 +110,9 @@ type CronJob struct {
 	NextRunAt  *time.Time
 	LastStatus string
 	LastOutput string
-	CreatedAt  time.Time
+	// RunningSince: scheduler claim marker, see BackupSchedule.
+	RunningSince *time.Time
+	CreatedAt    time.Time
 }
 
 type CronRun struct {
@@ -348,6 +372,7 @@ func (s *MemoryStore) UpdateCronJob(v CronJob) error {
 	if _, ok := s.cronByID[v.ID]; !ok {
 		return ErrNotFound
 	}
+	v.LastOutput = TruncateCronOutput(v.LastOutput)
 	s.cronByID[v.ID] = v
 	return nil
 }
@@ -364,11 +389,13 @@ func (s *MemoryStore) DeleteCronJob(id, ownerID string) error {
 func (s *MemoryStore) AddCronRun(r CronRun) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	r.Output = TruncateCronOutput(r.Output)
 	s.cronRuns = append(s.cronRuns, r)
 }
 func (s *MemoryStore) UpdateCronRun(r CronRun) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	r.Output = TruncateCronOutput(r.Output)
 	for i := range s.cronRuns {
 		if s.cronRuns[i].ID == r.ID {
 			s.cronRuns[i] = r
@@ -389,4 +416,158 @@ func (s *MemoryStore) ListCronRuns(jobID string, limit int) []CronRun {
 		out = out[:limit]
 	}
 	return out
+}
+
+// --- scheduler claims, caps, retention (audit #79) -------------------------
+
+func (s *MemoryStore) CreateBackupScheduleWithinLimits(v BackupSchedule, perApp, perOwner int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.phase3Init()
+	app, owner := 0, 0
+	for _, e := range s.backupSchedByID {
+		if e.ServerID == v.ServerID {
+			app++
+		}
+		if e.OwnerID == v.OwnerID {
+			owner++
+		}
+	}
+	if (perApp > 0 && app >= perApp) || (perOwner > 0 && owner >= perOwner) {
+		return ErrPlanLimitExceeded
+	}
+	s.backupSchedByID[v.ID] = v
+	return nil
+}
+
+func (s *MemoryStore) ClaimBackupSchedule(id string, expectedNext, newNext, now, staleBefore time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.phase3Init()
+	v, ok := s.backupSchedByID[id]
+	if !ok || !v.Active || v.NextRunAt == nil || !v.NextRunAt.Equal(expectedNext) ||
+		(v.RunningSince != nil && !v.RunningSince.Before(staleBefore)) {
+		return false
+	}
+	v.NextRunAt = &newNext
+	v.LastRunAt = &now
+	v.RunningSince = &now
+	s.backupSchedByID[id] = v
+	return true
+}
+
+func (s *MemoryStore) FinishBackupSchedule(id string, claimedAt time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.backupSchedByID[id]
+	if !ok || v.RunningSince == nil || !v.RunningSince.Equal(claimedAt) {
+		return false
+	}
+	v.RunningSince = nil
+	s.backupSchedByID[id] = v
+	return true
+}
+
+func (s *MemoryStore) DisableBackupSchedule(id string, expectedNext time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.backupSchedByID[id]
+	if !ok || !v.Active || v.NextRunAt == nil || !v.NextRunAt.Equal(expectedNext) {
+		return false
+	}
+	v.Active = false
+	v.NextRunAt = nil
+	v.RunningSince = nil
+	s.backupSchedByID[id] = v
+	return true
+}
+
+func (s *MemoryStore) CreateCronJobWithinLimits(v CronJob, perApp, perOwner int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.phase3Init()
+	app, owner := 0, 0
+	for _, e := range s.cronByID {
+		if e.ServerID == v.ServerID {
+			app++
+		}
+		if e.OwnerID == v.OwnerID {
+			owner++
+		}
+	}
+	if (perApp > 0 && app >= perApp) || (perOwner > 0 && owner >= perOwner) {
+		return ErrPlanLimitExceeded
+	}
+	v.LastOutput = TruncateCronOutput(v.LastOutput)
+	s.cronByID[v.ID] = v
+	return nil
+}
+
+func (s *MemoryStore) ClaimCronJob(id string, expectedNext, newNext, now, staleBefore time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.phase3Init()
+	v, ok := s.cronByID[id]
+	if !ok || !v.Active || v.NextRunAt == nil || !v.NextRunAt.Equal(expectedNext) ||
+		(v.RunningSince != nil && !v.RunningSince.Before(staleBefore)) {
+		return false
+	}
+	v.NextRunAt = &newNext
+	v.LastRunAt = &now
+	v.RunningSince = &now
+	s.cronByID[id] = v
+	return true
+}
+
+func (s *MemoryStore) FinishCronJob(id string, claimedAt time.Time, status, output string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.cronByID[id]
+	if !ok || v.RunningSince == nil || !v.RunningSince.Equal(claimedAt) {
+		return false
+	}
+	v.LastStatus = status
+	v.LastOutput = TruncateCronOutput(output)
+	v.RunningSince = nil
+	s.cronByID[id] = v
+	return true
+}
+
+func (s *MemoryStore) DisableCronJob(id string, expectedNext time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.cronByID[id]
+	if !ok || !v.Active || v.NextRunAt == nil || !v.NextRunAt.Equal(expectedNext) {
+		return false
+	}
+	v.Active = false
+	v.NextRunAt = nil
+	v.RunningSince = nil
+	s.cronByID[id] = v
+	return true
+}
+
+func (s *MemoryStore) PruneAlerts(before time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.alerts[:0]
+	for _, a := range s.alerts {
+		if !a.CreatedAt.Before(before) {
+			kept = append(kept, a)
+		}
+	}
+	s.alerts = kept
+}
+
+func (s *MemoryStore) PruneCronRuns(before time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.cronRuns[:0]
+	for _, r := range s.cronRuns {
+		// Never prune a run still marked running (its finish updates it).
+		if r.FinishedAt == nil || !r.StartedAt.Before(before) {
+			kept = append(kept, r)
+		}
+	}
+	s.cronRuns = kept
 }

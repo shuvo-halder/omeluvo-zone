@@ -15,12 +15,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 
+	"github.com/omeluvo-zone/agent/internal/client"
 	"github.com/omeluvo-zone/agent/internal/docker"
 	"github.com/omeluvo-zone/agent/internal/hosttools"
 	"github.com/omeluvo-zone/agent/internal/sysinfo"
@@ -140,6 +142,20 @@ type Manager struct {
 	logStops      map[string]context.CancelFunc
 	terminals     map[string]*termSession
 	hostTerminals map[string]*hostTermSession
+
+	// Bounded command execution (#78): at most maxConcurrentCommands
+	// handlers run at once (excess panel commands are rejected busy
+	// instead of spawning unbounded goroutines), and mutating
+	// actions for one app serialize on a per-server lock so e.g. a
+	// cron exec, a restart and a backup restore cannot interleave.
+	cmdSem      chan struct{}
+	serverLocks map[string]*sync.Mutex
+	locksMu     sync.Mutex
+	// termStartMu serializes terminal session creation so the
+	// session caps are checked and reserved atomically.
+	termStartMu sync.Mutex
+	// hostMu guards lazy hostTools init (was a data race).
+	hostMu        sync.Mutex
 	backupDirPath string           // test override; env OZ_BACKUP_DIR otherwise
 	hostTools     *hosttools.Tools // audit #12; lazy default, test override
 	// Audit #13 readiness/deploy test overrides (zero = defaults).
@@ -164,6 +180,10 @@ func NewManager(d *docker.Client, logger *slog.Logger, emit func(Message)) *Mana
 		portFree:      hostPortFree,
 		http:          &http.Client{Timeout: 10 * time.Second},
 		logStops:      map[string]context.CancelFunc{},
+		terminals:     map[string]*termSession{},
+		hostTerminals: map[string]*hostTermSession{},
+		cmdSem:        make(chan struct{}, maxConcurrentCommands),
+		serverLocks:   map[string]*sync.Mutex{},
 	}
 }
 
@@ -233,37 +253,132 @@ func mainService(spec ServerSpec) ServiceSpec {
 }
 
 // orderedServices sorts dependencies before dependents (stable, small n).
+// Index-based (#78): the old name-keyed done map looped forever on
+// duplicate service names. validateSpec rejects duplicates, and this
+// stays terminating even if called with them.
 func orderedServices(svcs []ServiceSpec) []ServiceSpec {
-	done := map[string]bool{}
+	done := make([]bool, len(svcs))
+	doneName := func(name string) bool {
+		for i, svc := range svcs {
+			if done[i] && svc.Name == name {
+				return true
+			}
+		}
+		return false
+	}
 	out := make([]ServiceSpec, 0, len(svcs))
 	for len(out) < len(svcs) {
 		progressed := false
-		for _, svc := range svcs {
-			if done[svc.Name] {
+		for i, svc := range svcs {
+			if done[i] {
 				continue
 			}
 			ready := true
 			for _, dep := range svc.DependsOn {
-				if !done[dep] {
+				if !doneName(dep) {
 					ready = false
 				}
 			}
 			if ready {
 				out = append(out, svc)
-				done[svc.Name] = true
+				done[i] = true
 				progressed = true
 			}
 		}
 		if !progressed { // cycle/missing dep: append the rest as-is
-			for _, svc := range svcs {
-				if !done[svc.Name] {
+			for i, svc := range svcs {
+				if !done[i] {
 					out = append(out, svc)
-					done[svc.Name] = true
+					done[i] = true
 				}
 			}
 		}
 	}
 	return out
+}
+
+var (
+	serviceNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	volumeNameRe  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
+)
+
+// validateSpec rejects malformed stacks before any Docker call
+// (#78): duplicate service names (previously a hang), bad
+// service/volume names, bind-option injection via mounts, dangling
+// dependencies, multiple mains, out-of-range ports.
+func validateSpec(spec ServerSpec) error {
+	if spec.ID == "" {
+		return fmt.Errorf("app id missing in spec")
+	}
+	if spec.Port < 0 || spec.Port > 65535 {
+		return fmt.Errorf("invalid host port %d", spec.Port)
+	}
+	svcs := services(spec)
+	if len(svcs) == 0 || len(svcs) > 32 {
+		return fmt.Errorf("invalid service count %d", len(svcs))
+	}
+	names := map[string]bool{}
+	mains := 0
+	for _, svc := range svcs {
+		if !serviceNameRe.MatchString(svc.Name) {
+			return fmt.Errorf("invalid service name %q", svc.Name)
+		}
+		if names[svc.Name] {
+			return fmt.Errorf("duplicate service name %q in stack", svc.Name)
+		}
+		names[svc.Name] = true
+		if svc.Main {
+			mains++
+		}
+		if svc.Image == "" || strings.ContainsAny(svc.Image, " \t\r\n\x00") {
+			return fmt.Errorf("service %s has invalid image %q", svc.Name, svc.Image)
+		}
+		if svc.ContainerPort < 0 || svc.ContainerPort > 65535 {
+			return fmt.Errorf("service %s has invalid container port %d", svc.Name, svc.ContainerPort)
+		}
+		if len(svc.Volumes) > 16 {
+			return fmt.Errorf("service %s has too many volumes", svc.Name)
+		}
+		volNames := map[string]bool{}
+		for _, v := range svc.Volumes {
+			if !volumeNameRe.MatchString(v.Name) {
+				return fmt.Errorf("service %s has invalid volume name %q", svc.Name, v.Name)
+			}
+			if volNames[v.Name] {
+				return fmt.Errorf("service %s has duplicate volume %q", svc.Name, v.Name)
+			}
+			volNames[v.Name] = true
+			if err := docker.ValidateBind(docker.VolumeBind{
+				Volume: serviceVolume(spec.ID, v.Name), Mount: v.Mount,
+			}); err != nil {
+				return fmt.Errorf("service %s: %w", svc.Name, err)
+			}
+		}
+	}
+	if mains > 1 {
+		return fmt.Errorf("stack has %d main services", mains)
+	}
+	for _, svc := range svcs {
+		for _, dep := range svc.DependsOn {
+			if dep == svc.Name || !names[dep] {
+				return fmt.Errorf("service %s depends on unknown service %q", svc.Name, dep)
+			}
+		}
+	}
+	return nil
+}
+
+// ownedInspect inspects a deterministic container name and verifies
+// it belongs to this app (#78) before the agent acts on it.
+func (m *Manager) ownedInspect(ctx context.Context, spec ServerSpec, name string) (docker.ContainerInfo, error) {
+	info, err := m.docker.InspectFull(ctx, name)
+	if err != nil {
+		return info, err
+	}
+	if !docker.OwnedBy(info, docker.Spec{ServerID: spec.ID}, name) {
+		return info, fmt.Errorf("container %s is not owned by app %s", name, spec.ID)
+	}
+	return info, nil
 }
 
 // dockerSpec builds the Engine spec for one service. Resource limits apply
@@ -276,9 +391,15 @@ func (m *Manager) dockerSpec(spec ServerSpec, svc ServiceSpec) docker.Spec {
 		})
 	}
 	memoryMB := spec.MemoryMB
+	if memoryMB <= 0 {
+		memoryMB = 512 // floor: 0 must not mean unlimited (#78)
+	}
 	cpuLimit := spec.CPULimit
+	if cpuLimit <= 0 {
+		cpuLimit = 100
+	}
 	if !svc.Main {
-		memoryMB = spec.MemoryMB / 2
+		memoryMB = memoryMB / 2
 		if memoryMB < 256 {
 			memoryMB = 256
 		}
@@ -302,6 +423,9 @@ func (m *Manager) dockerSpec(spec ServerSpec, svc ServiceSpec) docker.Spec {
 
 // createStack (re)creates all containers, keeping volumes. Returns main ID.
 func (m *Manager) createStack(ctx context.Context, spec ServerSpec) (string, error) {
+	if err := validateSpec(spec); err != nil {
+		return "", err
+	}
 	if err := m.docker.EnsureNetwork(ctx, proxyNetwork); err != nil {
 		return "", fmt.Errorf("proxy network: %w", err)
 	}
@@ -362,11 +486,12 @@ func (m *Manager) createStack(ctx context.Context, spec ServerSpec) (string, err
 // stackStatus aggregates container states into one app status.
 func (m *Manager) stackStatus(ctx context.Context, spec ServerSpec) (string, string) {
 	main := mainService(spec)
-	mainID, mainState, mainErr := m.docker.Inspect(ctx, serviceContainer(spec.ID, main.Name))
+	mainInfo, mainErr := m.ownedInspect(ctx, spec, serviceContainer(spec.ID, main.Name))
+	mainID, mainState := mainInfo.ID, mainInfo.Status
 	if mainErr != nil {
 		// Phase 1 single-container naming fallback.
-		if id, state, err := m.docker.Inspect(ctx, docker.ContainerName(spec.ID)); err == nil {
-			return mapDockerStatus(state), id
+		if info, err := m.ownedInspect(ctx, spec, docker.ContainerName(spec.ID)); err == nil {
+			return mapDockerStatus(info.Status), info.ID
 		}
 		return "offline", ""
 	}
@@ -382,7 +507,7 @@ func (m *Manager) stackStatus(ctx context.Context, spec ServerSpec) (string, str
 		if svc.Main {
 			continue
 		}
-		if _, state, err := m.docker.Inspect(ctx, serviceContainer(spec.ID, svc.Name)); err == nil && state == "running" {
+		if info, err := m.ownedInspect(ctx, spec, serviceContainer(spec.ID, svc.Name)); err == nil && info.Status == "running" {
 			return "error", mainID
 		}
 	}
@@ -391,21 +516,140 @@ func (m *Manager) stackStatus(ctx context.Context, spec ServerSpec) (string, str
 
 func (m *Manager) mainContainerID(ctx context.Context, spec ServerSpec) (string, error) {
 	main := mainService(spec)
-	if id, _, err := m.docker.Inspect(ctx, serviceContainer(spec.ID, main.Name)); err == nil {
-		return id, nil
+	if info, err := m.ownedInspect(ctx, spec, serviceContainer(spec.ID, main.Name)); err == nil {
+		return info.ID, nil
 	}
 	if spec.ContainerID != "" {
-		if id, _, err := m.docker.Inspect(ctx, spec.ContainerID); err == nil {
-			return id, nil
+		// Panel-supplied ID fallback (#78): only use it when the
+		// container is provably this app's (label match, or the
+		// deterministic oz- name) — never exec/terminal into an
+		// arbitrary container ID from a stale/forged spec.
+		if info, err := m.docker.InspectFull(ctx, spec.ContainerID); err == nil {
+			owned := info.Labels["omeluvo.zone/server-id"] == spec.ID ||
+				info.Name == serviceContainer(spec.ID, main.Name) ||
+				info.Name == docker.ContainerName(spec.ID)
+			if owned {
+				return info.ID, nil
+			}
+			return "", fmt.Errorf("container_id %s does not belong to app %s", spec.ContainerID, spec.ID)
 		}
 	}
-	id, _, err := m.docker.Inspect(ctx, docker.ContainerName(spec.ID))
-	return id, err
+	info, err := m.ownedInspect(ctx, spec, docker.ContainerName(spec.ID))
+	return info.ID, err
+}
+
+const maxConcurrentCommands = 16
+
+// sessionActions are exempt from the command semaphore: they are
+// bounded by the terminal session caps and must stay responsive
+// (keystrokes) even when long ops saturate the semaphore.
+func isSessionAction(action string) bool {
+	switch action {
+	case "terminal_input", "terminal_resize", "terminal_close",
+		"host_terminal_input", "host_terminal_resize", "host_terminal_close",
+		"console_input":
+		return true
+	}
+	return false
+}
+
+// mutatingLockKey returns the serialization key for actions that
+// mutate one app/host, or "" for read-only/session actions.
+func mutatingLockKey(cmd Command) string {
+	switch cmd.Action {
+	case "create", "start", "restart", "stop", "kill", "remove",
+		"file_op", "backup_create", "backup_restore", "backup_delete",
+		"git_deploy", "exec_command":
+		return "server:" + cmd.Server.ID
+	case "host_exec", "host_firewall_add", "host_firewall_remove",
+		"host_ssh_key_add", "host_ssh_key_remove":
+		return "host"
+	case "proxy_sync":
+		return "proxy"
+	}
+	return ""
+}
+
+func (m *Manager) serverLock(key string) *sync.Mutex {
+	m.locksMu.Lock()
+	defer m.locksMu.Unlock()
+	if m.serverLocks == nil {
+		m.serverLocks = map[string]*sync.Mutex{}
+	}
+	l, ok := m.serverLocks[key]
+	if !ok {
+		l = &sync.Mutex{}
+		m.serverLocks[key] = l
+	}
+	return l
+}
+
+var errAgentBusy = errors.New("agent busy: too many concurrent commands, retry shortly")
+
+// dispatch runs cmd bounded by the command semaphore (#78). Excess
+// commands fail fast with a command_result instead of queueing
+// unbounded goroutines behind long backups/deploys.
+func (m *Manager) dispatch(ctx context.Context, cmd Command) {
+	if isSessionAction(cmd.Action) {
+		go m.Handle(ctx, cmd)
+		return
+	}
+	if m.cmdSem == nil { // Manager built without NewManager (tests)
+		go m.Handle(ctx, cmd)
+		return
+	}
+	select {
+	case m.cmdSem <- struct{}{}:
+		go func() {
+			defer func() { <-m.cmdSem }()
+			m.Handle(ctx, cmd)
+		}()
+	default:
+		m.logger.Warn("command rejected: agent busy", "action", cmd.Action, "server", cmd.Server.ID)
+		switch cmd.Action {
+		case "create", "start", "restart", "stop", "kill", "remove":
+			m.result(cmd, "error", "", errAgentBusy)
+		case "console_attach", "stats", "proxy_sync":
+			// Periodic/idempotent: dropped, next cycle retries.
+		default:
+			m.resultData(cmd, nil, errAgentBusy)
+		}
+	}
+}
+
+// CloseSessions tears down everything bound to this panel
+// connection (#78): container/host terminal shells die, log streams
+// stop. Called when the WebSocket drops so shells never outlive
+// the connection that authorized them.
+func (m *Manager) CloseSessions() {
+	m.mu.Lock()
+	terms := m.terminals
+	m.terminals = map[string]*termSession{}
+	hostTerms := m.hostTerminals
+	m.hostTerminals = map[string]*hostTermSession{}
+	logStops := m.logStops
+	m.logStops = map[string]context.CancelFunc{}
+	m.mu.Unlock()
+	for _, sess := range terms {
+		sess.cancel()
+		sess.conn.Close()
+	}
+	for _, hs := range hostTerms {
+		hs.sess.Close()
+	}
+	for _, cancel := range logStops {
+		cancel()
+	}
 }
 
 // Handle executes one panel command (long ops run in the caller's goroutine;
 // the channel dispatches each command on its own goroutine).
 func (m *Manager) Handle(ctx context.Context, cmd Command) {
+	if key := mutatingLockKey(cmd); key != "" {
+		lock := m.serverLock(key)
+		lock.Lock()
+		defer lock.Unlock()
+	}
 	spec := cmd.Server
 	switch cmd.Action {
 	case "create":
@@ -454,8 +698,8 @@ func (m *Manager) Handle(ctx context.Context, cmd Command) {
 		svcs := orderedServices(services(spec))
 		for i := len(svcs) - 1; i >= 0; i-- {
 			name := serviceContainer(spec.ID, svcs[i].Name)
-			if id, _, err := m.docker.Inspect(ctx, name); err == nil {
-				if err := m.docker.Remove(ctx, id, false); err != nil && firstErr == nil {
+			if info, err := m.ownedInspect(ctx, spec, name); err == nil {
+				if err := m.docker.Remove(ctx, info.ID, false); err != nil && firstErr == nil {
 					firstErr = err
 				}
 			}
@@ -464,8 +708,8 @@ func (m *Manager) Handle(ctx context.Context, cmd Command) {
 			}
 		}
 		// Phase 1 leftovers.
-		if id, _, err := m.docker.Inspect(ctx, docker.ContainerName(spec.ID)); err == nil {
-			_ = m.docker.Remove(ctx, id, false)
+		if info, err := m.ownedInspect(ctx, spec, docker.ContainerName(spec.ID)); err == nil {
+			_ = m.docker.Remove(ctx, info.ID, false)
 		}
 		_ = m.docker.RemoveVolumeByServer(ctx, spec.ID)
 		_ = m.docker.RemoveNetwork(ctx, appNetwork(spec.ID))
@@ -524,7 +768,7 @@ func (m *Manager) Handle(ctx context.Context, cmd Command) {
 	case "host_exec":
 		m.handleHostExec(ctx, cmd)
 	case "host_terminal_start":
-		m.handleHostTerminalStart(cmd)
+		m.handleHostTerminalStart(ctx, cmd)
 	case "host_terminal_input":
 		m.handleHostTerminalInput(cmd)
 	case "host_terminal_resize":
@@ -559,7 +803,8 @@ func (m *Manager) powerStack(ctx context.Context, spec ServerSpec, action string
 	anyFound := false
 	missing := ""
 	for _, svc := range svcs {
-		id, _, err := m.docker.Inspect(ctx, serviceContainer(spec.ID, svc.Name))
+		info, err := m.ownedInspect(ctx, spec, serviceContainer(spec.ID, svc.Name))
+		id := info.ID
 		if err != nil {
 			if missing == "" {
 				missing = svc.Name
@@ -766,6 +1011,11 @@ func nextBackoff(current, session time.Duration) time.Duration {
 // Run connects to the panel and serves commands until ctx ends, reconnecting
 // with exponential backoff + jitter. A 401 is fatal (dead credential).
 func Run(ctx context.Context, cfg Config, logger *slog.Logger) error {
+	// Refuse cleartext panel channels (#78): ws:// to a non-loopback
+	// host would expose the agent token and every command/secret.
+	if err := client.ValidatePanelURL(cfg.PanelURL); err != nil {
+		return err
+	}
 	backoff := time.Second
 	for {
 		started := time.Now()
@@ -829,7 +1079,12 @@ func serveOnce(ctx context.Context, cfg Config, logger *slog.Logger) error {
 		_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		return ws.WriteMessage(websocket.PongMessage, []byte(appData))
 	})
+	// Connection-scoped context (#78): commands and sessions die
+	// with this WebSocket instead of outliving it on a dead emit.
+	connCtx, cancelConn := context.WithCancel(ctx)
+	defer cancelConn()
 	manager := NewManager(docker.New(cfg.DockerSocket), logger, emit)
+	defer manager.CloseSessions()
 	if err := docker.New(cfg.DockerSocket).Ping(ctx); err != nil {
 		logger.Warn("docker daemon not reachable yet; server commands will fail until it is up",
 			"socket", cfg.DockerSocket, "error", err)
@@ -869,7 +1124,7 @@ func serveOnce(ctx context.Context, cfg Config, logger *slog.Logger) error {
 				metrics := sysinfo.SampleMetrics()
 				emit(Message{Type: "heartbeat", AgentVersion: cfg.AgentVersion, OS: info.OS, Arch: info.Arch,
 					Hostname: info.Hostname, Capacity: info.Capacity,
-					Metrics: &metrics, AppMetrics: manager.AppMetrics(ctx)})
+					Metrics: &metrics, AppMetrics: manager.AppMetrics(connCtx)})
 			}
 		}
 	}()
@@ -888,6 +1143,6 @@ func serveOnce(ctx context.Context, cfg Config, logger *slog.Logger) error {
 		if cmd.Type != "command" {
 			continue
 		}
-		go manager.Handle(ctx, cmd)
+		manager.dispatch(connCtx, cmd)
 	}
 }

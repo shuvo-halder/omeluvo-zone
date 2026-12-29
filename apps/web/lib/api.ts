@@ -1806,18 +1806,45 @@ export function twoFactorStatus(): Promise<TwoFactorStatus> {
   return apiFetch("/api/v1/auth/2fa");
 }
 
-export function twoFactorEnroll(): Promise<{ secret: string; otpauth_url: string }> {
-  return apiFetch("/api/v1/auth/2fa/enroll", { method: "POST", body: {} });
+/** Step-up re-authentication (audit #77): current password, plus a
+ * TOTP/recovery code when 2FA is enabled. Backend replies
+ * 403 step_up_required / email_not_verified. */
+export interface StepUpInput {
+  password: string;
+  code: string;
+}
+
+function stepUpBody(stepUp?: StepUpInput): {
+  current_password: string;
+  totp_code: string;
+  recovery_code: string;
+} {
+  const code = stepUp?.code.trim() ?? "";
+  const isTotp = /^\d{6}$/.test(code);
+  return {
+    current_password: stepUp?.password ?? "",
+    totp_code: isTotp ? code : "",
+    recovery_code: code && !isTotp ? code : "",
+  };
+}
+
+export function twoFactorEnroll(
+  stepUp: StepUpInput,
+): Promise<{ secret: string; otpauth_url: string }> {
+  return apiFetch("/api/v1/auth/2fa/enroll", {
+    method: "POST",
+    body: stepUpBody(stepUp),
+  });
 }
 
 export function twoFactorVerify(code: string): Promise<{ enabled: boolean; recovery_codes: string[] }> {
   return apiFetch("/api/v1/auth/2fa/verify", { method: "POST", body: { code } });
 }
 
-export function twoFactorDisable(password: string, code: string): Promise<{ enabled: boolean }> {
+export function twoFactorDisable(stepUp: StepUpInput): Promise<{ enabled: boolean }> {
   return apiFetch("/api/v1/auth/2fa/disable", {
     method: "POST",
-    body: { password, code },
+    body: stepUpBody(stepUp),
   });
 }
 
@@ -1920,10 +1947,11 @@ export function inviteTeamMember(
   email: string,
   role: Exclude<TeamRole, "owner">,
   ownerId?: string,
+  stepUp?: StepUpInput, // required by backend when role is "admin"
 ): Promise<{ invite: TeamInvite }> {
   return apiFetch("/api/v1/team/invites", {
     method: "POST",
-    body: { email, role, owner_id: ownerId ?? "" },
+    body: { email, role, owner_id: ownerId ?? "", ...stepUpBody(stepUp) },
   });
 }
 
@@ -2117,12 +2145,18 @@ export function listApiKeys(): Promise<{ api_keys: ApiKeyInfo[] }> {
   return apiFetch("/api/v1/api-keys");
 }
 
-export function createApiKey(input: {
-  name: string;
-  scopes: "read" | "write";
-  expires_in?: string;
-}): Promise<{ api_key: ApiKeyInfo }> {
-  return apiFetch("/api/v1/api-keys", { method: "POST", body: input });
+export function createApiKey(
+  input: {
+    name: string;
+    scopes: "read" | "write";
+    expires_in?: string;
+  },
+  stepUp: StepUpInput,
+): Promise<{ api_key: ApiKeyInfo }> {
+  return apiFetch("/api/v1/api-keys", {
+    method: "POST",
+    body: { ...input, ...stepUpBody(stepUp) },
+  });
 }
 
 export function revokeApiKey(id: string): Promise<{ ok: boolean }> {

@@ -45,8 +45,9 @@ function ResetPasswordInner() {
       {done ? (
         <>
           <div className="alert" role="status">
-            Your password has been updated and every session has been
-            signed out. Log in with your new password.
+            Your password has been updated, every session has been
+            signed out, and all API keys have been revoked. Log in with
+            your new password.
           </div>
           <p className="auth-switch">
             <Link href="/login">Go to log in</Link>
@@ -66,7 +67,8 @@ function ResetPasswordInner() {
         <>
           <p className="muted">
             At least 10 characters with letters and numbers. Resetting
-            signs out every session on your account.
+            signs out every session on your account and revokes all
+            your API keys.
           </p>
           {error ? (
             <div className="alert alert-error" role="alert">

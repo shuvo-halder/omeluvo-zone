@@ -172,3 +172,37 @@ func TestStatusTickRecordsAndPrunes(t *testing.T) {
 		t.Fatalf("interval guard: %d checks", got)
 	}
 }
+
+// Audit #79: the public status body is cached 30s single-flight —
+// a second request inside the TTL serves the identical body even
+// after the underlying data changes; after expiry it recomputes.
+func TestPublicStatusCacheSingleFlight(t *testing.T) {
+	srv, st, h := statusTestServer(t)
+	now := time.Now().UTC()
+	_ = st.RecordStatusCheck(store.StatusCheck{
+		ID: auth.NewID(), CheckedAt: now, APIOK: true, DBOK: true,
+		NodesTotal: 1, AgentOnlineCount: 1,
+	})
+	_, first := doJSON(t, h, "GET", "/api/v1/status", "", nil)
+	if first["status"] != "operational" {
+		t.Fatalf("first status: %v", first)
+	}
+	// New incident would degrade the live computation...
+	_ = st.CreateAnnouncement(store.Announcement{
+		ID: auth.NewID(), Title: "Outage", Body: "x", Kind: "incident",
+		Status: "investigating", Active: true, CreatedAt: now, UpdatedAt: now,
+	})
+	_, second := doJSON(t, h, "GET", "/api/v1/status", "", nil)
+	if second["status"] != "operational" || second["checked_at"] != first["checked_at"] {
+		t.Fatalf("cached response not served: %v vs %v", second["status"], first["status"])
+	}
+	// ...until the cache expires.
+	cache := srv.statusCache()
+	cache.mu.Lock()
+	cache.at = time.Now().Add(-statusCacheTTL - time.Second)
+	cache.mu.Unlock()
+	_, third := doJSON(t, h, "GET", "/api/v1/status", "", nil)
+	if third["status"] != "degraded" {
+		t.Fatalf("after cache expiry: %v, want degraded", third["status"])
+	}
+}

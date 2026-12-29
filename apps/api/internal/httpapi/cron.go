@@ -90,10 +90,7 @@ func parseCron(expr string) (cronExpr, error) {
 	return c, nil
 }
 
-func (c cronExpr) matches(t time.Time) bool {
-	if !c.minute[t.Minute()] || !c.hour[t.Hour()] || !c.month[int(t.Month())] {
-		return false
-	}
+func (c cronExpr) dayMatches(t time.Time) bool {
 	domOK := c.dom[t.Day()]
 	dowOK := c.dow[int(t.Weekday())]
 	if c.domRestricted && c.dowRestricted {
@@ -102,22 +99,39 @@ func (c cronExpr) matches(t time.Time) bool {
 	return domOK && dowOK
 }
 
-// nextCron returns the first fire time strictly after `from` (UTC, minute
-// granularity), searching up to ~1 year.
+func (c cronExpr) matches(t time.Time) bool {
+	return c.minute[t.Minute()] && c.hour[t.Hour()] &&
+		c.month[int(t.Month())] && c.dayMatches(t)
+}
+
+// nextCron returns the first fire time strictly after `from` (UTC,
+// minute granularity). The search spans 8+ years so leap-day
+// schedules (Feb 29, worst-case gap 2096->2104 across a non-leap
+// century year) always resolve instead of erroring and refiring
+// every tick (audit #79). Month/day/hour skipping keeps the scan
+// fast even for expressions that never fire (e.g. Feb 30).
 func nextCron(expr string, from time.Time) (time.Time, error) {
 	c, err := parseCron(expr)
 	if err != nil {
 		return time.Time{}, err
 	}
 	t := from.UTC().Truncate(time.Minute).Add(time.Minute)
-	limit := t.Add(366 * 24 * time.Hour)
+	limit := t.AddDate(8, 0, 2)
 	for t.Before(limit) {
-		if c.matches(t) {
+		switch {
+		case !c.month[int(t.Month())]:
+			t = time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, time.UTC)
+		case !c.dayMatches(t):
+			t = time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, time.UTC)
+		case !c.hour[t.Hour()]:
+			t = t.Truncate(time.Hour).Add(time.Hour)
+		case c.minute[t.Minute()]:
 			return t, nil
+		default:
+			t = t.Add(time.Minute)
 		}
-		t = t.Add(time.Minute)
 	}
-	return time.Time{}, fmt.Errorf("cron %q never fires within a year", expr)
+	return time.Time{}, fmt.Errorf("cron %q never fires (check day/month combination)", expr)
 }
 
 func validCron(expr string) error {

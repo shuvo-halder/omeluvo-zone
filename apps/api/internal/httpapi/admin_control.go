@@ -81,7 +81,7 @@ func (s *Server) handleAdminAppPower(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "validation_error", "action must be start, stop, restart or kill.")
 		return
 	}
-	if !s.hub.SendCommand(srv.NodeID, AgentCommand{Action: action, Server: s.specFor(srv)}) {
+	if !s.hub.SendCommand(srv.NodeID, AgentCommand{Action: action, Server: s.specForAction(srv, action)}) {
 		writeError(w, http.StatusServiceUnavailable, "node_offline", "VPS agent is not connected.")
 		return
 	}
@@ -96,7 +96,7 @@ func (s *Server) handleAdminDeleteApp(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	sent := s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "remove", Server: s.specFor(srv)})
+	sent := s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "remove", Server: s.specForAction(srv, "remove")})
 	for _, d := range s.store.ListDomainsByServer(srv.ID) {
 		_ = s.store.DeleteDomain(srv.ID, d.Hostname)
 	}
@@ -222,7 +222,14 @@ func (s *Server) handleAdminRevokeUserSessions(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusInternalServerError, "internal_error", "Could not revoke sessions.")
 		return
 	}
-	s.audit(admin.ID, "admin.user_sessions_revoked", user.Email)
+	// Audit #77: session-revoke is the incident-response lever; API
+	// keys are equally long-lived credentials and go too.
+	keys, err := s.store.RevokeAllAPIKeys(user.ID, time.Now().UTC())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Sessions revoked, but API keys could not be revoked.")
+		return
+	}
+	s.audit(admin.ID, "admin.user_sessions_revoked", fmt.Sprintf("%s api_keys_revoked=%d", user.Email, keys))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

@@ -150,6 +150,15 @@ func (s *Server) dispatchAgentUpdate(w http.ResponseWriter, r *http.Request, act
 	if version == "" {
 		version = normalizeAgentVersion(s.cfg.AgentLatestVersion)
 	}
+	if !platformAdmin && version != "" && node.AgentVersion != "" &&
+		!agentUpdateAvailable(node.AgentVersion, version) &&
+		normalizeAgentVersion(node.AgentVersion) != version {
+		// #80: owners/team admins may only move forward; rollback to an
+		// older (possibly vulnerable) agent is a platform-admin action.
+		writeError(w, http.StatusForbidden, "agent_downgrade_forbidden",
+			"Downgrading the agent is restricted to platform admins.")
+		return
+	}
 	if version != "" && !agentVersionRe.MatchString(version) {
 		writeError(w, http.StatusBadRequest, "validation_error", "version must look like v1.2.3.")
 		return

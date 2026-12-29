@@ -12,6 +12,7 @@ import {
   listWebhookDeliveries,
   listWebhooks,
   revokeApiKey,
+  twoFactorStatus,
   rotateWebhookSecret,
   testWebhook,
   updateWebhook,
@@ -19,10 +20,8 @@ import {
   type WebhookDeliveryInfo,
   type WebhookInfo,
 } from "@/lib/api";
-
-function errText(err: unknown): string {
-  return err instanceof ApiError ? err.message : "Something went wrong. Please try again.";
-}
+import { useT } from "@/lib/i18n";
+import StepUpFields, { emptyStepUp, stepUpErrText } from "@/components/StepUpFields";
 
 function CopyOnce({ label, value, onDone }: { label: string; value: string; onDone: () => void }) {
   const [copied, setCopied] = useState(false);
@@ -50,6 +49,10 @@ function CopyOnce({ label, value, onDone }: { label: string; value: string; onDo
 }
 
 export default function DeveloperSettings() {
+  const { t } = useT();
+  const errText = (err: unknown) => stepUpErrText(err, t);
+  const [totpEnabled, setTotpEnabled] = useState(false);
+  const [keyStepUp, setKeyStepUp] = useState(emptyStepUp);
   const [keys, setKeys] = useState<ApiKeyInfo[]>([]);
   const [hooks, setHooks] = useState<WebhookInfo[]>([]);
   const [allEvents, setAllEvents] = useState<string[]>([]);
@@ -69,7 +72,8 @@ export default function DeveloperSettings() {
 
   const refresh = useCallback(async () => {
     try {
-      const [k, w] = await Promise.all([listApiKeys(), listWebhooks()]);
+      const [k, w, tf] = await Promise.all([listApiKeys(), listWebhooks(), twoFactorStatus().catch(() => null)]);
+      setTotpEnabled(Boolean(tf?.enabled));
       setKeys(k.api_keys);
       setHooks(w.webhooks);
       setAllEvents(w.events);
@@ -130,22 +134,28 @@ export default function DeveloperSettings() {
           <button
             type="button"
             className="btn btn-primary"
-            disabled={busy || !keyName.trim()}
+            disabled={busy || !keyName.trim() || !keyStepUp.password}
             onClick={() =>
               run(async () => {
                 const res = await createApiKey({
                   name: keyName.trim(),
                   scopes: keyScopes,
                   expires_in: keyExpiry || undefined,
-                });
+                }, keyStepUp);
                 setNewKey(res.api_key.key ?? null);
                 setKeyName("");
+                setKeyStepUp(emptyStepUp);
                 await refresh();
               })
             }
           >
             Create API key
           </button>
+        </div>
+        <div className="form">
+          <StepUpFields idPrefix="apikey" value={keyStepUp} onChange={setKeyStepUp}
+            totpEnabled={totpEnabled}
+            hint={totpEnabled ? t("stepup.hintTotp") : undefined} />
         </div>
         {keys.length === 0 ? (
           <p className="muted">No API keys yet.</p>

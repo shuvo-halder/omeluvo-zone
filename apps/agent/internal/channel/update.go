@@ -99,6 +99,23 @@ func (m *Manager) runAgentUpdate(ctx context.Context, cmd Command, p agentUpdate
 	if client == nil {
 		client = &http.Client{Timeout: 5 * time.Minute}
 	}
+	// #80: redirects must not downgrade to http or jump to a private
+	// address after the initial URL was validated.
+	guarded := *client
+	prevRedirect := client.CheckRedirect
+	guarded.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("too many redirects")
+		}
+		if err := validateUpdateURL(req.URL.String()); err != nil {
+			return err
+		}
+		if prevRedirect != nil {
+			return prevRedirect(req, via)
+		}
+		return nil
+	}
+	client = &guarded
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.DownloadURL, nil)
 	if err != nil {
 		return err

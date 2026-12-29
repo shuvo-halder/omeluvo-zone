@@ -50,6 +50,9 @@ func (s *PostgresStore) ListDeployments(serverID string, limit int) []Deployment
 			out = append(out, d)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		s.logErr("ListDeployments", err)
+	}
 	return out
 }
 

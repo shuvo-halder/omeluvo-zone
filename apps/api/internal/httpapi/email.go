@@ -403,6 +403,13 @@ func (s *Server) handleAdminUpdateSMTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case req.ClearPassword:
 		passwordEnc = ""
+	case req.Password == "" && existing.PasswordEnc != "" &&
+		(!strings.EqualFold(host, existing.Host) || user != strings.TrimSpace(existing.User)):
+		// Audit #80: the stored password belongs to the old
+		// host/user pair. Keeping it would send that credential to
+		// the new host (or as the new user) on the next mail.
+		// Require re-entry instead of silently reusing it.
+		passwordEnc = ""
 	case req.Password != "":
 		enc, err := s.encryptSecret(req.Password)
 		if err != nil {

@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -23,7 +25,44 @@ type Client struct {
 	HTTP     *http.Client
 }
 
+// IsLoopbackHost reports whether host is localhost or a loopback IP.
+func IsLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// ValidatePanelURL enforces TLS to the panel (#78): https/wss
+// everywhere except loopback (local dev). The agent token, join
+// token and app secrets ride this channel; a non-loopback http://
+// panel URL (typo, downgrade, hostile installer flag) would expose
+// them in cleartext and let a MITM issue host commands.
+func ValidatePanelURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("panel URL %q is not a valid URL", raw)
+	}
+	if u.User != nil {
+		return fmt.Errorf("panel URL must not contain credentials")
+	}
+	switch u.Scheme {
+	case "https", "wss":
+		return nil
+	case "http", "ws":
+		if IsLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		return fmt.Errorf("panel URL must be https (http allowed only for loopback dev): %q", raw)
+	default:
+		return fmt.Errorf("panel URL scheme %q is not supported (use https)", u.Scheme)
+	}
+}
+
 // New returns a Client for the given panel base URL (no trailing slash).
+// Callers validate with ValidatePanelURL first; postJSON re-checks so
+// no code path can send credentials over cleartext by accident.
 func New(panelURL string) *Client {
 	return &Client{
 		PanelURL: strings.TrimRight(panelURL, "/"),
@@ -42,6 +81,9 @@ type TLSMaterial struct {
 // NewWithTLS returns a Client presenting the agent certificate and
 // verifying the panel against the panel CA when material is present.
 func NewWithTLS(panelURL string, m TLSMaterial) (*Client, error) {
+	if err := ValidatePanelURL(panelURL); err != nil {
+		return nil, err
+	}
 	c := New(panelURL)
 	if m.CAFile == "" && m.CertFile == "" && m.CertPEM == "" && m.CAPEM == "" {
 		return c, nil
@@ -162,6 +204,9 @@ func (c *Client) Heartbeat(ctx context.Context, agentToken string, req Heartbeat
 }
 
 func (c *Client) postJSON(ctx context.Context, path, bearer string, in, out any) error {
+	if err := ValidatePanelURL(c.PanelURL); err != nil {
+		return err
+	}
 	payload, err := json.Marshal(in)
 	if err != nil {
 		return fmt.Errorf("encode request: %w", err)

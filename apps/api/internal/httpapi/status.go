@@ -6,9 +6,11 @@ package httpapi
 // announcements with kind=incident|maintenance (migration 0013).
 
 import (
+	"encoding/json"
 	"math"
 	"net/http"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/omeluvo-zone/api/internal/auth"
@@ -152,10 +154,65 @@ func incidentJSON(a store.Announcement) map[string]any {
 	}
 }
 
+// --- public status cache (audit #79) ---------------------------------------
+//
+// The unauthenticated status endpoint previously hit the DB (ping,
+// counts, 90 days of checks, announcements) on every request. The
+// rendered body is now cached for 30s (matching its Cache-Control)
+// behind a mutex: concurrent requests single-flight on one
+// computation instead of stampeding the store.
+
+const statusCacheTTL = 30 * time.Second
+
+type statusCache struct {
+	mu   sync.Mutex
+	at   time.Time
+	body []byte
+}
+
+// statusCaches is keyed by *Server (one in production).
+var statusCaches sync.Map // *Server -> *statusCache
+
+func (s *Server) statusCache() *statusCache {
+	c, _ := statusCaches.LoadOrStore(s, &statusCache{})
+	return c.(*statusCache)
+}
+
+// invalidateStatusCache drops the cached body so an incident
+// create/resolve is visible immediately, not after the TTL.
+func (s *Server) invalidateStatusCache() {
+	cache := s.statusCache()
+	cache.mu.Lock()
+	cache.body = nil
+	cache.mu.Unlock()
+}
+
 // handlePublicStatus: GET /api/v1/status — no auth, no sensitive data
 // (component states and uptime only; never node names/IPs/counts).
 func (s *Server) handlePublicStatus(w http.ResponseWriter, r *http.Request) {
-	now := time.Now().UTC()
+	cache := s.statusCache()
+	cache.mu.Lock()
+	if cache.body == nil || time.Since(cache.at) >= statusCacheTTL {
+		body, err := json.Marshal(s.buildPublicStatus(time.Now().UTC()))
+		if err == nil {
+			cache.body = body
+			cache.at = time.Now()
+		}
+	}
+	body := cache.body
+	cache.mu.Unlock()
+	if body == nil { // marshal cannot fail for this payload; be safe
+		writeJSON(w, http.StatusOK, s.buildPublicStatus(time.Now().UTC()))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "public, max-age=30")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+	_, _ = w.Write([]byte("\n"))
+}
+
+func (s *Server) buildPublicStatus(now time.Time) map[string]any {
 	dbOK := s.store.Ping() == nil
 	_, nodesTotal, _, _ := s.store.Counts()
 	live := store.StatusCheck{
@@ -184,8 +241,7 @@ func (s *Server) handlePublicStatus(w http.ResponseWriter, r *http.Request) {
 	for _, a := range incidents {
 		incidentList = append(incidentList, incidentJSON(a))
 	}
-	w.Header().Set("Cache-Control", "public, max-age=30")
-	writeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"status":     overall,
 		"checked_at": now.Format(time.RFC3339),
 		"components": map[string]any{
@@ -197,5 +253,5 @@ func (s *Server) handlePublicStatus(w http.ResponseWriter, r *http.Request) {
 		"uptime_30d_pct": uptimePct(checks, now.Add(-30*24*time.Hour)),
 		"history":        statusHistory(checks, now, 90),
 		"incidents":      incidentList,
-	})
+	}
 }

@@ -46,6 +46,9 @@ func (s *PostgresStore) ListSessionsByUser(userID string) []Session {
 			out = append(out, sess)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		s.logErr("ListSessionsByUser", err)
+	}
 	return out
 }
 

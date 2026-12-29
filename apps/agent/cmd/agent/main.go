@@ -106,6 +106,9 @@ func run(logger *slog.Logger) error {
 	panelURL := firstNonEmpty(*panelFlag, os.Getenv("PANEL_URL"), saved.PanelURL, "http://localhost:8080")
 	joinToken := firstNonEmpty(*tokenFlag, os.Getenv("JOIN_TOKEN"))
 
+	if err := client.ValidatePanelURL(panelURL); err != nil {
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -162,6 +165,12 @@ func run(logger *slog.Logger) error {
 		// #70: the join token is consumed; scrub it from agent.env so a
 		// single-use secret does not sit on disk for the node's lifetime.
 		scrubJoinTokenFromEnvFile(logger, joinToken)
+		// #78: also drop it from this process's environment so child
+		// processes (git, docker build, host exec) cannot inherit it
+		// via /proc/<pid>/environ or env dumps. The local variable is
+		// kept only as the consumed-token hash reference for the
+		// unauthorized-recovery check.
+		_ = os.Unsetenv("JOIN_TOKEN")
 		return nil
 	}
 	if shouldRegister(saved, joinToken) {
@@ -180,6 +189,7 @@ func run(logger *slog.Logger) error {
 		// clears those on re-run instead of risking a fresh token.
 		if joinToken != "" && saved.JoinTokenHash == joinTokenHash(joinToken) {
 			scrubJoinTokenFromEnvFile(logger, joinToken)
+			_ = os.Unsetenv("JOIN_TOKEN") // consumed token: not for children (#78)
 		}
 	}
 

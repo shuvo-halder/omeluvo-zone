@@ -22,10 +22,32 @@ import (
 	"github.com/omeluvo-zone/api/internal/store"
 )
 
+// checkHostSuspension enforces suspension on host shell/exec paths
+// (audit #77): a suspended actor is refused, and when the node owner
+// is suspended their team admins are refused too — suspension must
+// cut host access to the account's VPS, not only the owner's login
+// actions. (The superadmin console is a separate, audited path.)
+func (s *Server) checkHostSuspension(w http.ResponseWriter, actor store.User, node store.Node) bool {
+	if actor.Suspended() {
+		writeError(w, http.StatusForbidden, "account_suspended",
+			"Your account is suspended. Host tools are disabled; contact support.")
+		return false
+	}
+	if owner, found := s.store.UserByID(node.OwnerID); found && owner.Suspended() {
+		writeError(w, http.StatusForbidden, "account_suspended",
+			"The owner's account is suspended. Host tools are disabled for this VPS.")
+		return false
+	}
+	return true
+}
+
 // hostNode resolves {id} for host tools: admin+ and opt-in enabled.
 func (s *Server) hostNode(w http.ResponseWriter, r *http.Request) (store.User, store.Node, string, bool) {
 	user, node, role, ok := s.accessibleNode(w, r, store.TeamRoleAdmin)
 	if !ok {
+		return user, node, role, false
+	}
+	if !s.checkHostSuspension(w, user, node) {
 		return user, node, role, false
 	}
 	if !node.HostToolsEnabled {
@@ -91,6 +113,15 @@ func (s *Server) handleHostToggle(w http.ResponseWriter, r *http.Request) {
 		Enabled bool `json:"enabled"`
 	}
 	if !decodeJSON(w, r, &req) {
+		return
+	}
+	// Enabling host tools is a sensitive action: suspended owners
+	// cannot turn it on, and a verified email is required (audit
+	// #77). Disabling always stays possible.
+	if req.Enabled && !s.checkHostSuspension(w, user, node) {
+		return
+	}
+	if req.Enabled && !s.requireVerifiedEmail(w, user) {
 		return
 	}
 	if err := s.store.SetNodeHostTools(node.ID, req.Enabled); err != nil {
@@ -329,6 +360,12 @@ func (s *Server) hostTerminalWS(w http.ResponseWriter, r *http.Request, admin bo
 		if !requireRole(w, role, store.TeamRoleAdmin) {
 			return
 		}
+		// Owner suspension blocks team admins too (audit #77); the
+		// actor's own suspension is already rejected in
+		// authenticateBrowserWS.
+		if !s.checkHostSuspension(w, user, node) {
+			return
+		}
 		if !node.HostToolsEnabled {
 			writeError(w, http.StatusForbidden, "host_tools_disabled",
 				"Host tools are not enabled for this VPS. The owner can enable them on the VPS page.")
@@ -355,6 +392,7 @@ func (s *Server) hostTerminalWS(w http.ResponseWriter, r *http.Request, admin bo
 		s.hub.mu.Unlock()
 		raw, _ := json.Marshal(map[string]any{"session_id": sessionID})
 		s.hub.SendCommand(node.ID, AgentCommand{Action: "host_terminal_close", Payload: raw})
+		sub.close()
 		_ = ws.Close()
 		s.audit(user.ID, "host.console.stop", node.ID+adminFlag(admin))
 	}()

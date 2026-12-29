@@ -14,8 +14,10 @@ import {
   testAlert,
   type AlertItem,
 } from "@/lib/api";
+import { useT } from "@/lib/i18n";
 
 export default function SettingsPhase3() {
+  const { t } = useT();
   const [storage, setStorage] = useState({
     s3_endpoint: "", s3_bucket: "", s3_region: "us-east-1",
     s3_access_key: "", s3_secret_key: "", secretSet: false,
@@ -117,6 +119,7 @@ export default function SettingsPhase3() {
           Your own S3-compatible bucket (AWS, Cloudflare R2, Backblaze, MinIO…).
           The secret key is encrypted at rest and never shown again.
         </p>
+        <p className="alert" role="alert">{t("settings.s3SecretClearWarning")}</p>
         <form className="form" onSubmit={saveStorage}>
           <input className="input mono" placeholder="Endpoint e.g. https://<account>.r2.cloudflarestorage.com"
             value={storage.s3_endpoint}
@@ -130,7 +133,7 @@ export default function SettingsPhase3() {
           <input className="input mono" placeholder="Access key" value={storage.s3_access_key}
             onChange={(e) => setStorage({ ...storage, s3_access_key: e.target.value })} />
           <input className="input mono" type="password"
-            placeholder={storage.secretSet ? "Secret key (saved — leave blank to keep)" : "Secret key"}
+            placeholder={storage.secretSet ? "Secret key (saved — blank keeps it only if endpoint unchanged)" : "Secret key"}
             value={storage.s3_secret_key}
             onChange={(e) => setStorage({ ...storage, s3_secret_key: e.target.value })} />
           <button type="submit" className="btn btn-primary btn-sm">Save storage</button>

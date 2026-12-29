@@ -236,9 +236,10 @@ func TestAdminSMTPSettingsLifecycle(t *testing.T) {
 		t.Fatalf("message data wrong:\n%s", fake.data)
 	}
 
-	// Empty password on re-save keeps the stored one.
+	// Empty password on re-save keeps the stored one when host/user
+	// are unchanged (audit #80 clears it only on host/user change).
 	code, body = doJSON(t, h, "PUT", "/api/v1/admin/smtp", adminTok, map[string]any{
-		"host": "smtp.gmail.com", "port": "587", "user": "owner@gmail.com",
+		"host": "127.0.0.1", "port": "587", "user": "owner@gmail.com",
 		"password": "", "from": "owner@gmail.com",
 	})
 	if code != 200 || body["password_set"] != true || body["port"] != float64(587) {

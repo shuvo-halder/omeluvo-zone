@@ -1,6 +1,17 @@
 // Package files implements file-manager operations strictly confined to
-// one app volume directory. Every path is cleaned, joined under the root,
-// and symlink-checked so neither ".." nor a planted symlink can escape.
+// one app volume directory.
+//
+// Confinement is fd-relative (#78): every operation walks path
+// components from an O_NOFOLLOW directory fd of the volume root with
+// openat(O_NOFOLLOW), so neither ".." nor a symlink component —
+// planted before or swapped in mid-operation by a container process
+// sharing the volume — can redirect the root agent outside the
+// volume. Symlinked components are refused outright (including ones
+// pointing back inside); the previous resolve-then-open-by-path
+// approach had a TOCTOU window between the symlink check and the
+// open. Reads additionally require a regular file opened with
+// O_NONBLOCK + fstat, so a FIFO/device cannot block the agent, and
+// are bounded with LimitReader.
 package files
 
 import (
@@ -17,6 +28,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -63,27 +75,39 @@ func Open(dir string) (*Root, error) {
 // Dir returns the resolved root (agent-internal use: backups).
 func (r *Root) Dir() string { return r.dir }
 
-// Resolve maps a panel-supplied relative path to an absolute path inside
-// the root, rejecting traversal and symlink escapes. The target need not
-// exist (writes), but every existing ancestor must stay inside.
-func (r *Root) Resolve(rel string) (string, error) {
+// parseRel splits a panel-supplied relative path into clean
+// components (empty for the root itself), rejecting traversal.
+func parseRel(rel string) ([]string, error) {
 	rel = strings.TrimSpace(strings.ReplaceAll(rel, "\\", "/"))
 	rel = strings.TrimPrefix(rel, "/")
 	for _, seg := range strings.Split(rel, "/") {
 		if seg == ".." {
-			return "", ErrEscape
+			return nil, ErrEscape
 		}
 	}
 	clean := filepath.Clean("/" + rel) // leading / makes .. collapse at root
 	if clean == "/" {
-		return r.dir, nil
+		return nil, nil
 	}
 	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
-	cur := r.dir
-	for i, part := range parts {
-		if part == "" || part == "." || part == ".." {
-			return "", ErrEscape
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." || strings.ContainsRune(part, 0) {
+			return nil, ErrEscape
 		}
+	}
+	return parts, nil
+}
+
+// Resolve maps a panel-supplied relative path to an absolute path
+// inside the root. Retained for display/compat; operations below do
+// NOT open by this path (fd-relative walk instead, #78).
+func (r *Root) Resolve(rel string) (string, error) {
+	parts, err := parseRel(rel)
+	if err != nil {
+		return "", err
+	}
+	cur := r.dir
+	for _, part := range parts {
 		next := filepath.Join(cur, part)
 		if info, err := os.Lstat(next); err == nil && info.Mode()&os.ModeSymlink != 0 {
 			resolved, err := filepath.EvalSymlinks(next)
@@ -93,7 +117,6 @@ func (r *Root) Resolve(rel string) (string, error) {
 			next = resolved
 		}
 		cur = next
-		_ = i
 	}
 	if !r.inside(cur) {
 		return "", ErrEscape
@@ -114,15 +137,136 @@ func (r *Root) Rel(abs string) string {
 	return filepath.ToSlash(rel)
 }
 
+const dirFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+
+// openDirFD walks parts from the root fd, openat(O_NOFOLLOW) per
+// component. With create, missing components are mkdirat'ed first
+// (a raced symlink at that name then fails the O_NOFOLLOW open).
+// Caller closes the returned fd.
+func (r *Root) openDirFD(parts []string, create bool) (int, error) {
+	fd, err := syscall.Open(r.dir, dirFlags, 0)
+	if err != nil {
+		return -1, err
+	}
+	for _, part := range parts {
+		if create {
+			if err := syscall.Mkdirat(fd, part, 0o755); err != nil && err != syscall.EEXIST {
+				syscall.Close(fd)
+				return -1, err
+			}
+		}
+		next, err := syscall.Openat(fd, part, dirFlags, 0)
+		syscall.Close(fd)
+		if err != nil {
+			if err == syscall.ELOOP {
+				return -1, fmt.Errorf("%w: %q is a symlink", ErrEscape, part)
+			}
+			return -1, err
+		}
+		fd = next
+	}
+	return fd, nil
+}
+
+// parentFD returns the fd of the target's parent directory plus the
+// final component. parts must be non-empty.
+func (r *Root) parentFD(parts []string, create bool) (int, string, error) {
+	fd, err := r.openDirFD(parts[:len(parts)-1], create)
+	if err != nil {
+		return -1, "", err
+	}
+	return fd, parts[len(parts)-1], nil
+}
+
+// openRegular opens the target O_NOFOLLOW|O_NONBLOCK relative to its
+// parent fd and requires a regular file (FIFO/device/socket/dir and
+// symlinks are refused; O_NONBLOCK means even the open cannot hang
+// on a FIFO). Caller closes the file.
+func (r *Root) openRegular(parts []string) (*os.File, fs.FileInfo, error) {
+	if len(parts) == 0 {
+		return nil, nil, fmt.Errorf("path is a directory")
+	}
+	dirFD, base, err := r.parentFD(parts, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer syscall.Close(dirFD)
+	fd, err := syscall.Openat(dirFD, base,
+		syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if err == syscall.ELOOP {
+			return nil, nil, fmt.Errorf("%w: %q is a symlink", ErrEscape, base)
+		}
+		return nil, nil, err
+	}
+	f := os.NewFile(uintptr(fd), base)
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if info.IsDir() {
+		f.Close()
+		return nil, nil, fmt.Errorf("path is a directory")
+	}
+	if !info.Mode().IsRegular() {
+		f.Close()
+		return nil, nil, fmt.Errorf("not a regular file")
+	}
+	return f, info, nil
+}
+
+// checkWritableTarget verifies an existing target (if any) under
+// dirFD is a regular file we may replace, returning its mode.
+// Symlinks/dirs/FIFOs are refused so a planted link cannot redirect
+// the atomic rename's destination semantics.
+func checkWritableTarget(dirFD int, base string) (fs.FileMode, bool, error) {
+	fd, err := syscall.Openat(dirFD, base,
+		syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if err == syscall.ENOENT {
+			return 0o644, false, nil
+		}
+		if err == syscall.ELOOP {
+			return 0, false, fmt.Errorf("%w: %q is a symlink", ErrEscape, base)
+		}
+		return 0, false, err
+	}
+	defer syscall.Close(fd)
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return 0, false, err
+	}
+	switch st.Mode & syscall.S_IFMT {
+	case syscall.S_IFREG:
+		return fs.FileMode(st.Mode).Perm(), true, nil
+	case syscall.S_IFDIR:
+		return 0, false, fmt.Errorf("path is a directory")
+	default:
+		return 0, false, fmt.Errorf("not a regular file")
+	}
+}
+
 // List returns sorted entries of a directory.
 func (r *Root) List(rel string) ([]Entry, error) {
-	dir, err := r.Resolve(rel)
+	parts, err := parseRel(rel)
 	if err != nil {
 		return nil, err
 	}
-	items, err := os.ReadDir(dir)
+	fd, err := r.openDirFD(parts, false)
 	if err != nil {
 		return nil, err
+	}
+	// File name is only used by DirEntry.Info() (lstat metadata);
+	// the entries themselves come from the confined fd.
+	dir := os.NewFile(uintptr(fd), filepath.Join(append([]string{r.dir}, parts...)...))
+	defer dir.Close()
+	items, err := dir.ReadDir(10001) // bounded listing (#78)
+	if err != nil && len(items) == 0 {
+		return nil, err
+	}
+	if len(items) > 10000 {
+		items = items[:10000]
 	}
 	out := make([]Entry, 0, len(items))
 	for _, item := range items {
@@ -150,23 +294,24 @@ func (r *Root) List(rel string) ([]Entry, error) {
 
 // ReadText reads a file for the editor (size-capped, must be valid UTF-8-ish).
 func (r *Root) ReadText(rel string) (string, error) {
-	p, err := r.Resolve(rel)
+	parts, err := parseRel(rel)
 	if err != nil {
 		return "", err
 	}
-	info, err := os.Stat(p)
+	f, info, err := r.openRegular(parts)
 	if err != nil {
 		return "", err
 	}
-	if info.IsDir() {
-		return "", fmt.Errorf("path is a directory")
-	}
+	defer f.Close()
 	if info.Size() > MaxTextBytes {
 		return "", fmt.Errorf("file is %d bytes; editor limit is %d", info.Size(), MaxTextBytes)
 	}
-	data, err := os.ReadFile(p)
+	data, err := io.ReadAll(io.LimitReader(f, MaxTextBytes+1))
 	if err != nil {
 		return "", err
+	}
+	if len(data) > MaxTextBytes {
+		return "", fmt.Errorf("file exceeds editor limit %d", MaxTextBytes)
 	}
 	for _, b := range data {
 		if b == 0 {
@@ -176,149 +321,12 @@ func (r *Root) ReadText(rel string) (string, error) {
 	return string(data), nil
 }
 
-// WriteText writes editor content (size-capped), preserving existing mode.
-func (r *Root) WriteText(rel, content string) error {
-	if len(content) > MaxTextBytes {
-		return fmt.Errorf("content exceeds editor limit %d", MaxTextBytes)
-	}
-	p, err := r.Resolve(rel)
-	if err != nil {
-		return err
-	}
-	mode := fs.FileMode(0o644)
-	if info, err := os.Stat(p); err == nil {
-		if info.IsDir() {
-			return fmt.Errorf("path is a directory")
-		}
-		mode = info.Mode().Perm()
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
-	}
-	// Re-resolve after MkdirAll so a raced symlink cannot redirect the write.
-	p, err = r.Resolve(rel)
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(p, []byte(content), mode)
-}
-
-// Upload writes raw bytes (size-capped by caller + here).
-func (r *Root) Upload(rel string, data []byte) error {
-	if len(data) > MaxUploadBytes {
-		return fmt.Errorf("upload exceeds %d bytes", MaxUploadBytes)
-	}
-	p, err := r.Resolve(rel)
-	if err != nil {
-		return err
-	}
-	if info, err := os.Stat(p); err == nil && info.IsDir() {
-		return fmt.Errorf("path is a directory")
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
-	}
-	p, err = r.Resolve(rel)
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(p, data, 0o644)
-}
-
-// Download reads raw bytes (size-capped).
-func (r *Root) Download(rel string) ([]byte, error) {
-	p, err := r.Resolve(rel)
-	if err != nil {
-		return nil, err
-	}
-	f, err := os.Open(p)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("path is a directory")
-	}
-	if info.Size() > MaxUploadBytes {
-		return nil, fmt.Errorf("file exceeds download limit %d", MaxUploadBytes)
-	}
-	return io.ReadAll(io.LimitReader(f, MaxUploadBytes+1))
-}
-
-// Delete removes a file or directory tree (never the root itself).
-func (r *Root) Delete(rel string) error {
-	p, err := r.Resolve(rel)
-	if err != nil {
-		return err
-	}
-	if p == r.dir {
-		return fmt.Errorf("cannot delete the volume root")
-	}
-	return os.RemoveAll(p)
-}
-
-// Rename moves within the volume.
-func (r *Root) Rename(from, to string) error {
-	src, err := r.Resolve(from)
-	if err != nil {
-		return err
-	}
-	dst, err := r.Resolve(to)
-	if err != nil {
-		return err
-	}
-	if src == r.dir || dst == r.dir {
-		return fmt.Errorf("cannot rename the volume root")
-	}
-	if _, err := os.Lstat(dst); err == nil {
-		return fmt.Errorf("destination already exists")
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	dst, err = r.Resolve(to)
-	if err != nil {
-		return err
-	}
-	return os.Rename(src, dst)
-}
-
-// Mkdir creates a directory (parents included).
-func (r *Root) Mkdir(rel string) error {
-	p, err := r.Resolve(rel)
-	if err != nil {
-		return err
-	}
-	if p == r.dir {
-		return fmt.Errorf("already exists")
-	}
-	if err := os.MkdirAll(p, 0o755); err != nil {
-		return err
-	}
-	_, err = r.Resolve(rel)
-	return err
-}
-
-// writeFileAtomic writes via a random-named temp file in the target
-// directory and renames over the target. #58: the old predictable
-// "<path>.oz-tmp" name let a container process plant a symlink there
-// and redirect the root agent's write outside the volume (e.g.
-// /etc/cron.d). The temp is created O_EXCL|O_NOFOLLOW relative to an
-// O_NOFOLLOW directory fd (openat), so neither a planted symlink nor a
-// swapped parent directory can redirect it; renameat stays in that fd.
-func writeFileAtomic(p string, data []byte, mode fs.FileMode) error {
-	dir, base := filepath.Dir(p), filepath.Base(p)
-	dirFD, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	defer syscall.Close(dirFD)
+// writeAtomic replaces base under dirFD via a random-named temp file
+// created O_EXCL|O_NOFOLLOW in that directory + renameat (#58).
+func writeAtomic(dirFD int, base string, data []byte, mode fs.FileMode) error {
 	var tmpName string
 	var fd int
+	var err error
 	for attempt := 0; attempt < 16; attempt++ {
 		var rnd [12]byte
 		if _, err := rand.Read(rnd[:]); err != nil {
@@ -363,12 +371,218 @@ func writeFileAtomic(p string, data []byte, mode fs.FileMode) error {
 	return nil
 }
 
+func (r *Root) writeFile(rel string, data []byte, preserveMode bool) error {
+	parts, err := parseRel(rel)
+	if err != nil {
+		return err
+	}
+	if len(parts) == 0 {
+		return fmt.Errorf("path is the volume root")
+	}
+	dirFD, base, err := r.parentFD(parts, true)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(dirFD)
+	mode, _, err := checkWritableTarget(dirFD, base)
+	if err != nil {
+		return err
+	}
+	if !preserveMode {
+		mode = 0o644
+	}
+	return writeAtomic(dirFD, base, data, mode)
+}
+
+// WriteText writes editor content (size-capped), preserving existing mode.
+func (r *Root) WriteText(rel, content string) error {
+	if len(content) > MaxTextBytes {
+		return fmt.Errorf("content exceeds editor limit %d", MaxTextBytes)
+	}
+	return r.writeFile(rel, []byte(content), true)
+}
+
+// Upload writes raw bytes (size-capped by caller + here).
+func (r *Root) Upload(rel string, data []byte) error {
+	if len(data) > MaxUploadBytes {
+		return fmt.Errorf("upload exceeds %d bytes", MaxUploadBytes)
+	}
+	return r.writeFile(rel, data, false)
+}
+
+// Download reads raw bytes (size-capped).
+func (r *Root) Download(rel string) ([]byte, error) {
+	parts, err := parseRel(rel)
+	if err != nil {
+		return nil, err
+	}
+	f, info, err := r.openRegular(parts)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if info.Size() > MaxUploadBytes {
+		return nil, fmt.Errorf("file exceeds download limit %d", MaxUploadBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, MaxUploadBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxUploadBytes {
+		return nil, fmt.Errorf("file exceeds download limit %d", MaxUploadBytes)
+	}
+	return data, nil
+}
+
+// unlinkatFlags is unlinkat(2) with flags (AT_REMOVEDIR); the stdlib
+// syscall.Unlinkat wrapper has no flags parameter.
+func unlinkatFlags(dirFD int, name string, flags int) error {
+	p, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return err
+	}
+	_, _, errno := syscall.Syscall(syscall.SYS_UNLINKAT,
+		uintptr(dirFD), uintptr(unsafe.Pointer(p)), uintptr(flags))
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+const atRemoveDir = 0x200 // AT_REMOVEDIR
+
+// deleteTreeAt removes everything under dirFD (already open,
+// O_NOFOLLOW), fd-relative throughout: subdirectories are opened
+// O_NOFOLLOW and recursed; symlinks/FIFOs/files are unlinkat'ed
+// (a symlink is removed itself, never followed).
+func deleteTreeAt(dirFD int) error {
+	// Dup the fd for the File wrapper: os.NewFile takes ownership
+	// (and a GC finalizer), which must not close the caller's fd.
+	dupFD, err := syscall.Dup(dirFD)
+	if err != nil {
+		return err
+	}
+	dir := os.NewFile(uintptr(dupFD), ".")
+	items, err := dir.ReadDir(-1)
+	dir.Close()
+	if err != nil {
+		return err
+	}
+	if len(items) > 1_000_000 {
+		return fmt.Errorf("directory too large to delete via file manager")
+	}
+	for _, item := range items {
+		name := item.Name()
+		childFD, err := syscall.Openat(dirFD, name, dirFlags, 0)
+		if err == nil {
+			err = deleteTreeAt(childFD)
+			syscall.Close(childFD)
+			if err != nil {
+				return err
+			}
+			if err := unlinkatFlags(dirFD, name, atRemoveDir); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != syscall.ENOTDIR && err != syscall.ELOOP {
+			return err
+		}
+		if err := syscall.Unlinkat(dirFD, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Delete removes a file or directory tree (never the root itself).
+// A symlink target is unlinked itself, never followed.
+func (r *Root) Delete(rel string) error {
+	parts, err := parseRel(rel)
+	if err != nil {
+		return err
+	}
+	if len(parts) == 0 {
+		return fmt.Errorf("cannot delete the volume root")
+	}
+	dirFD, base, err := r.parentFD(parts, false)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(dirFD)
+	childFD, err := syscall.Openat(dirFD, base, dirFlags, 0)
+	if err == nil {
+		err = deleteTreeAt(childFD)
+		syscall.Close(childFD)
+		if err != nil {
+			return err
+		}
+		return unlinkatFlags(dirFD, base, atRemoveDir)
+	}
+	if err != syscall.ENOTDIR && err != syscall.ELOOP {
+		return err
+	}
+	return syscall.Unlinkat(dirFD, base)
+}
+
+// Rename moves within the volume.
+func (r *Root) Rename(from, to string) error {
+	srcParts, err := parseRel(from)
+	if err != nil {
+		return err
+	}
+	dstParts, err := parseRel(to)
+	if err != nil {
+		return err
+	}
+	if len(srcParts) == 0 || len(dstParts) == 0 {
+		return fmt.Errorf("cannot rename the volume root")
+	}
+	srcFD, srcBase, err := r.parentFD(srcParts, false)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(srcFD)
+	dstFD, dstBase, err := r.parentFD(dstParts, true)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(dstFD)
+	// Destination must not exist (including as a symlink).
+	if fd, err := syscall.Openat(dstFD, dstBase,
+		syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0); err == nil {
+		syscall.Close(fd)
+		return fmt.Errorf("destination already exists")
+	} else if err == syscall.ELOOP {
+		return fmt.Errorf("destination already exists")
+	} else if err != syscall.ENOENT {
+		return err
+	}
+	return syscall.Renameat(srcFD, srcBase, dstFD, dstBase)
+}
+
+// Mkdir creates a directory (parents included).
+func (r *Root) Mkdir(rel string) error {
+	parts, err := parseRel(rel)
+	if err != nil {
+		return err
+	}
+	if len(parts) == 0 {
+		return fmt.Errorf("already exists")
+	}
+	fd, err := r.openDirFD(parts, true)
+	if err != nil {
+		return err
+	}
+	return syscall.Close(fd)
+}
+
 // --- chunked transfer (audit #69) -------------------------------------
 //
 // The agent WebSocket read limit is 8 MiB, so the panel moves large
 // files in 768 KiB chunks. Upload chunks append to a temp file in the
 // target directory (O_EXCL|O_NOFOLLOW via a directory fd, like
-// writeFileAtomic, so a planted symlink cannot redirect the write);
+// writeAtomic, so a planted symlink cannot redirect the write);
 // the final chunk renames it into place atomically. Download chunks
 // are offset reads.
 
@@ -392,29 +606,21 @@ func (r *Root) UploadChunk(rel, uploadID string, offset int64, data []byte, fina
 	if offset < 0 || offset+int64(len(data)) > MaxUploadBytes {
 		return 0, fmt.Errorf("upload exceeds %d bytes", MaxUploadBytes)
 	}
-	p, err := r.Resolve(rel)
+	parts, err := parseRel(rel)
 	if err != nil {
 		return 0, err
 	}
-	if p == r.dir {
+	if len(parts) == 0 {
 		return 0, fmt.Errorf("path is the volume root")
 	}
-	if info, err := os.Stat(p); err == nil && info.IsDir() {
-		return 0, fmt.Errorf("path is a directory")
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return 0, err
-	}
-	p, err = r.Resolve(rel)
-	if err != nil {
-		return 0, err
-	}
-	dir, base := filepath.Dir(p), filepath.Base(p)
-	dirFD, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	dirFD, base, err := r.parentFD(parts, true)
 	if err != nil {
 		return 0, err
 	}
 	defer syscall.Close(dirFD)
+	if _, _, err := checkWritableTarget(dirFD, base); err != nil {
+		return 0, err
+	}
 	tmpName := uploadTempName(uploadID)
 	flags := syscall.O_WRONLY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
 	if offset == 0 {
@@ -433,6 +639,9 @@ func (r *Root) UploadChunk(rel, uploadID string, offset int64, data []byte, fina
 	info, err := f.Stat()
 	if err != nil {
 		return fail(err)
+	}
+	if !info.Mode().IsRegular() {
+		return fail(fmt.Errorf("upload temp is not a regular file"))
 	}
 	if info.Size() != offset {
 		return fail(fmt.Errorf("upload chunk offset %d, have %d bytes", offset, info.Size()))
@@ -463,12 +672,14 @@ func (r *Root) UploadChunk(rel, uploadID string, offset int64, data []byte, fina
 
 // AbortUpload removes a partial chunked-upload temp file.
 func (r *Root) AbortUpload(rel, uploadID string) error {
-	p, err := r.Resolve(rel)
+	parts, err := parseRel(rel)
 	if err != nil {
 		return err
 	}
-	dirFD, err := syscall.Open(filepath.Dir(p),
-		syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if len(parts) == 0 {
+		return fmt.Errorf("path is the volume root")
+	}
+	dirFD, _, err := r.parentFD(parts, false)
 	if err != nil {
 		return err
 	}
@@ -488,22 +699,15 @@ func (r *Root) DownloadChunk(rel string, offset, limit int64) ([]byte, int64, bo
 	if limit <= 0 || limit > MaxChunkBytes {
 		limit = MaxChunkBytes
 	}
-	p, err := r.Resolve(rel)
+	parts, err := parseRel(rel)
 	if err != nil {
 		return nil, 0, false, err
 	}
-	f, err := os.Open(p)
+	f, info, err := r.openRegular(parts)
 	if err != nil {
 		return nil, 0, false, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, 0, false, err
-	}
-	if info.IsDir() {
-		return nil, 0, false, fmt.Errorf("path is a directory")
-	}
 	if info.Size() > MaxUploadBytes {
 		return nil, 0, false, fmt.Errorf("file exceeds download limit %d", MaxUploadBytes)
 	}

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -321,11 +322,142 @@ func (c S3Config) partSize() int64 {
 	return defaultS3PartSize
 }
 
+// guardedS3Client is the production S3 HTTP client (#78 SSRF
+// guards): redirects may not cross hosts or downgrade to cleartext,
+// and the dialer resolves the endpoint host itself and refuses
+// metadata/link-local addresses, so a customer-supplied endpoint
+// (or DNS rebinding) cannot point the root agent at the cloud
+// metadata service or other link-local targets. Private/LAN
+// addresses stay allowed for self-hosted S3 (MinIO etc.) — scheme
+// validation in validate() still requires https off-loopback.
+var guardedS3Client = &http.Client{
+	Transport: &http.Transport{
+		DialContext:           guardedDialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("s3: too many redirects")
+		}
+		if !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			return fmt.Errorf("s3: cross-host redirect to %s refused", req.URL.Host)
+		}
+		if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+			return fmt.Errorf("s3: redirect downgrade to http refused")
+		}
+		return nil
+	},
+}
+
 func (c S3Config) client() *http.Client {
 	if c.httpClient != nil {
 		return c.httpClient
 	}
-	return http.DefaultClient
+	return guardedS3Client
+}
+
+// blockedS3IP reports addresses the agent must never dial for S3:
+// link-local (incl. 169.254.169.254 cloud metadata), unspecified,
+// multicast, and known metadata IPs outside link-local ranges.
+func blockedS3IP(ip net.IP) bool {
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 0 {
+		return true
+	}
+	switch ip.String() {
+	case "100.100.100.200", "fd00:ec2::254": // Alibaba / AWS IMDS v6
+		return true
+	}
+	return false
+}
+
+func guardedDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	var ips []net.IP
+	if ip := net.ParseIP(host); ip != nil {
+		ips = []net.IP{ip}
+	} else {
+		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range addrs {
+			ips = append(ips, a.IP)
+		}
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	var lastErr error
+	for _, ip := range ips {
+		if blockedS3IP(ip) {
+			lastErr = fmt.Errorf("s3: endpoint resolves to blocked address %s (metadata/link-local)", ip)
+			continue
+		}
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("s3: endpoint %s did not resolve", host)
+	}
+	return nil, lastErr
+}
+
+// validateBucketName enforces S3 bucket naming (also keeps the
+// bucket a single safe path segment in path-style URLs).
+func validateBucketName(bucket string) error {
+	if len(bucket) < 3 || len(bucket) > 63 {
+		return fmt.Errorf("s3: bucket name must be 3-63 characters")
+	}
+	for i, r := range bucket {
+		ok := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '.'
+		if !ok {
+			return fmt.Errorf("s3: bucket name %q has invalid character %q", bucket, r)
+		}
+		if (i == 0 || i == len(bucket)-1) && !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9') {
+			return fmt.Errorf("s3: bucket name %q must start and end with a letter or digit", bucket)
+		}
+	}
+	if strings.Contains(bucket, "..") {
+		return fmt.Errorf("s3: bucket name %q must not contain consecutive dots", bucket)
+	}
+	if ip := net.ParseIP(bucket); ip != nil {
+		return fmt.Errorf("s3: bucket name %q must not be an IP address", bucket)
+	}
+	return nil
+}
+
+// validateObjectKey rejects traversal-ish keys: backup keys are
+// panel-generated (omeluvo/<app>/<backup>.tar.gz), so anything with
+// "..", a leading slash, backslashes or control characters is a bug
+// or an attack, never a legitimate key.
+func validateObjectKey(key string) error {
+	if key == "" || len(key) > 1024 {
+		return fmt.Errorf("s3: invalid object key length")
+	}
+	if strings.HasPrefix(key, "/") || strings.Contains(key, "\\") {
+		return fmt.Errorf("s3: invalid object key %q", key)
+	}
+	for _, seg := range strings.Split(key, "/") {
+		if seg == ".." || seg == "." {
+			return fmt.Errorf("s3: object key %q contains traversal segment", key)
+		}
+	}
+	for _, r := range key {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("s3: object key contains control characters")
+		}
+	}
+	return nil
 }
 
 // validate fails fast with a clear, actionable error instead of an
@@ -337,10 +469,28 @@ func (c S3Config) validate() error {
 	if strings.TrimSpace(c.AccessKey) == "" || strings.TrimSpace(c.SecretKey) == "" {
 		return fmt.Errorf("s3: access key / secret key are not configured (Settings -> Storage)")
 	}
+	if err := validateBucketName(strings.TrimSpace(c.Bucket)); err != nil {
+		return err
+	}
 	if ep := strings.TrimSpace(c.Endpoint); ep != "" {
 		u, err := url.Parse(ep)
 		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			return fmt.Errorf("s3: endpoint %q is not a valid http(s) URL", c.Endpoint)
+		}
+		if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("s3: endpoint %q must not contain credentials, query or fragment", c.Endpoint)
+		}
+		// https required except loopback (#78): SigV4 headers and
+		// backup contents must not cross the network in cleartext.
+		if u.Scheme == "http" {
+			host := u.Hostname()
+			ip := net.ParseIP(host)
+			if !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
+				return fmt.Errorf("s3: endpoint %q must use https (http allowed only for loopback)", c.Endpoint)
+			}
+		}
+		if ip := net.ParseIP(u.Hostname()); ip != nil && blockedS3IP(ip) {
+			return fmt.Errorf("s3: endpoint %q points at a blocked metadata/link-local address", c.Endpoint)
 		}
 	}
 	return nil
@@ -366,7 +516,7 @@ func (c S3Config) url(key string) string {
 	for i := range parts {
 		parts[i] = url.PathEscape(parts[i])
 	}
-	return c.endpoint() + "/" + c.Bucket + "/" + strings.Join(parts, "/")
+	return c.endpoint() + "/" + url.PathEscape(c.Bucket) + "/" + strings.Join(parts, "/")
 }
 
 func hmacSHA256(key []byte, data string) []byte {
@@ -405,6 +555,9 @@ func (c S3Config) do(ctx context.Context, method, key string, body io.Reader, si
 
 func (c S3Config) doQuery(ctx context.Context, method, key string, query url.Values, body io.Reader, size int64) (*http.Response, error) {
 	if err := c.validate(); err != nil {
+		return nil, err
+	}
+	if err := validateObjectKey(key); err != nil {
 		return nil, err
 	}
 	rawURL := c.url(key)

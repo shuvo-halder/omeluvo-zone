@@ -45,6 +45,7 @@ type createAPIKeyRequest struct {
 	Name      string `json:"name"`
 	Scopes    string `json:"scopes"`     // read | write (default read)
 	ExpiresIn string `json:"expires_in"` // "", "30d", "90d", "365d"
+	stepUpFields
 }
 
 func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
@@ -54,6 +55,14 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	}
 	var req createAPIKeyRequest
 	if !decodeJSON(w, r, &req) {
+		return
+	}
+	// Audit #77: verified email + step-up (password, +TOTP when 2FA
+	// is enabled) before minting a long-lived credential.
+	if !s.requireVerifiedEmail(w, user) {
+		return
+	}
+	if !s.requireStepUp(w, r, user, req.stepUpFields, "api_key_create") {
 		return
 	}
 	name := strings.TrimSpace(req.Name)
@@ -155,9 +164,21 @@ func apiKeyForbiddenPath(path string) bool {
 			return true
 		}
 	}
+	// Backup download (audit #77): archives contain the app's data
+	// and secrets; no API key scope may export them — panel session
+	// only, like host tools.
+	if strings.Contains(path, "/backups/") && strings.HasSuffix(path, "/download") {
+		return true
+	}
 	return strings.Contains(path, "/host") ||
 		strings.Contains(path, "/agent-token/") ||
 		strings.Contains(path, "/agent-update")
+}
+
+// isAPIKeyAuth reports whether the request authenticated (or is
+// attempting to) with an API key rather than a panel session.
+func isAPIKeyAuth(r *http.Request) bool {
+	return strings.HasPrefix(bearerToken(r), apiKeyPrefix)
 }
 
 // authenticateAPIKey resolves an oz_live_ bearer token. Returns
@@ -183,6 +204,14 @@ func (s *Server) authenticateAPIKey(w http.ResponseWriter, r *http.Request, toke
 	user, ok := s.store.UserByID(key.UserID)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "API key is invalid, expired or revoked.")
+		return store.User{}, false
+	}
+	// Audit #77: suspension must cut API-key access too, not only
+	// panel creation actions. The key itself is left intact so
+	// unsuspending restores it.
+	if user.Suspended() {
+		writeError(w, http.StatusForbidden, "account_suspended",
+			"This account is suspended. API keys are disabled until it is reinstated; contact support.")
 		return store.User{}, false
 	}
 	if key.LastUsedAt == nil || now.Sub(*key.LastUsedAt) > time.Minute {

@@ -12,6 +12,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -105,7 +106,9 @@ func (s *Server) ensureSubscription(user store.User) store.Subscription {
 	if user.PlanSlug == "" {
 		sub.PlanSlug = "free"
 	}
-	_ = s.store.SaveSubscription(sub)
+	if err := s.store.SaveSubscription(sub); err != nil {
+		s.logger.Printf("billing: ensure subscription user=%s: %v", user.ID, err)
+	}
 	return sub
 }
 
@@ -203,6 +206,15 @@ func (s *Server) prorationCreditFor(sub store.Subscription, target store.Plan, c
 	if !found || planRankCompare(target, current) <= 0 {
 		return prorationCredit{}
 	}
+	// #76 double-dip: a fully refunded / disputed current period
+	// (CancelAtPeriodEnd scheduled by downgradeForRefundOrDispute)
+	// earns no credit — the customer already got that money back.
+	// A legitimate covering payment (duplicate-charge refund case)
+	// keeps the credit, capped at the net amount actually paid.
+	badCover, legitNet, hasLegit := s.coveringPaymentSummary(sub)
+	if badCover && !hasLegit {
+		return prorationCredit{}
+	}
 	price := planPrice(current, currency)
 	if price <= 0 {
 		return prorationCredit{}
@@ -224,6 +236,12 @@ func (s *Server) prorationCreditFor(sub store.Subscription, target store.Plan, c
 	}
 	// Round half-up to minor units.
 	amount := (price*int64(remainingDays) + int64(periodDays)/2) / int64(periodDays)
+	if hasLegit && amount > legitNet {
+		amount = legitNet // never credit more than net cash paid
+	}
+	if amount <= 0 {
+		return prorationCredit{}
+	}
 	return prorationCredit{
 		AmountMinor: amount, FromPlan: current.Slug,
 		RemainingDays: remainingDays, PeriodDays: periodDays,
@@ -240,6 +258,70 @@ func paymentProrationCredit(payment store.Payment) int64 {
 		return meta.ProrationCreditMinor
 	}
 	return 0
+}
+
+// paymentCoversPeriod reports whether payment/invoice paid for the
+// subscription's current period: renewal invoices carry the period
+// explicitly; checkout invoices have no period and their payment was
+// created at (approx.) the period start.
+func paymentCoversPeriod(payment store.Payment, invoice store.Invoice, sub store.Subscription) bool {
+	if invoice.PlanSlug != sub.PlanSlug || sub.CurrentPeriodEnd == nil {
+		return false
+	}
+	end := *sub.CurrentPeriodEnd
+	start := end.AddDate(0, -1, 0)
+	if sub.CurrentPeriodStart != nil {
+		start = *sub.CurrentPeriodStart
+	}
+	if invoice.PeriodStart != nil && invoice.PeriodEnd != nil {
+		return invoice.PeriodStart.Before(end) && invoice.PeriodEnd.After(start)
+	}
+	return !payment.CreatedAt.Before(start.Add(-24*time.Hour)) && payment.CreatedAt.Before(end)
+}
+
+// coveringPaymentSummary scans the user's payments covering the
+// current period: badCover = a refunded/disputed covering payment
+// exists; legitNet/hasLegit = best net (amount - refunded) of a
+// paid, undisputed covering payment.
+func (s *Server) coveringPaymentSummary(sub store.Subscription) (badCover bool, legitNet int64, hasLegit bool) {
+	for _, payment := range s.store.ListPaymentsByUser(sub.UserID) {
+		invoice, ok := s.store.InvoiceByID(payment.InvoiceID)
+		if !ok || !paymentCoversPeriod(payment, invoice, sub) {
+			continue
+		}
+		if payment.Status == "refunded" || payment.DisputeStatus == "disputed" {
+			badCover = true
+		}
+		if (payment.Status == "paid" || payment.Status == "partially_refunded") &&
+			payment.DisputeStatus != "disputed" {
+			if net := payment.AmountMinor - payment.RefundAmountMinor; !hasLegit || net > legitNet {
+				legitNet, hasLegit = net, true
+			}
+		}
+	}
+	return badCover, legitNet, hasLegit
+}
+
+// legitCoveringPayment returns another paid, undisputed payment that
+// covers the current period (#76: refunding/disputing a duplicate
+// payment must not cancel the legitimate subscription).
+func (s *Server) legitCoveringPayment(sub store.Subscription, excludePaymentID string) (store.Payment, bool) {
+	for _, payment := range s.store.ListPaymentsByUser(sub.UserID) {
+		if payment.ID == excludePaymentID {
+			continue
+		}
+		if payment.Status != "paid" && payment.Status != "partially_refunded" {
+			continue
+		}
+		if payment.DisputeStatus == "disputed" {
+			continue
+		}
+		invoice, ok := s.store.InvoiceByID(payment.InvoiceID)
+		if ok && paymentCoversPeriod(payment, invoice, sub) {
+			return payment, true
+		}
+	}
+	return store.Payment{}, false
 }
 
 func (s *Server) handleCheckout(w http.ResponseWriter, r *http.Request) {
@@ -451,7 +533,7 @@ func (s *Server) applyPaidInvoice(invoice store.Invoice, payment store.Payment, 
 	// #65 atomic claim: conditional open/overdue -> paid transition;
 	// exactly one concurrent webhook/callback/admin caller wins the
 	// grant, losers fall into the non-open handling below.
-	claimed, won, err := s.store.ClaimInvoicePaid(invoice.ID, payment.Gateway, now)
+	claimed, won, err := s.store.ClaimInvoicePaid(invoice.ID, payment.Gateway, payment.ID, now)
 	if err == nil {
 		invoice = claimed
 	}
@@ -459,13 +541,40 @@ func (s *Server) applyPaidInvoice(invoice store.Invoice, payment store.Payment, 
 		if fresh, ok := s.store.InvoiceByID(invoice.ID); ok {
 			invoice = fresh
 		}
-		if invoice.Status == "paid" && payment.Status == "paid" {
-			return false // webhook replay of the granting payment: no-op
+		// #76 false double-charge alarm: fresh re-reads decide. A
+		// concurrent duplicate delivery of the granting payment
+		// (granting_payment_id == this payment) is a replay, not a
+		// second charge; legacy invoices without a granting id fall
+		// back to the fresh payment status.
+		freshPayment, hasFresh := s.store.PaymentByID(payment.ID)
+		if invoice.Status == "paid" &&
+			(invoice.GrantingPaymentID == payment.ID ||
+				(invoice.GrantingPaymentID == "" && hasFresh &&
+					(freshPayment.Status == "paid" || freshPayment.Status == "partially_refunded" ||
+						freshPayment.Status == "refunded"))) {
+			return false // replay/concurrent delivery of granting payment
 		}
-		if payment.Status != "paid" {
-			payment.Status = "paid"
-			payment.UpdatedAt = now
-			_ = s.store.UpdatePayment(payment)
+		if hasFresh && freshPayment.Status == "refunded" {
+			return false // already refunded; no alarm, no grant
+		}
+		// Record the money as paid (refundable), merging gateway
+		// refs captured by this delivery onto the fresh row.
+		record := payment
+		if hasFresh {
+			record = freshPayment
+			if payment.GatewayPaymentRef != "" {
+				record.GatewayPaymentRef = payment.GatewayPaymentRef
+			}
+			if payment.RawPayload != "" {
+				record.RawPayload = payment.RawPayload
+			}
+		}
+		if record.Status != "paid" && record.Status != "partially_refunded" {
+			record.Status = "paid"
+			record.UpdatedAt = now
+			if uerr := s.store.UpdatePayment(record); uerr != nil {
+				s.logger.Printf("billing: record non-open payment %s: %v", record.ID, uerr)
+			}
 		}
 		action := "billing.paid_non_open_invoice"
 		if invoice.Status == "paid" {
@@ -479,39 +588,73 @@ func (s *Server) applyPaidInvoice(invoice store.Invoice, payment store.Payment, 
 	}
 	payment.Status = "paid"
 	payment.UpdatedAt = now
-	_ = s.store.UpdatePayment(payment)
+	if uerr := s.store.UpdatePayment(payment); uerr != nil {
+		// Concurrent duplicate may have marked it paid already;
+		// anything else is logged, the grant below still proceeds
+		// (invoice claim is the grant gate).
+		if fresh, ok := s.store.PaymentByID(payment.ID); !ok || fresh.Status != "paid" {
+			s.logger.Printf("billing: mark granting payment %s paid: %v", payment.ID, uerr)
+		}
+	}
 
 	user, ok := s.store.UserByID(invoice.UserID)
 	if !ok {
 		return false
 	}
-	sub := s.ensureSubscription(user)
-	start := now
-	if invoice.PeriodStart != nil {
-		start = *invoice.PeriodStart
-	} else if sub.CurrentPeriodEnd != nil && sub.CurrentPeriodEnd.After(now) && sub.PlanSlug == invoice.PlanSlug {
-		start = *sub.CurrentPeriodEnd // renewal extends from current period end
+	// Grant with optimistic-concurrency retry (#76): a concurrent
+	// cancel/downgrade must not silently eat the paid grant, and
+	// the grant must not silently eat that change either — re-read
+	// and re-apply the grant fields on the fresh row.
+	for attempt := 0; attempt < 3; attempt++ {
+		sub := s.ensureSubscription(user)
+		start := now
+		end := start.AddDate(0, 1, 0)
+		switch {
+		case invoice.PeriodEnd != nil && !invoice.PeriodEnd.After(now):
+			// #76 late renewal: the invoice period already ended
+			// (paid after grace / long outage) — grant a fresh
+			// month from now, not a period in the past.
+			start, end = now, now.AddDate(0, 1, 0)
+		case invoice.PeriodStart != nil:
+			start = *invoice.PeriodStart
+			if invoice.PeriodEnd != nil {
+				end = *invoice.PeriodEnd
+			} else {
+				end = start.AddDate(0, 1, 0)
+			}
+		case sub.CurrentPeriodEnd != nil && sub.CurrentPeriodEnd.After(now) && sub.PlanSlug == invoice.PlanSlug:
+			start = *sub.CurrentPeriodEnd // renewal extends from current period end
+			end = start.AddDate(0, 1, 0)
+		}
+		sub.PlanSlug = invoice.PlanSlug
+		sub.Status = "active"
+		sub.Gateway = payment.Gateway
+		sub.Currency = invoice.Currency
+		sub.CurrentPeriodStart = &start
+		sub.CurrentPeriodEnd = &end
+		sub.GraceEndsAt = nil
+		sub.CancelAtPeriodEnd = false
+		sub.PendingPlanSlug = ""
+		sub.UpdatedAt = now
+		err := s.store.SaveSubscription(sub)
+		if err == nil {
+			if uerr := s.store.UpdateUserPlan(user.ID, invoice.PlanSlug); uerr != nil {
+				s.logger.Printf("billing: grant user-plan update user=%s: %v", user.ID, uerr)
+			}
+			s.audit(user.ID, "billing.invoice_paid", invoice.Number+" plan="+invoice.PlanSlug)
+			s.emitWebhook(user.ID, "payment.succeeded", map[string]any{"invoice_id": invoice.ID, "invoice_number": invoice.Number, "amount_minor": invoice.AmountMinor, "currency": invoice.Currency, "gateway": payment.Gateway, "plan": invoice.PlanSlug})
+			s.emitWebhook(user.ID, "subscription.changed", map[string]any{"plan": invoice.PlanSlug, "status": "active"})
+			return true
+		}
+		if !errors.Is(err, store.ErrConflict) {
+			s.logger.Printf("billing: grant subscription user=%s invoice=%s: %v", user.ID, invoice.Number, err)
+			s.audit(user.ID, "billing.grant_failed", invoice.Number+" error="+err.Error())
+			return false
+		}
 	}
-	end := start.AddDate(0, 1, 0)
-	if invoice.PeriodEnd != nil {
-		end = *invoice.PeriodEnd
-	}
-	sub.PlanSlug = invoice.PlanSlug
-	sub.Status = "active"
-	sub.Gateway = payment.Gateway
-	sub.Currency = invoice.Currency
-	sub.CurrentPeriodStart = &start
-	sub.CurrentPeriodEnd = &end
-	sub.GraceEndsAt = nil
-	sub.CancelAtPeriodEnd = false
-	sub.PendingPlanSlug = ""
-	sub.UpdatedAt = now
-	_ = s.store.SaveSubscription(sub)
-	_ = s.store.UpdateUserPlan(user.ID, invoice.PlanSlug)
-	s.audit(user.ID, "billing.invoice_paid", invoice.Number+" plan="+invoice.PlanSlug)
-	s.emitWebhook(user.ID, "payment.succeeded", map[string]any{"invoice_id": invoice.ID, "invoice_number": invoice.Number, "amount_minor": invoice.AmountMinor, "currency": invoice.Currency, "gateway": payment.Gateway, "plan": invoice.PlanSlug})
-	s.emitWebhook(user.ID, "subscription.changed", map[string]any{"plan": invoice.PlanSlug, "status": "active"})
-	return true
+	s.logger.Printf("billing: grant subscription user=%s invoice=%s: conflict after retries", user.ID, invoice.Number)
+	s.audit(user.ID, "billing.grant_failed", invoice.Number+" error=subscription conflict after retries")
+	return false
 }
 
 func (s *Server) failPayment(payment store.Payment, raw string) {
@@ -727,16 +870,11 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case grant:
-		payment, ok := s.store.PaymentByGatewayTxn("stripe", obj.ID)
-		if !ok && obj.Metadata["invoice_id"] != "" {
-			for _, p := range s.store.ListPaymentsByInvoice(obj.Metadata["invoice_id"]) {
-				if p.Gateway == "stripe" && p.Status == "pending" {
-					payment, ok = p, true
-					break
-				}
-			}
+		payment, state := s.stripeGrantPayment(event.Type, obj.ID, obj.Metadata["invoice_id"])
+		if state == grantAlreadyRecorded {
+			break // duplicate delivery of an already-recorded payment
 		}
-		if !ok {
+		if state != grantFound {
 			s.logger.Printf("stripe webhook %s: no matching payment (object %s)", event.ID, obj.ID)
 			processingFailed = true
 			break
@@ -783,10 +921,12 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		refundRef := obj.ID
+		dedupeID := "" // charge id repeats across partial refunds
 		if len(obj.Refunds.Data) > 0 {
 			refundRef = obj.Refunds.Data[0].ID
+			dedupeID = refundRef
 		}
-		s.applyWebhookRefund(payment, obj.AmountRefunded-payment.RefundAmountMinor, refundRef, body)
+		s.applyWebhookRefund(payment, obj.AmountRefunded-payment.RefundAmountMinor, refundRef, dedupeID, body)
 	case event.Type == "refund.created" || event.Type == "refund.updated":
 		// Per-refund object: amount is this refund only. charge.refunded
 		// fires for the same refund; whichever lands second is a no-op
@@ -799,16 +939,15 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			s.logger.Printf("stripe webhook %s: refund %s for unknown charge %s", event.ID, obj.ID, obj.Charge)
 			break
 		}
-		if payment.RefundGatewayRef == obj.ID {
-			break
-		}
 		if !strings.EqualFold(obj.Currency, payment.Currency) {
 			s.audit(payment.UserID, "billing.stripe_refund_mismatch",
 				fmt.Sprintf("event=%s refund=%s currency=%s payment_currency=%s",
 					event.ID, obj.ID, obj.Currency, payment.Currency))
 			break
 		}
-		s.applyWebhookRefund(payment, obj.Amount, obj.ID, body)
+		// Per-refund id is the dedupe key (#76 ledger): whichever of
+		// refund.updated / charge.refunded lands second books zero.
+		s.applyWebhookRefund(payment, obj.Amount, obj.ID, obj.ID, body)
 	case event.Type == "charge.dispute.created" || event.Type == "charge.dispute.updated" ||
 		event.Type == "charge.dispute.closed":
 		payment, ok := s.findStripePayment(obj.PaymentIntent, obj.Charge)
@@ -817,6 +956,9 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		now := time.Now().UTC()
+		if fresh, ok := s.store.PaymentByID(payment.ID); ok {
+			payment = fresh // never overwrite refund booking with a stale copy
+		}
 		payment.DisputeRef = obj.ID
 		if event.Type == "charge.dispute.closed" {
 			payment.DisputeStatus = "dispute_closed:" + obj.Status
@@ -828,9 +970,17 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		payment.RawPayload = string(body)
 		payment.UpdatedAt = now
-		_ = s.store.UpdatePayment(payment)
-		if event.Type == "charge.dispute.created" {
-			// #65 policy: dispute = immediate downgrade to Free.
+		if err := s.store.UpdatePayment(payment); err != nil {
+			s.logger.Printf("billing: dispute update payment=%s: %v", payment.ID, err)
+		}
+		switch {
+		case event.Type == "charge.dispute.created":
+			// #65 policy: dispute = immediate downgrade to Free
+			// (tied to the granting period, #76).
+			s.downgradeForRefundOrDispute(payment, now, true)
+		case event.Type == "charge.dispute.closed" && obj.Status == "won":
+			s.restoreDisputeWon(payment, now)
+		case event.Type == "charge.dispute.closed" && obj.Status == "lost":
 			s.downgradeForRefundOrDispute(payment, now, true)
 		}
 		s.audit(payment.UserID, "billing.stripe_dispute",
@@ -849,6 +999,71 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.finishGatewayEvent(w, "stripe", event.ID, event.Type, body)
+}
+
+type grantLookup int
+
+const (
+	grantNotFound grantLookup = iota
+	grantFound
+	grantAlreadyRecorded
+)
+
+// stripeGrantPayment resolves the payment a Stripe granting event
+// belongs to (#76). payment_intent.succeeded is looked up by the
+// payment_intent reference first: if that payment is already paid /
+// refunded the event is a duplicate delivery (success, no alarm,
+// no re-grant). The metadata invoice fallback never picks an
+// arbitrary pending payment for a payment_intent event — with
+// several pending attempts it fails for retry, by which time
+// checkout.session.completed has recorded the intent reference.
+func (s *Server) stripeGrantPayment(eventType, objectID, invoiceID string) (store.Payment, grantLookup) {
+	isPI := eventType == "payment_intent.succeeded"
+	if isPI {
+		if payment, ok := s.store.PaymentByGatewayRef("stripe", objectID); ok {
+			if payment.Status == "paid" || payment.Status == "partially_refunded" ||
+				payment.Status == "refunded" {
+				return payment, grantAlreadyRecorded
+			}
+			return payment, grantFound
+		}
+	} else if payment, ok := s.store.PaymentByGatewayTxn("stripe", objectID); ok {
+		if invoice, invOK := s.store.InvoiceByID(payment.InvoiceID); invOK &&
+			invoice.Status == "paid" && invoice.GrantingPaymentID == payment.ID &&
+			payment.Status == "paid" {
+			return payment, grantAlreadyRecorded
+		}
+		return payment, grantFound
+	}
+	if invoiceID == "" {
+		return store.Payment{}, grantNotFound
+	}
+	var pendings []store.Payment
+	alreadyPaid := false
+	for _, p := range s.store.ListPaymentsByInvoice(invoiceID) {
+		if p.Gateway != "stripe" {
+			continue
+		}
+		switch p.Status {
+		case "pending", "failed":
+			pendings = append(pendings, p)
+		case "paid", "partially_refunded":
+			alreadyPaid = true
+		}
+	}
+	if isPI && len(pendings) != 1 {
+		if len(pendings) == 0 && alreadyPaid {
+			return store.Payment{}, grantAlreadyRecorded
+		}
+		return store.Payment{}, grantNotFound // ambiguous: retry later
+	}
+	if len(pendings) > 0 {
+		return pendings[0], grantFound
+	}
+	if alreadyPaid {
+		return store.Payment{}, grantAlreadyRecorded
+	}
+	return store.Payment{}, grantNotFound
 }
 
 // findStripePayment locates a payment by payment_intent / charge ref
@@ -889,14 +1104,20 @@ func (s *Server) handleCancelSubscription(w http.ResponseWriter, r *http.Request
 		sub.PendingPlanSlug = ""
 		sub.GraceEndsAt = nil
 		sub.UpdatedAt = now
-		_ = s.store.SaveSubscription(sub)
+		if err := s.store.SaveSubscription(sub); err != nil {
+			writeError(w, http.StatusConflict, "conflict", "Subscription changed concurrently; please retry.")
+			return
+		}
 		_ = s.store.UpdateUserPlan(user.ID, "free")
 		s.audit(user.ID, "billing.canceled_immediate", "")
 	} else {
 		sub.CancelAtPeriodEnd = true
 		sub.PendingPlanSlug = "free"
 		sub.UpdatedAt = now
-		_ = s.store.SaveSubscription(sub)
+		if err := s.store.SaveSubscription(sub); err != nil {
+			writeError(w, http.StatusConflict, "conflict", "Subscription changed concurrently; please retry.")
+			return
+		}
 		s.audit(user.ID, "billing.cancel_scheduled", sub.CurrentPeriodEnd.Format(time.RFC3339))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"subscription": subscriptionJSON(sub)})
@@ -965,13 +1186,19 @@ func (s *Server) handleDowngrade(w http.ResponseWriter, r *http.Request) {
 			sub.Status = "canceled"
 		}
 		sub.UpdatedAt = now
-		_ = s.store.SaveSubscription(sub)
+		if err := s.store.SaveSubscription(sub); err != nil {
+			writeError(w, http.StatusConflict, "conflict", "Subscription changed concurrently; please retry.")
+			return
+		}
 		_ = s.store.UpdateUserPlan(user.ID, plan.Slug)
 	} else {
 		sub.PendingPlanSlug = plan.Slug
 		sub.CancelAtPeriodEnd = plan.Slug == "free"
 		sub.UpdatedAt = now
-		_ = s.store.SaveSubscription(sub)
+		if err := s.store.SaveSubscription(sub); err != nil {
+			writeError(w, http.StatusConflict, "conflict", "Subscription changed concurrently; please retry.")
+			return
+		}
 	}
 	s.audit(user.ID, "billing.downgrade", plan.Slug)
 	writeJSON(w, http.StatusOK, map[string]any{"subscription": subscriptionJSON(sub)})
@@ -1184,7 +1411,13 @@ func (s *Server) billingTick(now time.Time) {
 			sub.GraceEndsAt = &graceEnd
 			sub.PendingPlanSlug = ""
 			sub.UpdatedAt = now
-			_ = s.store.SaveSubscription(sub)
+			if err := s.store.SaveSubscription(sub); err != nil {
+				// Concurrent change (cancel/payment): next tick
+				// re-reads and re-decides; renewal invoice is
+				// idempotent per period.
+				s.logger.Printf("billing: grace transition sub=%s: %v", sub.ID, err)
+				continue
+			}
 			s.audit(user.ID, "billing.grace_started", invoice.Number+" until "+graceEnd.Format(time.RFC3339))
 		case "grace", "past_due":
 			if sub.GraceEndsAt != nil && !sub.GraceEndsAt.After(now) {
@@ -1216,7 +1449,11 @@ func (s *Server) billingTick(now time.Time) {
 // downgradeForRefundOrDispute applies the #65 plan policy: full refund
 // keeps the plan until period end (cancel scheduled), dispute drops to
 // Free immediately. Only when the subscription still runs the refunded
-// invoice's plan (a later upgrade is not clobbered).
+// invoice's plan (a later upgrade is not clobbered), the payment
+// actually covers the current period, and no other legitimate payment
+// covers it (#76: duplicate-payment refund/dispute must not cancel
+// the legitimate subscription; an old period's refund/dispute must
+// not cancel the current one).
 func (s *Server) downgradeForRefundOrDispute(payment store.Payment, now time.Time, immediate bool) {
 	invoice, ok := s.store.InvoiceByID(payment.InvoiceID)
 	if !ok {
@@ -1230,34 +1467,133 @@ func (s *Server) downgradeForRefundOrDispute(payment store.Payment, now time.Tim
 	if sub.PlanSlug != invoice.PlanSlug || sub.PlanSlug == "free" {
 		return
 	}
-	if immediate || sub.CurrentPeriodEnd == nil || !sub.CurrentPeriodEnd.After(now) {
+	if legit, ok := s.legitCoveringPayment(sub, payment.ID); ok {
+		s.audit(user.ID, "billing.downgrade_skipped_legit_payment",
+			fmt.Sprintf("%s refunded/disputed payment=%s legit_payment=%s covers current period",
+				invoice.Number, payment.ID, legit.ID))
+		return
+	}
+	periodRunning := sub.CurrentPeriodEnd != nil && sub.CurrentPeriodEnd.After(now)
+	if periodRunning && !paymentCoversPeriod(payment, invoice, sub) {
+		s.audit(user.ID, "billing.downgrade_skipped_stale_period",
+			fmt.Sprintf("%s payment=%s does not cover current period", invoice.Number, payment.ID))
+		return
+	}
+	if immediate || !periodRunning {
 		status := "refunded"
 		if immediate {
 			status = "disputed"
 		}
-		s.downgradeToFree(sub, user, now, status)
-		s.audit(user.ID, "billing.downgrade_"+status, invoice.Number+" immediate")
+		if s.downgradeToFree(sub, user, now, status) {
+			s.audit(user.ID, "billing.downgrade_"+status, invoice.Number+" immediate")
+		}
 		return
 	}
-	sub.CancelAtPeriodEnd = true
-	sub.PendingPlanSlug = "free"
-	sub.UpdatedAt = now
-	_ = s.store.SaveSubscription(sub)
-	s.audit(user.ID, "billing.downgrade_refunded_scheduled",
-		invoice.Number+" at "+sub.CurrentPeriodEnd.Format(time.RFC3339))
+	// Schedule Free at period end, retrying on version conflict with
+	// a fresh read (re-checking the plan still matches).
+	for attempt := 0; attempt < 3; attempt++ {
+		sub.CancelAtPeriodEnd = true
+		sub.PendingPlanSlug = "free"
+		sub.UpdatedAt = now
+		err := s.store.SaveSubscription(sub)
+		if err == nil {
+			s.audit(user.ID, "billing.downgrade_refunded_scheduled",
+				invoice.Number+" at "+sub.CurrentPeriodEnd.Format(time.RFC3339))
+			return
+		}
+		if !errors.Is(err, store.ErrConflict) {
+			s.logger.Printf("billing: schedule refund downgrade user=%s: %v", user.ID, err)
+			s.audit(user.ID, "billing.downgrade_failed", invoice.Number+" schedule error="+err.Error())
+			return
+		}
+		fresh, ok := s.store.SubscriptionByUser(user.ID)
+		if !ok || fresh.PlanSlug != invoice.PlanSlug || fresh.PlanSlug == "free" {
+			return
+		}
+		sub = fresh
+	}
+	s.audit(user.ID, "billing.downgrade_failed", invoice.Number+" schedule conflict after retries")
 }
 
-func (s *Server) downgradeToFree(sub store.Subscription, user store.User, now time.Time, status string) {
+// restoreDisputeWon reinstates the plan after a dispute is won (#76):
+// only a subscription this dispute downgraded (status disputed, plan
+// free) is restored, with the period extended by the dispute
+// duration so paid time lost during the dispute is returned. If the
+// extended period already ended, nothing is restored.
+func (s *Server) restoreDisputeWon(payment store.Payment, now time.Time) {
+	invoice, ok := s.store.InvoiceByID(payment.InvoiceID)
+	if !ok || invoice.PlanSlug == "" || invoice.PlanSlug == "free" ||
+		payment.Status == "refunded" {
+		return
+	}
+	user, ok := s.store.UserByID(payment.UserID)
+	if !ok {
+		return
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		sub, ok := s.store.SubscriptionByUser(user.ID)
+		if !ok || sub.Status != "disputed" || sub.PlanSlug != "free" ||
+			sub.CurrentPeriodEnd == nil {
+			return
+		}
+		end := *sub.CurrentPeriodEnd
+		if payment.DisputedAt != nil && now.After(*payment.DisputedAt) {
+			end = end.Add(now.Sub(*payment.DisputedAt))
+		}
+		if !end.After(now) {
+			s.audit(user.ID, "billing.dispute_won_no_restore",
+				invoice.Number+" period already ended")
+			return
+		}
+		sub.PlanSlug = invoice.PlanSlug
+		sub.Status = "active"
+		sub.CurrentPeriodEnd = &end
+		sub.CancelAtPeriodEnd = false
+		sub.PendingPlanSlug = ""
+		sub.GraceEndsAt = nil
+		sub.UpdatedAt = now
+		err := s.store.SaveSubscription(sub)
+		if err == nil {
+			_ = s.store.UpdateUserPlan(user.ID, invoice.PlanSlug)
+			s.audit(user.ID, "billing.dispute_won_restored",
+				invoice.Number+" plan="+invoice.PlanSlug+" until "+end.Format(time.RFC3339))
+			s.emitWebhook(user.ID, "subscription.changed", map[string]any{"plan": invoice.PlanSlug, "status": "active"})
+			return
+		}
+		if !errors.Is(err, store.ErrConflict) {
+			s.logger.Printf("billing: dispute-won restore user=%s: %v", user.ID, err)
+			s.audit(user.ID, "billing.dispute_won_restore_failed", invoice.Number+" error="+err.Error())
+			return
+		}
+	}
+}
+
+// downgradeToFree persists the Free downgrade. A SaveSubscription
+// failure must not be ignored (#75): the user plan is left untouched
+// (so plan and subscription stay consistent), the failure is logged
+// and audit-alarmed, and false is returned for callers that care.
+func (s *Server) downgradeToFree(sub store.Subscription, user store.User, now time.Time, status string) bool {
 	sub.PlanSlug = "free"
 	sub.Status = status
 	sub.CancelAtPeriodEnd = false
 	sub.PendingPlanSlug = ""
 	sub.GraceEndsAt = nil
 	sub.UpdatedAt = now
-	_ = s.store.SaveSubscription(sub)
-	_ = s.store.UpdateUserPlan(user.ID, "free")
+	if err := s.store.SaveSubscription(sub); err != nil {
+		s.logger.Printf("billing: downgrade to free failed user=%s status=%s: %v", user.ID, status, err)
+		s.audit(user.ID, "billing.downgrade_failed",
+			fmt.Sprintf("status=%s subscription=%s error=%v", status, sub.ID, err))
+		return false
+	}
+	if err := s.store.UpdateUserPlan(user.ID, "free"); err != nil {
+		s.logger.Printf("billing: downgrade user-plan update failed user=%s status=%s: %v", user.ID, status, err)
+		s.audit(user.ID, "billing.downgrade_failed",
+			fmt.Sprintf("status=%s user_plan_update error=%v", status, err))
+		return false
+	}
 	s.audit(user.ID, "billing.downgraded_to_free", status)
 	s.emitWebhook(user.ID, "subscription.changed", map[string]any{"plan": "free", "status": status})
+	return true
 }
 
 // --- Lemon Squeezy + Paddle webhooks (merchant-of-record fallback) -------
@@ -1316,15 +1652,21 @@ func (s *Server) findGatewayPayment(gateway, txnID, invoiceID string, statuses .
 }
 
 // applyWebhookRefund records a gateway-reported refund of delta minor
-// units (already deduped by event id / cumulative totals by caller).
-func (s *Server) applyWebhookRefund(payment store.Payment, delta int64, refundRef string, body []byte) {
-	if delta <= 0 || (payment.Status != "paid" && payment.Status != "partially_refunded") {
+// units. Booking is atomic in the store (#76): dedupeID replays book
+// zero, concurrent partial refunds serialize and cap at the
+// remainder. Callers pass cumulative deltas (charge.refunded, Lemon
+// Squeezy) or per-refund amounts (refund.updated, Paddle adjustment)
+// with a dedupeID that is stable per refund, not per order/charge.
+func (s *Server) applyWebhookRefund(payment store.Payment, delta int64, refundRef, dedupeID string, body []byte) {
+	if delta <= 0 {
 		return
 	}
-	if remainder := payment.AmountMinor - payment.RefundAmountMinor; delta > remainder {
-		delta = remainder
+	// Fresh status check: a stale copy must not re-book a refund
+	// another delivery already completed.
+	if fresh, ok := s.store.PaymentByID(payment.ID); ok {
+		payment = fresh
 	}
-	if delta <= 0 {
+	if payment.Status != "paid" && payment.Status != "partially_refunded" {
 		return
 	}
 	payment.RefundStatus = "gateway_refunded"
@@ -1332,9 +1674,16 @@ func (s *Server) applyWebhookRefund(payment store.Payment, delta int64, refundRe
 		payment.RefundGatewayRef = refundRef
 	}
 	payment.RawPayload = string(body)
-	s.applyRefund(&payment, delta, "", time.Now().UTC())
+	applied, err := s.applyRefund(&payment, delta, "", dedupeID, time.Now().UTC())
+	if err != nil {
+		s.logger.Printf("billing: webhook refund booking payment=%s delta=%d: %v", payment.ID, delta, err)
+		return
+	}
+	if applied == 0 {
+		return // replay, already booked
+	}
 	s.audit(payment.UserID, "billing."+payment.Gateway+"_refund_webhook",
-		fmt.Sprintf("%s amount=%d %s refund_ref=%s", payment.ID, delta, payment.Currency, refundRef))
+		fmt.Sprintf("%s amount=%d %s refund_ref=%s", payment.ID, applied, payment.Currency, refundRef))
 }
 
 func (s *Server) handleLemonSqueezyWebhook(w http.ResponseWriter, r *http.Request) {
@@ -1417,11 +1766,14 @@ func (s *Server) handleLemonSqueezyWebhook(w http.ResponseWriter, r *http.Reques
 			break
 		}
 		// refunded_amount is cumulative: apply only the new delta.
+		// The order id repeats across partial refunds, so the
+		// dedupe key includes the cumulative total (#76).
 		total := attrs.RefundedAmount
 		if total == 0 {
 			total = attrs.Total
 		}
-		s.applyWebhookRefund(payment, total-payment.RefundAmountMinor, event.Data.ID, body)
+		s.applyWebhookRefund(payment, total-payment.RefundAmountMinor, event.Data.ID,
+			fmt.Sprintf("lemonsqueezy:%s:%d", event.Data.ID, total), body)
 	}
 	if processingFailed {
 		writeError(w, http.StatusInternalServerError, "processing_failed", "Webhook processing failed; please retry.")
@@ -1505,15 +1857,13 @@ func (s *Server) handlePaddleWebhook(w http.ResponseWriter, r *http.Request) {
 			s.logger.Printf("paddle webhook %s: no matching paid payment (txn %s)", event.EventID, data.TransactionID)
 			break
 		}
-		if payment.RefundGatewayRef == data.ID {
-			break // same adjustment already recorded (created+updated)
-		}
 		amount, err := billing.ParseMinorAmount(data.Totals.Total)
 		if err != nil || amount <= 0 {
 			s.logger.Printf("paddle webhook %s: bad refund total %q", event.EventID, data.Totals.Total)
 			break
 		}
-		s.applyWebhookRefund(payment, amount, data.ID, body)
+		// Adjustment id dedupes created+updated replays (#76 ledger).
+		s.applyWebhookRefund(payment, amount, data.ID, data.ID, body)
 	}
 	if processingFailed {
 		writeError(w, http.StatusInternalServerError, "processing_failed", "Webhook processing failed; please retry.")

@@ -15,19 +15,22 @@ import {
   revokeTeamInvite,
   team,
   teamMemberships,
+  twoFactorStatus,
   updateTeamMemberRole,
   type TeamMember,
   type TeamResponse,
   type TeamRole,
 } from "@/lib/api";
-
-function errText(err: unknown): string {
-  return err instanceof ApiError ? err.message : "Something went wrong. Please try again.";
-}
+import { useT } from "@/lib/i18n";
+import StepUpFields, { emptyStepUp, stepUpErrText } from "@/components/StepUpFields";
 
 type GrantableRole = Exclude<TeamRole, "owner">;
 
 export default function TeamSettings() {
+  const { t } = useT();
+  const errText = (err: unknown) => stepUpErrText(err, t);
+  const [totpEnabled, setTotpEnabled] = useState(false);
+  const [inviteStepUp, setInviteStepUp] = useState(emptyStepUp);
   const [data, setData] = useState<TeamResponse | null>(null);
   const [memberships, setMemberships] = useState<TeamMember[]>([]);
   const [email, setEmail] = useState("");
@@ -38,7 +41,8 @@ export default function TeamSettings() {
 
   const refresh = useCallback(async () => {
     try {
-      const [t, m] = await Promise.all([team(), teamMemberships()]);
+      const [t, m, tf] = await Promise.all([team(), teamMemberships(), twoFactorStatus().catch(() => null)]);
+      setTotpEnabled(Boolean(tf?.enabled));
       setData(t);
       setMemberships(m.memberships);
     } catch (err) {
@@ -99,17 +103,26 @@ export default function TeamSettings() {
         <button
           type="button"
           className="btn"
-          disabled={busy || !email.trim()}
+          disabled={busy || !email.trim() || (role === "admin" && !inviteStepUp.password)}
           onClick={() =>
             void run(async () => {
-              await inviteTeamMember(email.trim(), role);
+              await inviteTeamMember(email.trim(), role, undefined, role === "admin" ? inviteStepUp : undefined);
               setEmail("");
+              setInviteStepUp(emptyStepUp);
             }, "Invite sent. It expires in 7 days; the invitee must accept while logged in with that email.")
           }
         >
           Send invite
         </button>
       </div>
+
+      {role === "admin" ? (
+        <div className="form">
+          <StepUpFields idPrefix="invite-admin" value={inviteStepUp}
+            onChange={setInviteStepUp} totpEnabled={totpEnabled}
+            hint={t("stepup.adminInviteHint")} />
+        </div>
+      ) : null}
 
       {data && data.members.length > 0 ? (
         <ul className="plain-list">

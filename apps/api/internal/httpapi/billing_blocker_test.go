@@ -206,16 +206,25 @@ func TestApplyPaidInvoiceConcurrentAndRefundDowngrade(t *testing.T) {
 		sub.CurrentPeriodEnd.After(now.AddDate(0, 1, 1)) {
 		t.Fatalf("subscription after race: %+v", sub)
 	}
-	// Full refund of the granting payment: plan kept till period end,
-	// cancel scheduled.
+	// #76: refunding one of several paid payments (the race losers
+	// are double charges) must not cancel the legitimate
+	// subscription; only refunding every paid payment schedules
+	// Free at period end.
 	var granting store.Payment
+	refunded := 0
 	for _, pay := range pays {
-		if p, _ := st.PaymentByID(pay.ID); p.Status == "paid" {
-			granting = p
-			break
+		p, _ := st.PaymentByID(pay.ID)
+		if p.Status != "paid" {
+			continue
+		}
+		granting = p
+		_, _ = srv.applyRefund(&p, p.AmountMinor, "", "", now)
+		refunded++
+		sub, _ = st.SubscriptionByUser(userID)
+		if refunded < len(pays) && sub.CancelAtPeriodEnd {
+			t.Fatalf("refund %d/%d cancelled legitimate subscription", refunded, len(pays))
 		}
 	}
-	srv.applyRefund(&granting, granting.AmountMinor, "", now)
 	sub, _ = st.SubscriptionByUser(userID)
 	if sub.PlanSlug != "pro" || !sub.CancelAtPeriodEnd || sub.PendingPlanSlug != "free" {
 		t.Fatalf("refund must schedule Free at period end: %+v", sub)

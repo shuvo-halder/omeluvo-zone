@@ -225,6 +225,7 @@ type teamInviteRequest struct {
 	Email   string `json:"email"`
 	Role    string `json:"role"`
 	OwnerID string `json:"owner_id"`
+	stepUpFields
 }
 
 // handleCreateTeamInvite: POST /api/v1/team/invites
@@ -238,6 +239,10 @@ func (s *Server) handleCreateTeamInvite(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if !s.requireNotSuspended(w, actor) {
+		return
+	}
+	// Audit #77: inviting team members requires a verified email.
+	if !s.requireVerifiedEmail(w, actor) {
 		return
 	}
 	owner, actorRole, ok := s.teamManager(w, actor, req.OwnerID)
@@ -260,6 +265,12 @@ func (s *Server) handleCreateTeamInvite(w http.ResponseWriter, r *http.Request) 
 	// Admins manage member/viewer only; granting admin is owner-only.
 	if role == store.TeamRoleAdmin && actorRole != store.TeamRoleOwner {
 		writeError(w, http.StatusForbidden, "forbidden_role", "Only the account owner can grant the admin role.")
+		return
+	}
+	// Audit #77: granting admin (host shell over the account's VPS)
+	// is step-up gated.
+	if role == store.TeamRoleAdmin &&
+		!s.requireStepUp(w, r, actor, req.stepUpFields, "team_invite_admin") {
 		return
 	}
 	if strings.EqualFold(email, owner.Email) {

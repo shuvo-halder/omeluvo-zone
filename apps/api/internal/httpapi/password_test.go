@@ -107,7 +107,11 @@ func TestForgotResetPasswordFlow(t *testing.T) {
 		t.Fatalf("reset links logged = %d, want exactly 1 (known email only)", len(tokens))
 	}
 
-	// A second request supersedes the first link.
+	// A second request supersedes the first link (after the #77
+	// per-email cooldown; expire it directly instead of sleeping).
+	s.forgotMu.Lock()
+	delete(s.forgotLast, "reset@example.com")
+	s.forgotMu.Unlock()
 	if code, _ := doJSON(t, h, "POST", "/api/v1/auth/forgot-password", "",
 		map[string]any{"email": "reset@example.com"}); code != http.StatusOK {
 		t.Fatalf("second forgot: %d", code)
@@ -255,7 +259,7 @@ func TestChangePasswordRequiresTOTPWhenEnabled(t *testing.T) {
 		cfg.SecretEncryptionKey = "0123456789abcdef0123456789abcdef"
 	})
 	token := registerPhase5(t, h, "totp-change@example.com")
-	code, body := doJSON(t, h, "POST", "/api/v1/auth/2fa/enroll", token, nil)
+	code, body := doJSON(t, h, "POST", "/api/v1/auth/2fa/enroll", token, map[string]any{"password": "password123"})
 	if code != http.StatusOK {
 		t.Fatalf("enroll: %d %v", code, body)
 	}
