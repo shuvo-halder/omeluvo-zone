@@ -283,6 +283,23 @@ func CreatePayload(spec Spec) map[string]any {
 		addPort(pb)
 	}
 
+	// Resource floors/clamps (#78): a spec with MemoryMB/CPULimit
+	// <= 0 previously meant Docker "unlimited" — one app could eat
+	// the whole VPS. Default to a bounded cap; clamp absurd values.
+	memoryMB := spec.MemoryMB
+	if memoryMB <= 0 {
+		memoryMB = 512
+	}
+	if memoryMB > 256*1024 {
+		memoryMB = 256 * 1024
+	}
+	cpuLimit := spec.CPULimit
+	if cpuLimit <= 0 {
+		cpuLimit = 100 // one core
+	}
+	if cpuLimit > 6400 {
+		cpuLimit = 6400
+	}
 	pids := int64(512)
 	payload := map[string]any{
 		"Image":        spec.Image,
@@ -297,12 +314,12 @@ func CreatePayload(spec Spec) map[string]any {
 		"HostConfig": map[string]any{
 			"Binds":        binds,
 			"PortBindings": portBindings,
-			"Memory":       int64(spec.MemoryMB) * 1024 * 1024,
+			"Memory":       int64(memoryMB) * 1024 * 1024,
 			// MemorySwap == Memory: no swap beyond the RAM limit
 			// (#70; Docker's default allows 2x, so a runaway app
 			// swaps the whole VPS instead of OOMing in its cgroup).
-			"MemorySwap":  int64(spec.MemoryMB) * 1024 * 1024,
-			"NanoCpus":    int64(spec.CPULimit) * 10_000_000, // 100% = 1e9
+			"MemorySwap":  int64(memoryMB) * 1024 * 1024,
+			"NanoCpus":    int64(cpuLimit) * 10_000_000, // 100% = 1e9
 			"PidsLimit":   pids,
 			"CapDrop":     []string{"ALL"},
 			"CapAdd":      []string{"CHOWN", "DAC_OVERRIDE", "SETUID", "SETGID", "NET_BIND_SERVICE"},
@@ -338,15 +355,142 @@ func CreatePayload(spec Spec) map[string]any {
 	return payload
 }
 
+// ContainerInfo is the ownership-relevant slice of inspect output.
+type ContainerInfo struct {
+	ID     string
+	Name   string // without leading /
+	Image  string
+	Status string
+	Health string
+	IP     string
+	Labels map[string]string
+}
+
+// InspectFull returns ID/name/image/state/health/IP/labels.
+func (c *Client) InspectFull(ctx context.Context, idOrName string) (ContainerInfo, error) {
+	resp, err := c.do(ctx, http.MethodGet, "/containers/"+url.PathEscape(idOrName)+"/json", nil)
+	if err != nil {
+		return ContainerInfo{}, err
+	}
+	defer resp.Body.Close()
+	if err := check(resp, http.StatusOK); err != nil {
+		return ContainerInfo{}, err
+	}
+	var out struct {
+		ID     string `json:"Id"`
+		Name   string `json:"Name"`
+		Config struct {
+			Image  string            `json:"Image"`
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+		State struct {
+			Status string `json:"Status"`
+			Health *struct {
+				Status string `json:"Status"`
+			} `json:"Health"`
+		} `json:"State"`
+		NetworkSettings struct {
+			IPAddress string `json:"IPAddress"`
+			Networks  map[string]struct {
+				IPAddress string `json:"IPAddress"`
+			} `json:"Networks"`
+		} `json:"NetworkSettings"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return ContainerInfo{}, err
+	}
+	info := ContainerInfo{
+		ID: out.ID, Name: strings.TrimPrefix(out.Name, "/"),
+		Image: out.Config.Image, Status: out.State.Status,
+		Labels: out.Config.Labels, IP: out.NetworkSettings.IPAddress,
+	}
+	if out.State.Health != nil {
+		info.Health = out.State.Health.Status
+	}
+	if info.IP == "" {
+		names := make([]string, 0, len(out.NetworkSettings.Networks))
+		for name := range out.NetworkSettings.Networks {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if v := out.NetworkSettings.Networks[name].IPAddress; v != "" {
+				info.IP = v
+				break
+			}
+		}
+	}
+	return info, nil
+}
+
+// OwnedBy reports whether an existing container may be treated as
+// ours for spec (#78): the omeluvo labels must match when present.
+// A container with no omeluvo server-id label is only adoptable
+// when its name is exactly the deterministic oz- name we asked for
+// (pre-label legacy containers / recreate flow); a container
+// labelled for a DIFFERENT app, or an unlabelled container squatting
+// a name that is not our deterministic name, is never force-removed
+// or adopted.
+func OwnedBy(info ContainerInfo, spec Spec, wantName string) bool {
+	if sid := info.Labels["omeluvo.zone/server-id"]; sid != "" {
+		return spec.ServerID != "" && sid == spec.ServerID
+	}
+	if spec.ServerID == "" {
+		// Proxy: require the proxy label, or an unlabelled legacy
+		// oz-proxy (name is ours by construction).
+		return info.Labels["omeluvo.zone/proxy"] == "true" || info.Name == wantName
+	}
+	return info.Name == wantName && strings.HasPrefix(info.Name, "oz-")
+}
+
+// ValidateBind checks one volume bind (#78): volume names are a
+// single safe token; mounts are absolute container paths without
+// ':' (bind-option injection) or NUL.
+func ValidateBind(v VolumeBind) error {
+	if v.Volume == "" || len(v.Volume) > 128 {
+		return fmt.Errorf("invalid volume name %q", v.Volume)
+	}
+	for i, r := range v.Volume {
+		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '_' || r == '.' || r == '-'
+		if !ok || i == 0 && !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+			return fmt.Errorf("invalid volume name %q", v.Volume)
+		}
+	}
+	if !strings.HasPrefix(v.Mount, "/") || strings.ContainsAny(v.Mount, ":\x00") {
+		return fmt.Errorf("invalid volume mount %q", v.Mount)
+	}
+	for _, seg := range strings.Split(v.Mount, "/") {
+		if seg == ".." {
+			return fmt.Errorf("invalid volume mount %q", v.Mount)
+		}
+	}
+	return nil
+}
+
 // Create creates (but does not start) the container; returns its ID.
-// An existing container with the same deterministic name is removed first.
+// An existing container with the same deterministic name is removed
+// first — but only when it is provably ours (OwnedBy, #78); a
+// foreign container squatting the name is an error, never a
+// force-remove.
 func (c *Client) Create(ctx context.Context, spec Spec) (string, error) {
 	name := spec.ContainerName
 	if name == "" {
 		name = ContainerName(spec.ServerID)
 	}
-	if id, _, err := c.Inspect(ctx, name); err == nil && id != "" {
-		_ = c.Remove(ctx, id, false)
+	for _, v := range spec.Volumes {
+		if err := ValidateBind(v); err != nil {
+			return "", err
+		}
+	}
+	if info, err := c.InspectFull(ctx, name); err == nil && info.ID != "" {
+		if !OwnedBy(info, spec, name) {
+			return "", fmt.Errorf("container name %s is taken by an unmanaged container (id %.12s, image %s); refusing to remove it",
+				name, info.ID, info.Image)
+		}
+		if err := c.Remove(ctx, info.ID, false); err != nil {
+			return "", fmt.Errorf("remove previous container %s: %w", name, err)
+		}
 	}
 	resp, err := c.do(ctx, http.MethodPost,
 		"/containers/create?name="+url.QueryEscape(name), CreatePayload(spec))
@@ -468,31 +612,80 @@ func (c *Client) StreamLogs(ctx context.Context, id string, tail int, onLine fun
 	return demuxLogs(resp.Body, onLine)
 }
 
+// maxLogLineBytes caps one pending console line (#78): a container
+// printing an endless line without '\n' previously grew the agent's
+// pending buffer without bound. Overlong lines are flushed in
+// truncated chunks and the remainder discarded until the newline.
+const maxLogLineBytes = 64 << 10
+
+type logLineSplitter struct {
+	pending    strings.Builder
+	discarding bool // inside an overlong line: drop until '\n'
+	onLine     func(string)
+}
+
+func (l *logLineSplitter) emit(chunk []byte) {
+	for len(chunk) > 0 {
+		if l.discarding {
+			i := indexByte(chunk, '\n')
+			if i < 0 {
+				return
+			}
+			chunk = chunk[i+1:]
+			l.discarding = false
+			continue
+		}
+		i := indexByte(chunk, '\n')
+		if i < 0 {
+			l.pending.Write(chunk)
+			if l.pending.Len() > maxLogLineBytes {
+				l.onLine(l.pending.String()[:maxLogLineBytes] + "…[truncated]")
+				l.pending.Reset()
+				l.discarding = true
+			}
+			return
+		}
+		l.pending.Write(chunk[:i])
+		line := l.pending.String()
+		if len(line) > maxLogLineBytes {
+			line = line[:maxLogLineBytes] + "…[truncated]"
+		}
+		l.onLine(strings.TrimRight(line, "\r"))
+		l.pending.Reset()
+		chunk = chunk[i+1:]
+	}
+}
+
+func (l *logLineSplitter) flush() {
+	if l.pending.Len() > 0 {
+		line := l.pending.String()
+		if len(line) > maxLogLineBytes {
+			line = line[:maxLogLineBytes] + "…[truncated]"
+		}
+		l.onLine(line)
+		l.pending.Reset()
+	}
+}
+
+func indexByte(b []byte, c byte) int {
+	for i, v := range b {
+		if v == c {
+			return i
+		}
+	}
+	return -1
+}
+
 // demuxLogs reads Docker's multiplexed log stream (or plain text when the
 // stream is not framed) and emits complete lines.
 func demuxLogs(r io.Reader, onLine func(string)) error {
 	br := bufio.NewReader(r)
-	var pending strings.Builder
-	emit := func(chunk []byte) {
-		pending.Write(chunk)
-		for {
-			s := pending.String()
-			i := strings.IndexByte(s, '\n')
-			if i < 0 {
-				return
-			}
-			onLine(strings.TrimRight(s[:i], "\r"))
-			pending.Reset()
-			pending.WriteString(s[i+1:])
-		}
-	}
+	splitter := &logLineSplitter{onLine: onLine}
 	header := make([]byte, 8)
 	for {
 		_, err := io.ReadFull(br, header)
 		if err != nil {
-			if pending.Len() > 0 {
-				onLine(pending.String())
-			}
+			splitter.flush()
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
 				return nil
 			}
@@ -501,17 +694,15 @@ func demuxLogs(r io.Reader, onLine func(string)) error {
 		// Frame header: stream byte 0/1/2, 3 zero bytes, uint32 length.
 		if header[0] > 2 || header[1] != 0 || header[2] != 0 || header[3] != 0 {
 			// Not framed (TTY container): treat as plain text.
-			emit(header)
+			splitter.emit(header)
 			buf := make([]byte, 4096)
 			for {
 				n, rerr := br.Read(buf)
 				if n > 0 {
-					emit(buf[:n])
+					splitter.emit(buf[:n])
 				}
 				if rerr != nil {
-					if pending.Len() > 0 {
-						onLine(pending.String())
-					}
+					splitter.flush()
 					if rerr == io.EOF {
 						return nil
 					}
@@ -523,11 +714,24 @@ func demuxLogs(r io.Reader, onLine func(string)) error {
 		if size > 16<<20 {
 			return fmt.Errorf("docker log frame too large: %d", size)
 		}
-		payload := make([]byte, size)
-		if _, err := io.ReadFull(br, payload); err != nil {
-			return err
+		// Stream the frame in bounded pieces instead of allocating
+		// the whole (up to 16 MiB) payload at once.
+		remaining := int64(size)
+		buf := make([]byte, 32<<10)
+		for remaining > 0 {
+			want := int64(len(buf))
+			if remaining < want {
+				want = remaining
+			}
+			n, rerr := io.ReadFull(br, buf[:want])
+			if n > 0 {
+				splitter.emit(buf[:n])
+				remaining -= int64(n)
+			}
+			if rerr != nil {
+				return rerr
+			}
 		}
-		emit(payload)
 	}
 }
 
@@ -709,58 +913,28 @@ func (c *Client) RemoveVolume(ctx context.Context, name string) error {
 // InspectDetail returns ID, state, health status ("" = no healthcheck)
 // and the first network IP of a container (audit #13 readiness).
 func (c *Client) InspectDetail(ctx context.Context, idOrName string) (id, status, health, ip string, err error) {
-	resp, err := c.do(ctx, http.MethodGet, "/containers/"+url.PathEscape(idOrName)+"/json", nil)
+	info, err := c.InspectFull(ctx, idOrName)
 	if err != nil {
 		return "", "", "", "", err
 	}
-	defer resp.Body.Close()
-	if err := check(resp, http.StatusOK); err != nil {
-		return "", "", "", "", err
-	}
-	var out struct {
-		ID    string `json:"Id"`
-		State struct {
-			Status string `json:"Status"`
-			Health *struct {
-				Status string `json:"Status"`
-			} `json:"Health"`
-		} `json:"State"`
-		NetworkSettings struct {
-			IPAddress string `json:"IPAddress"`
-			Networks  map[string]struct {
-				IPAddress string `json:"IPAddress"`
-			} `json:"Networks"`
-		} `json:"NetworkSettings"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", "", "", "", err
-	}
-	if out.State.Health != nil {
-		health = out.State.Health.Status
-	}
-	ip = out.NetworkSettings.IPAddress
-	if ip == "" {
-		// Deterministic pick: smallest network name with an IP.
-		names := make([]string, 0, len(out.NetworkSettings.Networks))
-		for name := range out.NetworkSettings.Networks {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			if v := out.NetworkSettings.Networks[name].IPAddress; v != "" {
-				ip = v
-				break
-			}
-		}
-	}
-	return out.ID, out.State.Status, health, ip, nil
+	return info.ID, info.Status, info.Health, info.IP, nil
 }
 
 // BuildImage builds an image from a tar build context via the Engine
 // API (POST /build), streaming build output lines to onLine. Embedded
 // stream errors are surfaced (audit #13 git deploy).
 func (c *Client) BuildImage(ctx context.Context, image string, contextTar io.Reader, onLine func(string)) error {
-	q := url.Values{"t": {image}, "dockerfile": {"Dockerfile"}, "rm": {"1"}}
+	// Build resource limits (#78): a hostile/broken Dockerfile must
+	// not consume the whole VPS. Network stays default (builds pull
+	// base images / npm packages); CPU/memory are capped. The caller
+	// additionally bounds wall-clock with a context timeout.
+	q := url.Values{
+		"t": {image}, "dockerfile": {"Dockerfile"}, "rm": {"1"},
+		"memory":    {fmt.Sprint(2 << 30)}, // 2 GiB
+		"memswap":   {fmt.Sprint(2 << 30)}, // no swap beyond RAM
+		"cpuperiod": {"100000"},
+		"cpuquota":  {"200000"}, // 2 cores
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		"http://docker/build?"+q.Encode(), contextTar)
 	if err != nil {

@@ -33,19 +33,33 @@ func TestConfinement(t *testing.T) {
 		if err := r.WriteText(p, "x"); err == nil {
 			t.Errorf("WriteText(%q) escaped confinement", p)
 		}
-		if err := r.Delete(p); err == nil {
-			t.Errorf("Delete(%q) escaped confinement", p)
+		if p != "link.txt" {
+			// Deleting a symlink itself is safe (unlinkat, never
+			// followed, #78) and allowed so planted links can be
+			// removed; verified below.
+			if err := r.Delete(p); err == nil {
+				t.Errorf("Delete(%q) escaped confinement", p)
+			}
 		}
 	}
 	if data, _ := os.ReadFile(filepath.Join(outside, "secret.txt")); string(data) != "secret" {
 		t.Fatal("outside file was modified")
 	}
-	// Normal + internal-symlink paths work.
+	// Normal paths work. Symlinked components are refused even when
+	// they point back inside (#78 fd-relative O_NOFOLLOW walk: the
+	// agent cannot prove where a link pointed at open time).
 	if got, err := r.ReadText("site/index.html"); err != nil || !strings.Contains(got, "hi") {
 		t.Fatalf("read site: %q %v", got, err)
 	}
-	if _, err := r.ReadText("inner/index.html"); err != nil {
-		t.Fatalf("internal symlink read: %v", err)
+	if _, err := r.ReadText("inner/index.html"); err == nil {
+		t.Fatal("internal symlink component must be refused")
+	}
+	// Deleting the escaping symlink removes the link, not the target.
+	if err := r.Delete("link.txt"); err != nil {
+		t.Fatalf("delete symlink itself: %v", err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(outside, "secret.txt")); string(data) != "secret" {
+		t.Fatal("outside file was modified by symlink delete")
 	}
 	if err := r.WriteText("site/new.txt", "hello"); err != nil {
 		t.Fatal(err)

@@ -22,8 +22,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -76,7 +78,8 @@ func inferServicePort(svc ServiceSpec) int {
 
 // serviceReady reports whether one service is ready right now.
 func (m *Manager) serviceReady(ctx context.Context, spec ServerSpec, svc ServiceSpec) (bool, string) {
-	_, status, health, ip, err := m.docker.InspectDetail(ctx, serviceContainer(spec.ID, svc.Name))
+	info, err := m.ownedInspect(ctx, spec, serviceContainer(spec.ID, svc.Name))
+	status, health, ip := info.Status, info.Health, info.IP
 	if err != nil {
 		return false, fmt.Sprintf("service %s not found", svc.Name)
 	}
@@ -167,11 +170,11 @@ func (m *Manager) handleServiceStatus(ctx context.Context, cmd Command) {
 			ContainerPort: inferServicePort(svc), DependsOn: svc.DependsOn,
 			Status: "missing",
 		}
-		if id, status, health, _, err := m.docker.InspectDetail(ctx, serviceContainer(spec.ID, svc.Name)); err == nil {
-			item.ContainerID = id
-			item.Status = status
-			item.Health = health
-			if st, err := m.docker.Stats(ctx, id); err == nil {
+		if info, err := m.ownedInspect(ctx, spec, serviceContainer(spec.ID, svc.Name)); err == nil {
+			item.ContainerID = info.ID
+			item.Status = info.Status
+			item.Health = info.Health
+			if st, err := m.docker.Stats(ctx, info.ID); err == nil {
 				item.Stats = &Stats{CPUPercent: st.CPUPercent, MemoryMB: st.MemoryMB,
 					MemoryPct: st.MemoryPct, NetRxMB: st.NetRxMB, NetTxMB: st.NetTxMB}
 			}
@@ -340,18 +343,106 @@ func (m *Manager) handleGitDeploy(ctx context.Context, cmd Command) {
 	m.resultData(cmd, data, nil)
 }
 
+var (
+	gitBranchRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`)
+	gitImageRe  = regexp.MustCompile(`^oz-git-[a-z0-9][a-z0-9-]*(:[A-Za-z0-9._-]+)?$`)
+)
+
+// validateGitDeployRequest re-validates panel-supplied deploy params
+// agent-side (#78): the panel checks these too, but the agent must
+// not trust the channel for host-command-adjacent inputs. Repo must
+// be https on a public host (no loopback/private/metadata, no
+// embedded credentials); a GitHub token is only ever used with
+// github.com. (Public non-GitHub https repos stay supported, as the
+// panel allows them; the credential helper below is what is scoped
+// to github.com.)
+func validateGitDeployRequest(req gitDeployRequest, branch string) error {
+	u, err := url.Parse(strings.TrimSpace(req.RepoURL))
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return errors.New("repository URL must be an https URL")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("repository URL must not contain credentials, query or fragment")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return errors.New("repository host must be a public host")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+			ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return errors.New("repository host must be a public IP address")
+		}
+	} else {
+		// Best-effort rebinding check: if the host resolves and any
+		// address is non-public, refuse. Lookup failure is left to
+		// git to surface (offline DNS must not mask the real error).
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		addrs, lerr := net.DefaultResolver.LookupIPAddr(ctx, host)
+		cancel()
+		if lerr == nil {
+			for _, a := range addrs {
+				if a.IP.IsLoopback() || a.IP.IsPrivate() || a.IP.IsLinkLocalUnicast() ||
+					a.IP.IsUnspecified() || a.IP.IsMulticast() {
+					return errors.New("repository host resolves to a non-public address")
+				}
+			}
+		}
+	}
+	if req.GitHubToken != "" && host != "github.com" {
+		return errors.New("a GitHub token can only be used with a github.com repository URL")
+	}
+	if !gitBranchRe.MatchString(branch) || strings.Contains(branch, "..") ||
+		strings.HasSuffix(branch, "/") || strings.HasSuffix(branch, ".lock") {
+		return errors.New("invalid branch name")
+	}
+	if !gitImageRe.MatchString(req.Image) {
+		return errors.New("invalid deploy image tag")
+	}
+	if req.Port < 0 || req.Port > 65535 {
+		return errors.New("invalid app port")
+	}
+	return nil
+}
+
 // gitCloneArgs builds the clone argv + env. With a token, git gets a
-// credential helper that echoes x-access-token / $OZ_GIT_TOKEN; the
-// token value itself is only in the child environment.
+// credential helper that echoes x-access-token / $OZ_GIT_TOKEN ONLY
+// when git asks for https://github.com (#78): the helper reads the
+// protocol/host git passes on stdin, so a redirect/submodule/other
+// host can never harvest the token. The token value itself is only
+// in the child environment. Transports are pinned to https so
+// ext::/file:// style URLs can never execute or read local paths.
 func gitCloneArgs(req gitDeployRequest, branch, cloneDir string) (args, env []string) {
 	env = []string{"GIT_TERMINAL_PROMPT=0"}
+	args = append(args, "-c", "protocol.allow=never", "-c", "protocol.https.allow=always")
 	if req.GitHubToken != "" {
 		args = append(args, "-c",
-			`credential.helper=!f() { echo username=x-access-token; echo "password=$OZ_GIT_TOKEN"; }; f`)
+			`credential.helper=!f() { p=""; h=""; while IFS='=' read -r k v; do case "$k" in protocol) p="$v";; host) h="$v";; esac; done; if [ "$p" = "https" ] && [ "$h" = "github.com" ]; then echo username=x-access-token; echo "password=$OZ_GIT_TOKEN"; fi; }; f`)
 		env = append(env, "OZ_GIT_TOKEN="+req.GitHubToken)
 	}
 	args = append(args, "clone", "--depth", "1", "--branch", branch, "--", req.RepoURL, cloneDir)
 	return args, env
+}
+
+// cloneSizeCap bounds a cloned repo on disk (#78); the build
+// context itself is separately capped at 200MB in tarBuildContext.
+const cloneSizeCap = 1 << 30 // 1 GiB
+
+func checkCloneSize(dir string) error {
+	var total int64
+	err := filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
+		if err != nil {
+			return nil
+		}
+		if info.Mode().IsRegular() {
+			total += info.Size()
+			if total > cloneSizeCap {
+				return fmt.Errorf("repository too large to deploy (max %d bytes cloned)", cloneSizeCap)
+			}
+		}
+		return nil
+	})
+	return err
 }
 
 func redactGitToken(s, token string) string {
@@ -372,6 +463,9 @@ func (m *Manager) gitDeploy(ctx context.Context, req gitDeployRequest, log *depl
 	branch := req.Branch
 	if branch == "" {
 		branch = "main"
+	}
+	if err := validateGitDeployRequest(req, branch); err != nil {
+		return "", err
 	}
 	dir, err := os.MkdirTemp("", "oz-git-deploy-*")
 	if err != nil {
@@ -401,6 +495,9 @@ func (m *Manager) gitDeploy(ctx context.Context, req gitDeployRequest, log *depl
 			hint = "public repository required, or save a GitHub token for a private repo; also check branch"
 		}
 		return "", fmt.Errorf("git clone failed (exit %d) — %s %q", exit, hint, branch)
+	}
+	if err := checkCloneSize(cloneDir); err != nil {
+		return "", err
 	}
 	commitOut, _, _ := runner.Run(ctx, "git", "-C", cloneDir, "rev-parse", "HEAD")
 	commit := strings.TrimSpace(commitOut)

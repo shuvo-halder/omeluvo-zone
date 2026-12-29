@@ -83,8 +83,17 @@ const envMask = "••••••••"
 
 // toServerJSONFor renders an app for actor, marking shared team access
 // and redacting env values for viewers, masking them for members.
-func (s *Server) toServerJSONFor(actor store.User, srv store.Server) serverJSON {
+// API-key auth (any scope, audit #77) also gets masked env: a leaked
+// read key must not become a decrypted-secrets dump via app detail.
+func (s *Server) toServerJSONFor(r *http.Request, actor store.User, srv store.Server) serverJSON {
 	out := s.toServerJSON(srv)
+	if isAPIKeyAuth(r) {
+		for k, v := range out.Env {
+			if v != "" {
+				out.Env[k] = envMask
+			}
+		}
+	}
 	if role, ok := s.teamRole(actor, srv.OwnerID); ok {
 		out.Role = role
 		out.Shared = role != store.TeamRoleOwner
@@ -534,7 +543,7 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 	s.emitWebhook(owner.ID, "app.created", map[string]any{"app_id": srv.ID, "name": srv.Name, "node_id": node.ID, "template": tpl.Slug})
 	if gitCfg != nil {
 		dep := s.startDeployment(user, srv)
-		resp := map[string]any{"server": s.toServerJSONFor(user, srv), "app": s.toServerJSONFor(user, srv),
+		resp := map[string]any{"server": s.toServerJSONFor(r, user, srv), "app": s.toServerJSONFor(r, user, srv),
 			"deployment": deploymentJSON(dep)}
 		if domain != "" {
 			resp["dns"] = dnsGuidance(domain, node)
@@ -553,7 +562,7 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		s.audit(user.ID, "domain.attach", srv.ID+" "+domain)
 	}
 
-	resp := map[string]any{"server": s.toServerJSONFor(user, srv), "app": s.toServerJSONFor(user, srv)}
+	resp := map[string]any{"server": s.toServerJSONFor(r, user, srv), "app": s.toServerJSONFor(r, user, srv)}
 	plainSrv := srv
 	plainSrv.Secrets = secrets // shown once, never stored in plaintext
 	plainSrv.Env = env
@@ -647,7 +656,7 @@ func (s *Server) handleListServersV1(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]serverJSON, 0, len(servers))
 	for _, srv := range servers {
-		out = append(out, s.toServerJSONFor(user, srv))
+		out = append(out, s.toServerJSONFor(r, user, srv))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"servers": out, "apps": out})
 }
@@ -657,7 +666,7 @@ func (s *Server) handleGetServer(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	app := s.toServerJSONFor(user, srv)
+	app := s.toServerJSONFor(r, user, srv)
 	writeJSON(w, http.StatusOK, map[string]any{"server": app, "app": app})
 }
 
@@ -684,14 +693,14 @@ func (s *Server) handleServerPower(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "validation_error", "action must be start, stop, restart or kill.")
 		return
 	}
-	if !s.hub.SendCommand(srv.NodeID, AgentCommand{Action: action, Server: s.specFor(srv)}) {
+	if !s.hub.SendCommand(srv.NodeID, AgentCommand{Action: action, Server: s.specForAction(srv, action)}) {
 		writeError(w, http.StatusServiceUnavailable, "node_offline", "VPS agent is not connected.")
 		return
 	}
 	_ = s.store.UpdateServerState(srv.ID, next, "")
 	s.audit(user.ID, "server.power."+action, srv.ID+" "+srv.Name)
 	srv.Status = next
-	app := s.toServerJSONFor(user, srv)
+	app := s.toServerJSONFor(r, user, srv)
 	writeJSON(w, http.StatusAccepted, map[string]any{"server": app, "app": app})
 }
 
@@ -702,7 +711,7 @@ func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
 	}
 	// Best effort: tell the agent to remove containers+volumes+network. The
 	// record is deleted regardless so a dead VPS cannot trap the quota.
-	sent := s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "remove", Server: s.specFor(srv)})
+	sent := s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "remove", Server: s.specForAction(srv, "remove")})
 	for _, d := range s.store.ListDomainsByServer(srv.ID) {
 		_ = s.store.DeleteDomain(srv.ID, d.Hostname)
 	}
@@ -723,7 +732,7 @@ func (s *Server) handleServerStats(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "stats", Server: s.specFor(srv)})
+	s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "stats", Server: s.specForAction(srv, "stats")})
 	if stats, found := s.hub.LastStats(srv.ID); found {
 		writeJSON(w, http.StatusOK, map[string]any{"stats": stats, "status": srv.Status})
 		return
@@ -786,7 +795,7 @@ func (s *Server) handleAttachDomain(w http.ResponseWriter, r *http.Request) {
 	s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "create", Server: s.specFor(srv)})
 	s.syncProxy(srv.NodeID, srv.ID)
 	node, _ := s.store.NodeByID(srv.NodeID)
-	app := s.toServerJSONFor(user, srv)
+	app := s.toServerJSONFor(r, user, srv)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"server": app, "app": app, "dns": dnsGuidance(hostname, node),
 	})
@@ -810,7 +819,7 @@ func (s *Server) handleDetachDomain(w http.ResponseWriter, r *http.Request) {
 	if s.hub.AgentOnline(srv.NodeID) {
 		s.syncProxy(srv.NodeID, srv.ID)
 	}
-	app := s.toServerJSONFor(user, srv)
+	app := s.toServerJSONFor(r, user, srv)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "server": app, "app": app})
 }
 
@@ -886,7 +895,7 @@ func (s *Server) handleUpdateEnv(w http.ResponseWriter, r *http.Request) {
 			srv.Status = store.ServerStatusStarting
 		}
 	}
-	app := s.toServerJSONFor(user, srv)
+	app := s.toServerJSONFor(r, user, srv)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"server": app, "app": app, "applied": applied,
 		"note": "Env vars apply on recreate; if the VPS is offline they apply on next start.",
@@ -933,6 +942,6 @@ func (s *Server) handlePublicPort(w http.ResponseWriter, r *http.Request) {
 	if s.hub.AgentOnline(srv.NodeID) {
 		applied = s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "create", Server: s.specFor(srv)})
 	}
-	app := s.toServerJSONFor(user, srv)
+	app := s.toServerJSONFor(r, user, srv)
 	writeJSON(w, http.StatusOK, map[string]any{"server": app, "app": app, "applied": applied})
 }

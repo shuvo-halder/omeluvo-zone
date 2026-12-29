@@ -220,7 +220,7 @@ func (s *Server) runDeployment(dep store.Deployment, srv store.Server) {
 	}
 	payload, _ := json.Marshal(payloadMap)
 	msg, delivered, timedOut := s.hub.SendRequest(srv.NodeID, AgentCommand{
-		Action: "git_deploy", Server: s.specFor(srv), Payload: payload,
+		Action: "git_deploy", Server: s.specForAction(srv, "git_deploy"), Payload: payload,
 	}, 20*time.Minute)
 	if !delivered || timedOut {
 		reason := "agent offline during deploy"
@@ -350,7 +350,7 @@ func (s *Server) handleUpdateGitConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(user.ID, "app.git.update", srv.ID+" "+git.RepoURL+"@"+git.Branch+
 		fmt.Sprintf(" token_set=%v", srv.GitTokenEnc != ""))
-	app := s.toServerJSONFor(user, srv)
+	app := s.toServerJSONFor(r, user, srv)
 	writeJSON(w, http.StatusOK, map[string]any{"app": app, "server": app,
 		"note": "Saved. Redeploy to build and run the new config."})
 }
@@ -366,7 +366,7 @@ func (s *Server) handleAppServices(w http.ResponseWriter, r *http.Request) {
 	if s.hub.AgentOnline(srv.NodeID) {
 		raw, _ := json.Marshal(map[string]any{})
 		msg, delivered, timedOut := s.hub.SendRequest(srv.NodeID, AgentCommand{
-			Action: "service_status", Server: s.specFor(srv), Payload: raw,
+			Action: "service_status", Server: s.specForAction(srv, "service_status"), Payload: raw,
 		}, 30*time.Second)
 		if delivered && !timedOut && (msg.OK == nil || *msg.OK) && len(msg.Data) > 0 {
 			var out map[string]any

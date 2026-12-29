@@ -43,7 +43,7 @@ func TestTOTPReplayRejectedAndAudited(t *testing.T) {
 		t.Fatalf("bad login: %d", code)
 	}
 
-	code, body := doJSON(t, h, "POST", "/api/v1/auth/2fa/enroll", token, nil)
+	code, body := doJSON(t, h, "POST", "/api/v1/auth/2fa/enroll", token, map[string]any{"password": "password123"})
 	if code != http.StatusOK {
 		t.Fatalf("enroll: %d %v", code, body)
 	}

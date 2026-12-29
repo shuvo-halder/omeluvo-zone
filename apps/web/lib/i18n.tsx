@@ -200,6 +200,18 @@ const en: Dict = {
   "apps.searchApps": "Search your apps…",
   "apps.noMatch": "No apps match your search.",
   "billing.printInvoice": "Print invoice",
+  "stepup.hint": "For security, confirm your current password to continue.",
+  "stepup.hintTotp": "For security, confirm your current password and a current authenticator (or recovery) code to continue.",
+  "stepup.password": "Current password",
+  "stepup.code": "Authenticator code",
+  "stepup.codePlaceholder": "6-digit code or recovery code",
+  "stepup.required": "Confirm your current password (and authenticator code if 2FA is on) to continue. Check both and try again.",
+  "stepup.emailNotVerified": "Verify your email address first (check your inbox for the verification link, or resend it from Settings), then try again.",
+  "stepup.adminInviteHint": "Granting admin gives host-level access to your VPS, so confirm your current password (and authenticator code if 2FA is on).",
+  "settings.smtpSecretClearWarning": "Warning: if you change the SMTP host or username without re-entering the password, the saved password is cleared for security — enter it again before saving.",
+  "settings.s3SecretClearWarning": "Warning: if you change the S3 endpoint without re-entering the secret key, the saved secret key is cleared for security — enter it again before saving.",
+  "settings.passwordKeysRevoked": "Changing or resetting your password also revokes all your API keys.",
+  "settings.passwordChangedKeysRevoked": "Password changed. Other sessions have been signed out and all API keys have been revoked.",
 };
 
 const bn: Dict = {
@@ -366,6 +378,18 @@ const bn: Dict = {
   "apps.searchApps": "আপনার অ্যাপ খুঁজুন…",
   "apps.noMatch": "খোঁজার সাথে মিলে এমন অ্যাপ নেই।",
   "billing.printInvoice": "ইনভয়েস প্রিন্ট করুন",
+  "stepup.hint": "নিরাপত্তার জন্য চালিয়ে যেতে আপনার বর্তমান পাসওয়ার্ড নিশ্চিত করুন।",
+  "stepup.hintTotp": "নিরাপত্তার জন্য চালিয়ে যেতে আপনার বর্তমান পাসওয়ার্ড এবং authenticator (বা recovery) কোড নিশ্চিত করুন।",
+  "stepup.password": "বর্তমান পাসওয়ার্ড",
+  "stepup.code": "Authenticator কোড",
+  "stepup.codePlaceholder": "6-সংখ্যার কোড বা recovery কোড",
+  "stepup.required": "চালিয়ে যেতে আপনার বর্তমান পাসওয়ার্ড (এবং 2FA চালু থাকলে authenticator কোড) নিশ্চিত করুন। দুটোই যাচাই করে আবার চেষ্টা করুন।",
+  "stepup.emailNotVerified": "আগে আপনার ইমেইল ঠিকানা যাচাই করুন (ইনবক্সে verification link দেখুন, অথবা Settings থেকে আবার পাঠান), তারপর আবার চেষ্টা করুন।",
+  "stepup.adminInviteHint": "Admin দিলে আপনার VPS-এ host-level access পাওয়া যায়, তাই আপনার বর্তমান পাসওয়ার্ড (এবং 2FA চালু থাকলে authenticator কোড) নিশ্চিত করুন।",
+  "settings.smtpSecretClearWarning": "সতর্কতা: পাসওয়ার্ড আবার না দিয়ে SMTP host বা username বদলালে নিরাপত্তার জন্য সংরক্ষিত পাসওয়ার্ড মুছে যাবে — সেভ করার আগে আবার পাসওয়ার্ড দিন।",
+  "settings.s3SecretClearWarning": "সতর্কতা: secret key আবার না দিয়ে S3 endpoint বদলালে নিরাপত্তার জন্য সংরক্ষিত secret key মুছে যাবে — সেভ করার আগে আবার secret key দিন।",
+  "settings.passwordKeysRevoked": "পাসওয়ার্ড বদলালে বা reset করলে আপনার সব API key-ও বাতিল হয়ে যাবে।",
+  "settings.passwordChangedKeysRevoked": "পাসওয়ার্ড বদলানো হয়েছে। অন্য সব session sign out হয়েছে এবং সব API key বাতিল হয়েছে।",
 };
 
 const dictionaries: Record<Locale, Dict> = { en, bn };

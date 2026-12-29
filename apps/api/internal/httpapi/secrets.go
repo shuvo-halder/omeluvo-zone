@@ -89,5 +89,13 @@ func (s *Server) decryptSecret(stored string) (string, error) {
 		plain, err := gcm.Open(nil, data[:gcm.NonceSize()], data[gcm.NonceSize():], nil)
 		return string(plain), err
 	}
-	return stored, nil // legacy plaintext (pre-Phase 5; migrated at startup)
+	// Legacy plaintext (pre-Phase 5, no prefix). The startup sweep
+	// (MigratePlaintextSecrets) re-encrypts these; anything still
+	// unprefixed in production was written outside the panel or the
+	// sweep could not run — refuse it like plain: (audit #80)
+	// instead of silently trusting plaintext at rest.
+	if s.cfg.IsProduction() {
+		return "", fmt.Errorf("stored secret is legacy plaintext, which is not accepted in production; re-enter it in Settings")
+	}
+	return stored, nil
 }

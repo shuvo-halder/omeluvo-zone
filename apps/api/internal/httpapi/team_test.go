@@ -80,7 +80,7 @@ func (f *teamFixture) inviteToken(t *testing.T) string {
 func (f *teamFixture) inviteAndAccept(t *testing.T, ownerToken, email, role string) (string, string) {
 	t.Helper()
 	code, body := doJSON(t, f.h, "POST", "/api/v1/team/invites", ownerToken,
-		map[string]any{"email": email, "role": role})
+		map[string]any{"email": email, "role": role, "password": "password123"})
 	if code != http.StatusCreated {
 		t.Fatalf("invite %s %s: %d %v", email, role, code, body)
 	}

@@ -21,7 +21,38 @@ import (
 const (
 	passwordResetKind = "password_reset"
 	passwordResetTTL  = time.Hour
+	// forgotPasswordCooldown is the per-email minimum gap between
+	// reset mails (audit #77): repeat requests inside the window get
+	// the same generic 200 but send nothing and — crucially — do not
+	// invalidate the fresh token from the first request, so mail
+	// flooding cannot be used to kill a victim's reset link.
+	forgotPasswordCooldown = 60 * time.Second
 )
+
+// claimForgotSlot atomically records a forgot-password attempt for
+// email and reports whether a reset mail may be sent now. Keyed by
+// email whether or not the account exists, so the cooldown itself
+// cannot be used to enumerate accounts. In-memory: with multiple API
+// replicas the effective cooldown is per replica (same caveat as WS
+// tickets); the per-IP auth rate limit still applies globally-ish.
+func (s *Server) claimForgotSlot(email string, now time.Time) bool {
+	s.forgotMu.Lock()
+	defer s.forgotMu.Unlock()
+	if s.forgotLast == nil {
+		s.forgotLast = map[string]time.Time{}
+	}
+	if last, ok := s.forgotLast[email]; ok && now.Sub(last) < forgotPasswordCooldown {
+		return false
+	}
+	// Opportunistic prune so the map cannot grow without bound.
+	for e, last := range s.forgotLast {
+		if now.Sub(last) >= forgotPasswordCooldown {
+			delete(s.forgotLast, e)
+		}
+	}
+	s.forgotLast[email] = now
+	return true
+}
 
 // handleForgotPassword always returns the same generic 200. Rate
 // limiting is the auth bucket in ratelimit.go (per IP).
@@ -33,7 +64,7 @@ func (s *Server) handleForgotPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := normalizeEmail(req.Email)
-	if validEmail(email) {
+	if validEmail(email) && s.claimForgotSlot(email, time.Now().UTC()) {
 		if user, ok := s.store.UserByEmail(email); ok {
 			s.audit(user.ID, "auth.password_reset_requested", email)
 			// Off the request path: token creation + SMTP latency
@@ -136,8 +167,13 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Could not reset password.")
 		return
 	}
-	// Revoke ALL sessions and any other outstanding reset links.
+	// Revoke ALL sessions, API keys (audit #77: a reset after account
+	// compromise must not leave long-lived keys working) and any
+	// other outstanding reset links.
 	_ = s.store.RevokeAllSessions(user.ID, "")
+	if _, err := s.store.RevokeAllAPIKeys(user.ID, now); err != nil {
+		s.logger.Printf("revoke api keys on password reset for %s: %v", user.Email, err)
+	}
 	_ = s.store.InvalidateAuthTokens(user.ID, passwordResetKind, now)
 	s.audit(user.ID, "auth.password_reset", user.Email+" ip="+s.clientIP(r))
 	http.SetCookie(w, &http.Cookie{
@@ -203,9 +239,12 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Could not change password.")
 		return
 	}
-	// Keep this session, revoke every other one, and kill any
-	// outstanding reset links.
+	// Keep this session, revoke every other one, revoke API keys
+	// (audit #77) and kill any outstanding reset links.
 	_ = s.store.RevokeAllSessions(user.ID, auth.HashToken(sessionToken(r)))
+	if _, err := s.store.RevokeAllAPIKeys(user.ID, time.Now().UTC()); err != nil {
+		s.logger.Printf("revoke api keys on password change for %s: %v", user.Email, err)
+	}
 	_ = s.store.InvalidateAuthTokens(user.ID, passwordResetKind, time.Now().UTC())
 	s.audit(user.ID, "auth.password_changed", user.Email+" ip="+s.clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{

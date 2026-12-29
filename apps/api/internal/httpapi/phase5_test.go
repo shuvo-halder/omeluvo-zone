@@ -104,7 +104,7 @@ func TestTwoFactorEnrollLoginAndRecovery(t *testing.T) {
 	_, h := phase5Server(t, func(cfg *config.Config) { cfg.SecretEncryptionKey = "test-key" })
 	token := registerPhase5(t, h, "totp@example.com")
 
-	code, body := doJSON(t, h, "POST", "/api/v1/auth/2fa/enroll", token, nil)
+	code, body := doJSON(t, h, "POST", "/api/v1/auth/2fa/enroll", token, map[string]any{"password": "password123"})
 	if code != http.StatusOK {
 		t.Fatalf("enroll: %d %v", code, body)
 	}

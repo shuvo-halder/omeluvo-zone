@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -57,6 +58,10 @@ type Server struct {
 	// lastStalePaymentCheck throttles the stale-pending payment
 	// reconcile (#66) inside the 30s billing tick.
 	lastStalePaymentCheck time.Time
+	// forgotLast is the per-email forgot-password cooldown (#77):
+	// last reset-mail send per normalized email, in-memory.
+	forgotMu   sync.Mutex
+	forgotLast map[string]time.Time
 }
 
 // New builds a Server with all routes registered.
@@ -293,7 +298,7 @@ func New(cfg config.Config, st store.Store, logger *log.Logger) *Server {
 // Handler returns the full middleware chain: logging, security headers,
 // rate limiting, CORS.
 func (s *Server) Handler() http.Handler {
-	return s.withLogging(s.withClientCertHeaderGuard(s.withSecurityHeaders(s.withRateLimit(s.withCORS(s.mux)))))
+	return s.withLogging(s.withClientCertHeaderGuard(s.withSecurityHeaders(s.withRateLimit(s.withCORS(s.withCSRF(s.mux))))))
 }
 
 // --- middleware -----------------------------------------------------------
@@ -359,6 +364,68 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// withCSRF is the Origin/Referer check for cookie-authenticated
+// mutations (audit #77). SameSite=Lax already keeps the session
+// cookie off cross-site POSTs in modern browsers; this is defence in
+// depth for same-site-but-cross-origin setups (panel and API on
+// sibling subdomains, where Lax still sends the cookie).
+//
+// Scope: non-GET/HEAD/OPTIONS requests that carry the session cookie
+// and no Authorization header (Bearer/API-key/agent callers are not
+// ambient-authority and are exempt; gateway webhooks carry no cookie
+// and are exempt). When Origin is present it must be allowlisted
+// (WEB_ORIGIN / panel origin) or same-host as the API request;
+// otherwise Referer is checked the same way. Both absent = a
+// non-browser client, allowed (the cookie alone is not proof of a
+// browser, and curl-style callers set no Origin).
+func (s *Server) withCSRF(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead &&
+			r.Method != http.MethodOptions && r.Header.Get("Authorization") == "" {
+			if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+				if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+					if !s.csrfOriginAllowed(origin, r) {
+						writeError(w, http.StatusForbidden, "csrf_forbidden",
+							"Cross-origin request refused.")
+						return
+					}
+				} else if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
+					if !s.csrfRefererAllowed(referer, r) {
+						writeError(w, http.StatusForbidden, "csrf_forbidden",
+							"Cross-origin request refused.")
+						return
+					}
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) csrfOriginAllowed(origin string, r *http.Request) bool {
+	normalized, ok := normalizeOrigin(origin)
+	if !ok {
+		return false
+	}
+	if containsString(s.allowedBrowserOrigins(), normalized) {
+		return true
+	}
+	u, err := url.Parse(normalized)
+	return err == nil && strings.EqualFold(u.Host, r.Host)
+}
+
+func (s *Server) csrfRefererAllowed(referer string, r *http.Request) bool {
+	u, err := url.Parse(referer)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	origin := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+	if containsString(s.allowedBrowserOrigins(), origin) {
+		return true
+	}
+	return strings.EqualFold(u.Host, r.Host)
 }
 
 // --- helpers --------------------------------------------------------------

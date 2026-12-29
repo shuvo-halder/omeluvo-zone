@@ -27,6 +27,9 @@ func (s *PostgresStore) ListStatusChecks(since time.Time) []StatusCheck {
 			out = append(out, c)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		s.logErr("ListStatusChecks", err)
+	}
 	return out
 }
 

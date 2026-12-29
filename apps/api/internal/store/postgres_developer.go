@@ -48,6 +48,9 @@ func (s *PostgresStore) ListAPIKeysByUser(userID string) []APIKey {
 			out = append(out, k)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		s.logErr("ListAPIKeysByUser", err)
+	}
 	return out
 }
 
@@ -64,6 +67,16 @@ func (s *PostgresStore) RevokeAPIKey(userID, id string, now time.Time) bool {
 	}
 	n, _ := res.RowsAffected()
 	return n > 0
+}
+
+func (s *PostgresStore) RevokeAllAPIKeys(userID string, now time.Time) (int, error) {
+	res, err := s.db.Exec(`UPDATE api_keys SET revoked_at=$2 WHERE user_id=$1 AND revoked_at IS NULL`,
+		userID, now)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
 }
 
 func (s *PostgresStore) TouchAPIKey(id string, now time.Time) {
@@ -98,6 +111,9 @@ func (s *PostgresStore) ListWebhooksByUser(userID string) []Webhook {
 		if v, err := scanWebhook(rows); err == nil {
 			out = append(out, v)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		s.logErr("ListWebhooksByUser", err)
 	}
 	return out
 }
@@ -159,6 +175,9 @@ func (s *PostgresStore) ListWebhookDeliveries(webhookID string, limit int) []Web
 			out = append(out, d)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		s.logErr("ListWebhookDeliveries", err)
+	}
 	return out
 }
 
@@ -167,7 +186,7 @@ func (s *PostgresStore) ListDueWebhookDeliveries(now time.Time, limit int) []Web
 		limit = 50
 	}
 	rows, err := s.db.Query(`SELECT `+deliveryCols+` FROM webhook_deliveries
-		WHERE status IN ('pending','retrying') AND next_retry_at IS NOT NULL AND next_retry_at<=$1
+		WHERE status IN ('pending','retrying','delivering') AND next_retry_at IS NOT NULL AND next_retry_at<=$1
 		ORDER BY next_retry_at ASC LIMIT $2`, now, limit)
 	if err != nil {
 		return nil
@@ -179,6 +198,9 @@ func (s *PostgresStore) ListDueWebhookDeliveries(now time.Time, limit int) []Web
 			out = append(out, d)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		s.logErr("ListDueWebhookDeliveries", err)
+	}
 	return out
 }
 
@@ -186,4 +208,43 @@ func (s *PostgresStore) UpdateWebhookDelivery(d WebhookDelivery) error {
 	_, err := s.db.Exec(`UPDATE webhook_deliveries SET status=$2,response_code=$3,error=$4,attempts=$5,next_retry_at=$6,updated_at=$7 WHERE id=$1`,
 		d.ID, d.Status, d.ResponseCode, d.Error, d.Attempts, d.NextRetryAt, d.UpdatedAt)
 	return err
+}
+
+// ClaimWebhookDelivery: one conditional UPDATE is the claim — two
+// racing workers (first attempt vs retry tick, or two ticks) cannot
+// both move the row to delivering; the loser matches no row because
+// the winner pushed next_retry_at to the lease expiry (audit #79).
+func (s *PostgresStore) ClaimWebhookDelivery(id string, now, leaseUntil time.Time) (WebhookDelivery, bool) {
+	d, err := scanDelivery(s.db.QueryRow(`UPDATE webhook_deliveries
+		SET status='delivering', attempts=attempts+1, next_retry_at=$3, updated_at=$2
+		WHERE id=$1 AND status IN ('pending','retrying','delivering')
+		  AND next_retry_at IS NOT NULL AND next_retry_at<=$2
+		RETURNING `+deliveryCols, id, now, leaseUntil))
+	if err != nil {
+		s.logErr("ClaimWebhookDelivery", err)
+		return WebhookDelivery{}, false
+	}
+	return d, true
+}
+
+// FinishWebhookDelivery: conditional on still holding the lease.
+func (s *PostgresStore) FinishWebhookDelivery(d WebhookDelivery, leaseUntil time.Time) bool {
+	res, err := s.db.Exec(`UPDATE webhook_deliveries
+		SET status=$2,response_code=$3,error=$4,next_retry_at=$5,updated_at=$6
+		WHERE id=$1 AND status='delivering' AND next_retry_at=$7`,
+		d.ID, d.Status, d.ResponseCode, d.Error, d.NextRetryAt, d.UpdatedAt, leaseUntil)
+	if err != nil {
+		s.logErr("FinishWebhookDelivery", err)
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n > 0
+}
+
+func (s *PostgresStore) PruneWebhookDeliveries(before time.Time) {
+	// Bounded batches: one tick never holds a huge delete open.
+	_, err := s.db.Exec(`DELETE FROM webhook_deliveries WHERE id IN (
+		SELECT id FROM webhook_deliveries
+		WHERE status IN ('delivered','failed') AND updated_at<$1 LIMIT 1000)`, before)
+	s.logErr("PruneWebhookDeliveries", err)
 }

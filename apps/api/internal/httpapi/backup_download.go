@@ -96,7 +96,7 @@ func (s *Server) streamLocalBackupDownload(w http.ResponseWriter, r *http.Reques
 	payload, _ := json.Marshal(map[string]any{"storage": b.Storage, "path": b.Path})
 	if !s.hub.SendCommand(srv.NodeID, AgentCommand{
 		CommandID: commandID, Action: "backup_download",
-		Server: s.specFor(srv), Payload: payload,
+		Server: s.specForAction(srv, "backup_download"), Payload: payload,
 	}) {
 		writeError(w, http.StatusServiceUnavailable, "agent_offline", "The VPS agent is offline.")
 		return

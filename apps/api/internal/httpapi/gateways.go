@@ -9,7 +9,9 @@ package httpapi
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/omeluvo-zone/api/internal/billing"
@@ -224,8 +226,11 @@ func (s *Server) handleAdminUpdateGateways(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		if strings.HasSuffix(key, "_base_url") && v != "" {
-			if !strings.HasPrefix(v, "https://") && !strings.HasPrefix(v, "http://") {
-				writeError(w, http.StatusBadRequest, "invalid_base_url", key+" must start with https://")
+			// #80: gateway credentials are sent to this base URL,
+			// so plain http is only allowed for loopback dev.
+			if !validGatewayBaseURL(v) {
+				writeError(w, http.StatusBadRequest, "invalid_base_url",
+					key+" must be an https:// URL (http:// only for loopback dev)")
 				return
 			}
 			v = strings.TrimRight(v, "/")
@@ -275,4 +280,26 @@ func (s *Server) handleAdminDeleteGateways(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.clearGatewaySettings(w, admin.ID)
+}
+
+// validGatewayBaseURL reports whether v is a safe gateway API base
+// URL: https anywhere, http only on loopback (local dev/mock), no
+// embedded credentials, query, or fragment.
+func validGatewayBaseURL(v string) bool {
+	u, err := url.Parse(v)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return true
+	case "http":
+		host := strings.ToLower(u.Hostname())
+		if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+			return true
+		}
+		ip := net.ParseIP(host)
+		return ip != nil && ip.IsLoopback()
+	}
+	return false
 }

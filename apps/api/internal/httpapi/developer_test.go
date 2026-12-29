@@ -32,7 +32,7 @@ func developerServer(t *testing.T) (*Server, *store.MemoryStore, http.Handler) {
 func createKey(t *testing.T, h http.Handler, token, scopes string) (string, string) {
 	t.Helper()
 	code, body := doJSON(t, h, "POST", "/api/v1/api-keys", token,
-		map[string]any{"name": "ci", "scopes": scopes})
+		map[string]any{"name": "ci", "scopes": scopes, "password": "password123"})
 	if code != http.StatusCreated {
 		t.Fatalf("create key: %d %v", code, body)
 	}
@@ -109,7 +109,7 @@ func TestAPIKeyLifecycleAndScopes(t *testing.T) {
 		createKey(t, h, token, "read")
 	}
 	if code, _ := doJSON(t, h, "POST", "/api/v1/api-keys", token,
-		map[string]any{"name": "one-too-many"}); code != 403 {
+		map[string]any{"name": "one-too-many", "password": "password123"}); code != 403 {
 		t.Fatalf("11th key: %d, want 403", code)
 	}
 }
@@ -240,7 +240,13 @@ func TestDeliveryBackoffExhaustion(t *testing.T) {
 	hooks := st.ListWebhooksByUser(userID)
 	d := srv.queueDelivery(hooks[0], "backup.failed", map[string]any{"backup_id": "b1"})
 	for i := 0; i < maxDeliveryAttempts; i++ {
-		srv.deliverWebhook(d)
+		// Claim requires the delivery to be due (audit #79): run
+		// each attempt at its scheduled retry time.
+		at := time.Now().UTC()
+		if d.NextRetryAt != nil && d.NextRetryAt.After(at) {
+			at = *d.NextRetryAt
+		}
+		srv.deliverWebhookAt(d, at)
 		d = st.ListWebhookDeliveries(whID, 1)[0]
 	}
 	if d.Status != store.DeliveryFailed || d.Attempts != maxDeliveryAttempts || d.NextRetryAt != nil {

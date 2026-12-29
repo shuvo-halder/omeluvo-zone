@@ -229,6 +229,9 @@ func (c S3Config) presignedGetURLAt(key string, expiry time.Duration, now time.T
 	if err := c.validate(); err != nil {
 		return "", err
 	}
+	if err := validateObjectKey(key); err != nil {
+		return "", err
+	}
 	if expiry < time.Minute {
 		expiry = time.Minute
 	}

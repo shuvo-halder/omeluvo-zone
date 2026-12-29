@@ -76,6 +76,9 @@ func (s *PostgresStore) ListTeamMembers(ownerID string) []TeamMember {
 			out = append(out, m)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		s.logErr("ListTeamMembers", err)
+	}
 	return out
 }
 
@@ -100,6 +103,9 @@ func (s *PostgresStore) ListTeamInvites(ownerID string, now time.Time) []TeamInv
 			}
 			out = append(out, inv)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		s.logErr("ListTeamInvites", err)
 	}
 	return out
 }
@@ -138,6 +144,9 @@ func (s *PostgresStore) TeamMemberships(userID string) []TeamMember {
 		if m, err := scanTeamMember(rows); err == nil {
 			out = append(out, m)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		s.logErr("TeamMemberships", err)
 	}
 	return out
 }

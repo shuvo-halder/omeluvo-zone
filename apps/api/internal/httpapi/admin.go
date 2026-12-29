@@ -241,7 +241,10 @@ func (s *Server) handleAdminSetUserPlan(w http.ResponseWriter, r *http.Request) 
 		sub.CurrentPeriodEnd = &end
 	}
 	sub.UpdatedAt = now
-	_ = s.store.SaveSubscription(sub)
+	if err := s.store.SaveSubscription(sub); err != nil {
+		writeError(w, http.StatusConflict, "conflict", "Subscription changed concurrently; please retry.")
+		return
+	}
 	_ = s.store.UpdateUserPlan(user.ID, plan.Slug)
 	s.audit(admin.ID, "admin.user_plan_override", user.Email+" -> "+plan.Slug)
 	updated, _ := s.store.UserByID(user.ID)
@@ -582,7 +585,10 @@ func (s *Server) handleAdminVoidInvoice(w http.ResponseWriter, r *http.Request) 
 	}
 	invoice.Status = "void"
 	invoice.UpdatedAt = time.Now().UTC()
-	_ = s.store.UpdateInvoice(invoice)
+	if err := s.store.UpdateInvoice(invoice); err != nil {
+		writeError(w, http.StatusConflict, "conflict", "Invoice changed concurrently (already paid?); please retry.")
+		return
+	}
 	s.audit(admin.ID, "admin.invoice_voided", invoice.Number)
 	writeJSON(w, http.StatusOK, map[string]any{"invoice": invoiceJSON(invoice)})
 }
@@ -704,7 +710,11 @@ func (s *Server) handleAdminRefundRecord(w http.ResponseWriter, r *http.Request)
 			if result.Raw != "" {
 				payment.RawPayload = result.Raw
 			}
-			s.applyRefund(&payment, amount, note, now)
+			if _, err := s.applyRefund(&payment, amount, note, result.GatewayRefundID, now); err != nil {
+				writeError(w, http.StatusConflict, "conflict",
+					"Gateway refund was made but booking conflicted with a concurrent refund; check the payment and audit trail.")
+				return
+			}
 			s.audit(admin.ID, "admin.payment_refunded_gateway",
 				fmt.Sprintf("%s %s amount=%d %s refund_ref=%s %s",
 					payment.ID, payment.Gateway, amount, payment.Currency, result.GatewayRefundID, note))
@@ -717,7 +727,11 @@ func (s *Server) handleAdminRefundRecord(w http.ResponseWriter, r *http.Request)
 
 	// Labelled manual refund: record only, no money moves here.
 	payment.RefundStatus = "manual_refund_recorded"
-	s.applyRefund(&payment, amount, note, now)
+	if _, err := s.applyRefund(&payment, amount, note, "", now); err != nil {
+		writeError(w, http.StatusConflict, "conflict",
+			"Payment was already fully refunded by a concurrent refund; nothing recorded.")
+		return
+	}
 	s.audit(admin.ID, "admin.payment_refund_manual",
 		fmt.Sprintf("%s %s amount=%d %s %s", payment.ID, payment.Gateway, amount, payment.Currency, note))
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -727,30 +741,54 @@ func (s *Server) handleAdminRefundRecord(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-// applyRefund updates payment (+ invoice on full refund) after a
-// gateway or manual refund of amount.
-func (s *Server) applyRefund(payment *store.Payment, amount int64, note string, now time.Time) {
-	payment.RefundAmountMinor += amount
-	payment.RefundedAt = &now
-	if note != "" {
-		payment.Reference = note
+// applyRefund books a gateway/manual/webhook refund of amount
+// atomically in the store (#76): refundID replays book zero,
+// concurrent partial refunds serialize and cap at the remainder.
+// On full refund the invoice is marked refunded only when no other
+// paid payment remains on it, and the subscription downgrade is
+// skipped when another legitimate payment covers the period
+// (duplicate-charge refund). Returns the amount actually booked.
+func (s *Server) applyRefund(payment *store.Payment, amount int64, note, refundID string, now time.Time) (int64, error) {
+	updated, applied, err := s.store.ApplyPaymentRefund(*payment, amount, refundID, note, now)
+	if err != nil {
+		s.audit(payment.UserID, "billing.refund_booking_conflict",
+			fmt.Sprintf("payment=%s amount=%d %s refund_id=%s error=%v",
+				payment.ID, amount, payment.Currency, refundID, err))
+		s.logger.Printf("billing: refund booking conflict payment=%s amount=%d: %v", payment.ID, amount, err)
+		return 0, err
 	}
-	if payment.RefundAmountMinor >= payment.AmountMinor {
-		payment.Status = "refunded"
-	} else {
-		payment.Status = "partially_refunded"
+	*payment = updated
+	if applied == 0 {
+		return 0, nil // replay of an already-booked refund
 	}
-	payment.UpdatedAt = now
-	_ = s.store.UpdatePayment(*payment)
+	if applied < amount {
+		s.audit(payment.UserID, "billing.refund_capped",
+			fmt.Sprintf("payment=%s requested=%d booked=%d %s (concurrent refund booked the rest)",
+				payment.ID, amount, applied, payment.Currency))
+	}
 	if payment.Status == "refunded" {
 		if invoice, ok := s.store.InvoiceByID(payment.InvoiceID); ok && invoice.Status == "paid" {
-			invoice.Status = "refunded"
-			invoice.UpdatedAt = now
-			_ = s.store.UpdateInvoice(invoice)
+			otherPaid := false
+			for _, other := range s.store.ListPaymentsByInvoice(invoice.ID) {
+				if other.ID != payment.ID &&
+					(other.Status == "paid" || other.Status == "partially_refunded") {
+					otherPaid = true
+					break
+				}
+			}
+			if !otherPaid {
+				invoice.Status = "refunded"
+				invoice.UpdatedAt = now
+				if err := s.store.UpdateInvoice(invoice); err != nil {
+					s.logger.Printf("billing: mark invoice %s refunded: %v", invoice.Number, err)
+				}
+			}
 		}
-		// #65: full refund schedules Free at period end.
+		// #65: full refund schedules Free at period end (guarded
+		// against duplicate-payment / stale-period refunds, #76).
 		s.downgradeForRefundOrDispute(*payment, now, false)
 	}
+	return applied, nil
 }
 
 func refundJSON(payment store.Payment, manualReason string) map[string]any {
@@ -875,6 +913,7 @@ func (s *Server) handleAdminCreateAnnouncement(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusInternalServerError, "internal_error", "Could not create announcement.")
 		return
 	}
+	s.invalidateStatusCache()
 	s.audit(admin.ID, "admin.announcement_created", title)
 	writeJSON(w, http.StatusCreated, map[string]any{"announcement": announcementJSON(a)})
 }
@@ -929,6 +968,7 @@ func (s *Server) handleAdminUpdateAnnouncement(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusInternalServerError, "internal_error", "Could not update announcement.")
 		return
 	}
+	s.invalidateStatusCache()
 	s.audit(admin.ID, "admin.announcement_updated", existing.Title)
 	writeJSON(w, http.StatusOK, map[string]any{"announcement": announcementJSON(*existing)})
 }
@@ -942,6 +982,7 @@ func (s *Server) handleAdminDeleteAnnouncement(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusNotFound, "not_found", "Announcement not found.")
 		return
 	}
+	s.invalidateStatusCache()
 	s.audit(admin.ID, "admin.announcement_deleted", r.PathValue("id"))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

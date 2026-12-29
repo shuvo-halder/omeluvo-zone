@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -200,10 +201,11 @@ func (m *Manager) dbDump(ctx context.Context, spec ServerSpec) map[string][]byte
 		default:
 			continue
 		}
-		id, state, err := m.docker.Inspect(ctx, serviceContainer(spec.ID, svc.Name))
-		if err != nil || state != "running" {
+		info, err := m.ownedInspect(ctx, spec, serviceContainer(spec.ID, svc.Name))
+		if err != nil || info.Status != "running" {
 			continue
 		}
+		id := info.ID
 		dumpCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		out, code, err := m.docker.ExecCapture(dumpCtx, id, dumpCmd, 256<<20)
 		cancel()
@@ -477,14 +479,33 @@ type terminalPayload struct {
 
 type termSession struct {
 	execID string
-	conn   io.WriteCloser
+	conn   net.Conn
 	cancel context.CancelFunc
 }
+
+// Container terminal bounds (#78), matching the host console:
+// at most 4 concurrent shells, each capped at 30 minutes and bound
+// to the panel connection that started it.
+const (
+	termMaxSessions = 4
+	termTimeout     = 30 * time.Minute
+)
 
 func (m *Manager) handleTerminalStart(ctx context.Context, cmd Command) {
 	var p terminalPayload
 	if err := json.Unmarshal(cmd.Payload, &p); err != nil || p.SessionID == "" {
 		m.resultData(cmd, nil, fmt.Errorf("session_id required"))
+		return
+	}
+	// Serialize creation so the cap check + insert are atomic (#78).
+	m.termStartMu.Lock()
+	defer m.termStartMu.Unlock()
+	m.mu.Lock()
+	full := len(m.terminals) >= termMaxSessions
+	_, dup := m.terminals[p.SessionID]
+	m.mu.Unlock()
+	if full && !dup {
+		m.resultData(cmd, nil, fmt.Errorf("too many terminal sessions open (max %d)", termMaxSessions))
 		return
 	}
 	id, err := m.mainContainerID(ctx, cmd.Server)
@@ -503,14 +524,24 @@ func (m *Manager) handleTerminalStart(ctx context.Context, cmd Command) {
 		m.resultData(cmd, nil, err)
 		return
 	}
-	sessCtx, cancel := context.WithCancel(context.Background())
+	// Session dies on panel disconnect (ctx) or after termTimeout.
+	sessCtx, cancel := context.WithTimeout(ctx, termTimeout)
 	sess := &termSession{execID: execID, conn: conn, cancel: cancel}
 	m.mu.Lock()
 	if m.terminals == nil {
 		m.terminals = map[string]*termSession{}
 	}
+	old := m.terminals[p.SessionID]
 	m.terminals[p.SessionID] = sess
 	m.mu.Unlock()
+	if old != nil { // duplicate session ID replaces, never leaks
+		old.cancel()
+		old.conn.Close()
+	}
+	go func() {
+		<-sessCtx.Done()
+		conn.Close()
+	}()
 	if p.Cols > 0 && p.Rows > 0 {
 		_ = m.docker.ExecResize(ctx, execID, p.Cols, p.Rows)
 	}
@@ -531,8 +562,11 @@ func (m *Manager) handleTerminalStart(ctx context.Context, cmd Command) {
 		}
 		m.emit(Message{Type: "event", Event: "terminal_closed", ServerID: cmd.Server.ID, SessionID: p.SessionID})
 		m.mu.Lock()
-		delete(m.terminals, p.SessionID)
+		if m.terminals[p.SessionID] == sess {
+			delete(m.terminals, p.SessionID)
+		}
 		m.mu.Unlock()
+		cancel()
 		conn.Close()
 	}()
 	m.resultData(cmd, map[string]any{"ok": true, "session_id": p.SessionID}, nil)
@@ -553,6 +587,7 @@ func (m *Manager) handleTerminalInput(cmd Command) {
 	if err != nil {
 		data = []byte(p.Data)
 	}
+	_ = sess.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	_, _ = sess.conn.Write(data)
 }
 

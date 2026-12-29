@@ -53,10 +53,13 @@ type Webhook struct {
 
 // Webhook delivery statuses.
 const (
-	DeliveryPending   = "pending"
-	DeliveryDelivered = "delivered"
-	DeliveryRetrying  = "retrying"
-	DeliveryFailed    = "failed"
+	DeliveryPending = "pending"
+	// DeliveryDelivering: claimed by one worker under a lease stored
+	// in NextRetryAt; reclaimable once the lease expires (audit #79).
+	DeliveryDelivering = "delivering"
+	DeliveryDelivered  = "delivered"
+	DeliveryRetrying   = "retrying"
+	DeliveryFailed     = "failed"
 )
 
 // WebhookDelivery is one delivery attempt series for an event.
@@ -128,6 +131,22 @@ func (s *MemoryStore) RevokeAPIKey(userID, id string, now time.Time) bool {
 	k.RevokedAt = &now
 	s.apiKeysByID[id] = k
 	return true
+}
+
+func (s *MemoryStore) RevokeAllAPIKeys(userID string, now time.Time) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.initDeveloperLocked()
+	n := 0
+	for id, k := range s.apiKeysByID {
+		if k.UserID == userID && k.RevokedAt == nil {
+			t := now
+			k.RevokedAt = &t
+			s.apiKeysByID[id] = k
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (s *MemoryStore) TouchAPIKey(id string, now time.Time) {
@@ -220,7 +239,9 @@ func (s *MemoryStore) ListDueWebhookDeliveries(now time.Time, limit int) []Webho
 	defer s.mu.RUnlock()
 	out := []WebhookDelivery{}
 	for _, d := range s.deliveriesByID {
-		if (d.Status == DeliveryPending || d.Status == DeliveryRetrying) &&
+		// Delivering rows are due again once their lease expires.
+		if (d.Status == DeliveryPending || d.Status == DeliveryRetrying ||
+			d.Status == DeliveryDelivering) &&
 			d.NextRetryAt != nil && !d.NextRetryAt.After(now) {
 			out = append(out, d)
 		}
@@ -255,4 +276,58 @@ func SplitEvents(csv string) []string {
 		}
 	}
 	return out
+}
+
+// ClaimWebhookDelivery: see Store interface. One lock makes the
+// check-and-claim atomic, mirroring the conditional UPDATE.
+func (s *MemoryStore) ClaimWebhookDelivery(id string, now, leaseUntil time.Time) (WebhookDelivery, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.initDeveloperLocked()
+	d, ok := s.deliveriesByID[id]
+	if !ok || d.NextRetryAt == nil || d.NextRetryAt.After(now) {
+		return WebhookDelivery{}, false
+	}
+	switch d.Status {
+	case DeliveryPending, DeliveryRetrying, DeliveryDelivering:
+	default:
+		return WebhookDelivery{}, false
+	}
+	d.Status = DeliveryDelivering
+	d.Attempts++
+	lease := leaseUntil
+	d.NextRetryAt = &lease
+	d.UpdatedAt = now
+	s.deliveriesByID[id] = d
+	return d, true
+}
+
+// FinishWebhookDelivery: see Store interface.
+func (s *MemoryStore) FinishWebhookDelivery(d WebhookDelivery, leaseUntil time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.initDeveloperLocked()
+	cur, ok := s.deliveriesByID[d.ID]
+	if !ok || cur.Status != DeliveryDelivering || cur.NextRetryAt == nil ||
+		!cur.NextRetryAt.Equal(leaseUntil) {
+		return false
+	}
+	cur.Status = d.Status
+	cur.ResponseCode = d.ResponseCode
+	cur.Error = d.Error
+	cur.NextRetryAt = d.NextRetryAt
+	cur.UpdatedAt = d.UpdatedAt
+	s.deliveriesByID[d.ID] = cur
+	return true
+}
+
+func (s *MemoryStore) PruneWebhookDeliveries(before time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, d := range s.deliveriesByID {
+		if (d.Status == DeliveryDelivered || d.Status == DeliveryFailed) &&
+			d.UpdatedAt.Before(before) {
+			delete(s.deliveriesByID, id)
+		}
+	}
 }

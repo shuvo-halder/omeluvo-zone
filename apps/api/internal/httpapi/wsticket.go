@@ -281,6 +281,11 @@ func (s *Server) issueHostTerminalTicket(w http.ResponseWriter, user store.User,
 	if !requireRole(w, role, store.TeamRoleAdmin) {
 		return
 	}
+	// Audit #77: suspended actor, or suspended owner (team admin),
+	// gets no host-terminal ticket.
+	if !s.checkHostSuspension(w, user, node) {
+		return
+	}
 	if !node.HostToolsEnabled {
 		writeError(w, http.StatusForbidden, "host_tools_disabled",
 			"Host tools are not enabled for this VPS. The owner can enable them on the VPS page.")

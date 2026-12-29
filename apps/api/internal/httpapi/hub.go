@@ -21,6 +21,7 @@ package httpapi
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -145,17 +146,61 @@ func (c *agentConn) send(v any) error {
 
 type consoleSub struct {
 	ws *websocket.Conn
-	mu sync.Mutex
 	// nodeID owns this terminal session (#63): agent terminal_data is
 	// only routed when it comes from that node.
 	nodeID string
+
+	// Non-blocking fan-out (#78): send enqueues onto a bounded queue
+	// drained by one writer goroutine, so a slow/stuck browser viewer
+	// can never stall the agent read loop (which also carries backup
+	// chunks and command results). A full queue drops the message for
+	// this viewer only; the writer exits on write error or close().
+	queue     chan AgentMessage
+	done      chan struct{}
+	startOnce sync.Once
+	closeOnce sync.Once
 }
 
-func (c *consoleSub) send(v any) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	_ = c.ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	_ = c.ws.WriteJSON(v)
+const consoleSubQueueSize = 64
+
+func (c *consoleSub) start() {
+	c.startOnce.Do(func() {
+		c.queue = make(chan AgentMessage, consoleSubQueueSize)
+		c.done = make(chan struct{})
+		go func() {
+			for {
+				select {
+				case <-c.done:
+					return
+				case msg := <-c.queue:
+					_ = c.ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
+					if err := c.ws.WriteJSON(msg); err != nil {
+						_ = c.ws.Close()
+						return
+					}
+				}
+			}
+		}()
+	})
+}
+
+// send queues msg for the viewer without ever blocking the caller.
+// Messages are dropped when the viewer falls more than
+// consoleSubQueueSize behind (console/stats are lossy by nature;
+// terminal output may gap for a stuck viewer instead of wedging
+// the whole node channel).
+func (c *consoleSub) send(msg AgentMessage) {
+	c.start()
+	select {
+	case c.queue <- msg:
+	default: // slow viewer: drop for this viewer only
+	}
+}
+
+// close stops the writer goroutine. Handlers call it on disconnect.
+func (c *consoleSub) close() {
+	c.start()
+	c.closeOnce.Do(func() { close(c.done) })
 }
 
 // Hub tracks connected agents, console subscribers and last-known stats.
@@ -304,7 +349,13 @@ func (h *Hub) LastStats(serverID string) (ServerStats, bool) {
 	return st, ok
 }
 
+// broadcast fans an agent event out to console viewers. Data/DataB64
+// are always stripped (#78): they carry Phase 3 request/response
+// payloads (file contents, exec output, backup chunks) that belong
+// to the single requesting caller, never to every console viewer.
 func (h *Hub) broadcast(serverID string, msg AgentMessage) {
+	msg.Data = nil
+	msg.DataB64 = ""
 	h.mu.RLock()
 	subs := make([]*consoleSub, 0, len(h.subs[serverID]))
 	for sub := range h.subs[serverID] {
@@ -330,13 +381,122 @@ var agentWSUpgrader = websocket.Upgrader{
 	CheckOrigin:     func(r *http.Request) bool { return true },
 }
 
+// agentRateLimiter is a per-connection token bucket bounding how
+// many messages one agent may push into the panel (#78). Legit
+// traffic is far below this (heartbeat 15s, console lines, 512 KiB
+// backup chunks); a flooding/compromised agent is throttled by
+// dropping excess messages instead of burning panel CPU/DB writes.
+type agentRateLimiter struct {
+	mu     sync.Mutex
+	tokens float64
+	last   time.Time
+}
+
+const (
+	agentMsgRatePerSec = 1000.0
+	agentMsgBurst      = 2000.0
+)
+
+func newAgentRateLimiter(now time.Time) *agentRateLimiter {
+	return &agentRateLimiter{tokens: agentMsgBurst, last: now}
+}
+
+func (l *agentRateLimiter) allow(now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if elapsed := now.Sub(l.last).Seconds(); elapsed > 0 {
+		l.tokens = math.Min(agentMsgBurst, l.tokens+elapsed*agentMsgRatePerSec)
+		l.last = now
+	}
+	if l.tokens < 1 {
+		return false
+	}
+	l.tokens--
+	return true
+}
+
+// capAgentMessage bounds agent-supplied fields before they reach the
+// store, audit log or browsers (#78). The 8 MiB WS read limit bounds
+// one message; these caps bound what is persisted/broadcast/audited
+// (e.g. a multi-MB Error string landing in the audit table, or an
+// AppMetrics array with thousands of entries forcing DB writes).
+func capAgentMessage(msg *AgentMessage) {
+	trunc := func(v string, max int) string {
+		if len(v) > max {
+			return v[:max]
+		}
+		return v
+	}
+	msg.Type = trunc(msg.Type, 64)
+	msg.Event = trunc(msg.Event, 64)
+	msg.AgentVersion = trunc(msg.AgentVersion, 64)
+	msg.OS = trunc(msg.OS, 64)
+	msg.Arch = trunc(msg.Arch, 64)
+	msg.Hostname = trunc(msg.Hostname, 255)
+	msg.ServerID = trunc(msg.ServerID, 128)
+	msg.Status = trunc(msg.Status, 64)
+	msg.ContainerID = trunc(msg.ContainerID, 128)
+	msg.Line = trunc(msg.Line, 64<<10)
+	msg.CommandID = trunc(msg.CommandID, 128)
+	msg.Error = trunc(msg.Error, 4096)
+	msg.Domain = trunc(msg.Domain, 253)
+	msg.ProxyStatus = trunc(msg.ProxyStatus, 64)
+	msg.SessionID = trunc(msg.SessionID, 128)
+	if len(msg.AppMetrics) > 50 { // agent itself caps at 50
+		msg.AppMetrics = msg.AppMetrics[:50]
+	}
+	clampCap := func(v int64) int64 {
+		if v < 0 {
+			return 0
+		}
+		if v > 1<<40 {
+			return 1 << 40
+		}
+		return v
+	}
+	if msg.Capacity.CPUCores < 0 || msg.Capacity.CPUCores > 100000 {
+		msg.Capacity.CPUCores = 0
+	}
+	msg.Capacity.MemoryMB = clampCap(msg.Capacity.MemoryMB)
+	msg.Capacity.DiskMB = clampCap(msg.Capacity.DiskMB)
+	sane := func(v float64) float64 {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return 0
+		}
+		if v > 1e9 {
+			return 1e9
+		}
+		return v
+	}
+	if msg.Metrics != nil {
+		msg.Metrics.CPUPercent = sane(msg.Metrics.CPUPercent)
+		msg.Metrics.MemoryPercent = sane(msg.Metrics.MemoryPercent)
+		msg.Metrics.MemoryUsedMB = sane(msg.Metrics.MemoryUsedMB)
+		msg.Metrics.DiskPercent = sane(msg.Metrics.DiskPercent)
+	}
+	saneStats := func(st *ServerStats) {
+		st.CPUPercent = sane(st.CPUPercent)
+		st.MemoryMB = sane(st.MemoryMB)
+		st.MemoryPct = sane(st.MemoryPct)
+		st.NetRxMB = sane(st.NetRxMB)
+		st.NetTxMB = sane(st.NetTxMB)
+	}
+	if msg.Stats != nil {
+		saneStats(msg.Stats)
+	}
+	for i := range msg.AppMetrics {
+		msg.AppMetrics[i].ServerID = trunc(msg.AppMetrics[i].ServerID, 128)
+		saneStats(&msg.AppMetrics[i].Stats)
+	}
+}
+
 // handleAgentWS upgrades an authenticated agent connection.
 func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	// Bearer token + certificate-to-node binding when a certificate is
 	// presented, directly (API-terminated TLS) or forwarded by a
 	// trusted proxy (Caddy). No certificate = token-only mode, logged
 	// below so it is never silent. See agentauth.go.
-	node, authMode, ok := s.authenticateAgent(w, r)
+	node, authMode, tokenHash, identity, ok := s.authenticateAgentFull(w, r)
 	if !ok {
 		return
 	}
@@ -346,6 +506,19 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	}
 	conn := &agentConn{nodeID: node.ID, ws: ws}
 	s.hub.mu.Lock()
+	// Token-rotation race (#78): rotation updates the stored hash and
+	// then DisconnectAgent takes this same lock. Revalidating the
+	// credential under the lock closes the window where auth passed
+	// with the old token, rotation found no live conn to drop, and
+	// the stale agent then registered and stayed connected. Either
+	// revalidation sees the new hash/cert and rejects, or
+	// registration wins and DisconnectAgent drops this conn.
+	if !s.agentStillAuthorized(tokenHash, node, identity) {
+		s.hub.mu.Unlock()
+		_ = ws.Close()
+		s.logger.Printf("agent connection rejected after credential change node=%s", node.ID)
+		return
+	}
 	if old, exists := s.hub.agents[node.ID]; exists {
 		_ = old.ws.Close() // newest connection wins
 	}
@@ -396,17 +569,27 @@ func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	limiter := newAgentRateLimiter(time.Now())
+	dropped := 0
 	for {
 		var msg AgentMessage
 		if err := ws.ReadJSON(&msg); err != nil {
 			return
 		}
 		_ = ws.SetReadDeadline(time.Now().Add(60 * time.Second))
+		if !limiter.allow(time.Now()) {
+			dropped++
+			if dropped == 1 || dropped%1000 == 0 {
+				s.logger.Printf("agent message rate limit: dropping excess node=%s dropped=%d", node.ID, dropped)
+			}
+			continue
+		}
 		s.handleAgentMessage(node, msg)
 	}
 }
 
 func (s *Server) handleAgentMessage(node store.Node, msg AgentMessage) {
+	capAgentMessage(&msg)
 	now := time.Now().UTC()
 	switch msg.Type {
 	case "hello", "heartbeat":
@@ -438,8 +621,22 @@ func (s *Server) handleAgentMessage(node store.Node, msg AgentMessage) {
 		}
 		// Chunked backup download (audit #10): start/chunk events and
 		// the final command_result go to the registered stream.
-		if msg.CommandID != "" && (msg.Event == "backup_download_start" ||
-			msg.Event == "backup_chunk" || msg.Event == "command_result") {
+		// Unmatched stream events are dropped (#78): previously a
+		// backup_chunk whose stream had closed (or never existed)
+		// fell through and was broadcast, DataB64 and all, to every
+		// console viewer of the app.
+		if msg.Event == "backup_download_start" || msg.Event == "backup_chunk" {
+			if msg.CommandID != "" {
+				if stream := s.hub.streamFor(msg.CommandID); stream != nil && stream.nodeID == node.ID {
+					select {
+					case stream.ch <- msg:
+					case <-stream.done:
+					}
+				}
+			}
+			return
+		}
+		if msg.Event == "command_result" && msg.CommandID != "" {
 			if stream := s.hub.streamFor(msg.CommandID); stream != nil && stream.nodeID == node.ID {
 				select {
 				case stream.ch <- msg:
@@ -468,6 +665,20 @@ func (s *Server) handleAgentMessage(node store.Node, msg AgentMessage) {
 		}
 		if msg.Event == "proxy_result" && msg.Domain != "" && msg.ProxyStatus != "" {
 			_ = s.store.SetDomainStatus(node.ID, msg.Domain, msg.ProxyStatus)
+		}
+		// A command_result with no status is a Phase 3
+		// request/response payload (file contents, exec output). If
+		// no waiter/stream claimed it above, drop it (#78) instead
+		// of broadcasting it to console viewers.
+		if msg.Event == "command_result" && msg.Status == "" {
+			return
+		}
+		// Only known viewer-facing events are broadcast; anything
+		// else an agent invents stops here.
+		switch msg.Event {
+		case "status", "console", "stats", "command_result", "proxy_result":
+		default:
+			return
 		}
 		if msg.ServerID == "" {
 			return
@@ -556,12 +767,13 @@ func (s *Server) handleServerConsoleWS(w http.ResponseWriter, r *http.Request) {
 		s.hub.mu.Lock()
 		delete(s.hub.subs[srv.ID], sub)
 		s.hub.mu.Unlock()
+		sub.close()
 		_ = ws.Close()
 	}()
 
 	sub.send(AgentMessage{Type: "event", Event: "status", ServerID: srv.ID, Status: srv.Status, ContainerID: srv.ContainerID})
 	// Ask the agent to (re)attach log streaming for this server.
-	s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "console_attach", Server: s.specFor(srv)})
+	s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "console_attach", Server: s.specForAction(srv, "console_attach")})
 
 	ws.SetReadLimit(64 << 10)
 	for {
@@ -586,7 +798,7 @@ func (s *Server) handleServerConsoleWS(w http.ResponseWriter, r *http.Request) {
 				Line: "[omeluvo] viewers are read-only; console input needs the member role"})
 			continue
 		}
-		if !s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "console_input", Server: s.specFor(srv), Input: input}) {
+		if !s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "console_input", Server: s.specForAction(srv, "console_input"), Input: input}) {
 			sub.send(AgentMessage{Type: "event", Event: "console", ServerID: srv.ID,
 				Line: "[omeluvo] agent is offline; command not delivered"})
 		}
@@ -708,4 +920,33 @@ func (s *Server) specFor(srv store.Server) ServerSpec {
 		ContainerPort: mainSpec.ContainerPort, Protocol: srv.Protocol,
 		ContainerID: srv.ContainerID, Services: services, Domains: domainNames,
 	}
+}
+
+// specForAction returns the least spec an action needs (#78).
+// specFor resolves decrypted secrets/env into the spec; sending that
+// on every console keystroke, terminal input, file op and stats poll
+// spreads app secrets far beyond the commands that need them.
+// Actions that may (re)create containers keep the full spec
+// (create, start/restart recreate fallback, backup_restore); every
+// other known action gets service names/images/ports/volumes with
+// env, command and domains stripped. Unknown actions default to the
+// full spec so a new action cannot silently lose fields it needs.
+func (s *Server) specForAction(srv store.Server, action string) ServerSpec {
+	switch action {
+	case "console_attach", "console_input", "stats", "stop", "kill",
+		"remove", "file_op", "exec_command", "terminal_start",
+		"terminal_input", "terminal_resize", "terminal_close",
+		"backup_create", "backup_delete", "backup_download",
+		"service_status", "git_deploy":
+	default:
+		return s.specFor(srv)
+	}
+	spec := s.specFor(srv)
+	spec.Env = nil
+	spec.Domains = nil
+	for i := range spec.Services {
+		spec.Services[i].Env = nil
+		spec.Services[i].Command = nil
+	}
+	return spec
 }

@@ -225,12 +225,15 @@ func (t *Tools) SSHPorts() []int {
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
 			}
-			// Keyword may be "Port 2222" or "Port=2222".
-			keyword, rest, _ := strings.Cut(line, " ")
-			if k, v, ok := strings.Cut(line, "="); ok && !strings.Contains(k, " ") {
-				keyword, rest = k, v
+			// Keyword may be separated by spaces, tabs, or an
+			// optional '=' ("Port 2222", "Port\t2222", "Port=2222",
+			// "Port = 2222") — sshd accepts all of them, so lockout
+			// protection must parse all of them (audit #80).
+			keyword, rest := line, ""
+			if i := strings.IndexAny(line, " \t="); i >= 0 {
+				keyword, rest = line[:i], strings.TrimLeft(line[i:], " \t")
+				rest = strings.TrimSpace(strings.TrimPrefix(rest, "="))
 			}
-			rest = strings.TrimSpace(rest)
 			switch {
 			case strings.EqualFold(keyword, "Match"):
 				return // Port is global-only; nothing after Match counts
@@ -539,32 +542,117 @@ func iptablesArgs(op string, r FirewallRule) []string {
 
 func nftRulePresent(ruleset string, r FirewallRule) bool {
 	_, found := nftRuleHandle(ruleset, r)
-	if found {
-		return true
-	}
-	// Without -a there are no handles; fall back to a substring match.
-	needle := fmt.Sprintf("%s dport %d accept", r.Proto, r.Port)
-	return strings.Contains(ruleset, needle)
+	return found
 }
 
 var nftHandleRe = regexp.MustCompile(`# handle (\d+)`)
 
-// nftRuleHandle finds the handle of an accept rule for proto/port in
-// `nft -a list ruleset` output.
+// nftRuleHandle finds the handle of an exact accept rule for
+// proto/port(/source) in `nft -a list ruleset` output. Matching is
+// token-exact (audit #80): "tcp dport 80" must not match
+// "tcp dport 8080", a source of 1.2.3.4 must not match 1.2.3.40,
+// and port ranges do not count as the exact rule. When the ruleset
+// carries table/chain context, only inet/filter/input rules count
+// (that is the only chain this package manages).
 func nftRuleHandle(ruleset string, r FirewallRule) (string, bool) {
-	needle := fmt.Sprintf("%s dport %d", r.Proto, r.Port)
+	hasContext := strings.Contains(ruleset, "chain ")
+	table, chain := "", ""
 	for _, line := range strings.Split(ruleset, "\n") {
-		if strings.Contains(line, needle) && strings.Contains(line, "accept") {
-			if r.Source != "" && !strings.Contains(line, r.Source) {
-				continue
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(trimmed, "table "):
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 3 {
+				table = fields[1] + " " + fields[2]
 			}
-			if m := nftHandleRe.FindStringSubmatch(line); m != nil {
+			chain = ""
+			continue
+		case strings.HasPrefix(trimmed, "chain "):
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 2 {
+				chain = fields[1]
+			}
+			continue
+		case trimmed == "}":
+			if chain != "" {
+				chain = ""
+			} else {
+				table = ""
+			}
+			continue
+		}
+		if hasContext && (table != "inet filter" || chain != "input") {
+			continue
+		}
+		if nftLineMatches(trimmed, r) {
+			if m := nftHandleRe.FindStringSubmatch(trimmed); m != nil {
 				return m[1], true
 			}
 			return "", true // present but no handle parsed
 		}
 	}
 	return "", false
+}
+
+// nftLineMatches reports whether one ruleset line is exactly an
+// accept rule for r: "<proto> dport <port|{set}>" as whole tokens,
+// an "accept" verdict token, and (when r.Source is set) an exact
+// "saddr <source|{set}>" token. A rule with a source never matches
+// a source-less query and vice versa, so add/remove stay symmetric.
+func nftLineMatches(line string, r FirewallRule) bool {
+	fields := strings.Fields(line)
+	accept := false
+	portOK := false
+	sourceSeen := false
+	sourceOK := r.Source == ""
+	for i, f := range fields {
+		switch {
+		case f == "accept":
+			accept = true
+		case f == r.Proto && i+2 < len(fields) && fields[i+1] == "dport":
+			portOK = nftValueMatches(fields[i+2:], strconv.Itoa(r.Port))
+		case f == "saddr" && i+1 < len(fields):
+			sourceSeen = true
+			if r.Source != "" {
+				sourceOK = nftValueMatches(fields[i+1:], r.Source)
+			}
+		}
+	}
+	if r.Source == "" && sourceSeen {
+		return false
+	}
+	return accept && portOK && sourceOK
+}
+
+// nftValueMatches checks the value after dport/saddr: a single
+// token ("80", "1.2.3.4", "10.0.0.0/8") or a set ("{ 80, 443 }",
+// "{80,443}"). Ranges ("80-90") never match an exact value.
+func nftValueMatches(tokens []string, want string) bool {
+	if len(tokens) == 0 {
+		return false
+	}
+	first := tokens[0]
+	if first == "{" {
+		for _, tok := range tokens[1:] {
+			if tok == "}" {
+				return false
+			}
+			if strings.TrimSuffix(tok, ",") == want {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.HasPrefix(first, "{") {
+		set := strings.Trim(first, "{}")
+		for _, member := range strings.Split(set, ",") {
+			if member == want {
+				return true
+			}
+		}
+		return false
+	}
+	return first == want
 }
 
 // --- SSH authorized_keys ----------------------------------------------------
@@ -695,10 +783,9 @@ func (t *Tools) SSHKeyAdd(line string) (SSHKey, error) {
 		content += "\n"
 	}
 	content += normalized + "\n"
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+	if err := writeAuthorizedKeysAtomic(path, []byte(content)); err != nil {
 		return SSHKey{}, err
 	}
-	_ = os.Chmod(path, 0o600)
 	t.restoreconAuthorizedKeys(path)
 	return key, nil
 }
@@ -726,10 +813,65 @@ func (t *Tools) SSHKeyRemove(fingerprint string) error {
 	if !removed {
 		return errors.New("no key with that fingerprint in authorized_keys")
 	}
-	if err := os.WriteFile(path, []byte(strings.Join(kept, "\n")), 0o600); err != nil {
+	if err := writeAuthorizedKeysAtomic(path, []byte(strings.Join(kept, "\n"))); err != nil {
 		return err
 	}
-	_ = os.Chmod(path, 0o600)
 	t.restoreconAuthorizedKeys(path)
+	return nil
+}
+
+// writeAuthorizedKeysAtomic replaces authorized_keys via a temp
+// file in the same directory + rename (audit #80): a crash mid-write
+// cannot truncate the file and lock the owner out, the mode is
+// 0600 from creation (never a chmod window), and a symlinked
+// authorized_keys is refused instead of followed — following it
+// could write keys into an unexpected target. Existing ownership
+// is preserved across the rename (sshd StrictModes).
+func writeAuthorizedKeysAtomic(path string, content []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	var owner os.FileInfo
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("authorized_keys is a symlink; refusing to follow it")
+		}
+		owner = info
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".authorized_keys-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) //nolint:errcheck // no-op after rename
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if owner != nil {
+		preserveOwner(tmp, owner) // best effort; see hosttools_owner_*.go
+	}
+	if _, err := tmp.Write(content); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	// fsync the directory so the rename itself is durable.
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 	return nil
 }

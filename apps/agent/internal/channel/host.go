@@ -17,6 +17,8 @@ import (
 )
 
 func (m *Manager) host() *hosttools.Tools {
+	m.hostMu.Lock()
+	defer m.hostMu.Unlock()
 	if m.hostTools == nil {
 		m.hostTools = hosttools.New()
 	}
@@ -84,19 +86,24 @@ type hostTermSession struct {
 	sess *hostterm.Session
 }
 
-func (m *Manager) handleHostTerminalStart(cmd Command) {
+func (m *Manager) handleHostTerminalStart(ctx context.Context, cmd Command) {
 	var p terminalPayload
 	if err := json.Unmarshal(cmd.Payload, &p); err != nil || p.SessionID == "" {
 		m.resultData(cmd, nil, fmt.Errorf("session_id required"))
 		return
 	}
+	// Serialize creation so the cap check + insert are atomic: the
+	// old check-then-insert let concurrent starts exceed the cap.
+	m.termStartMu.Lock()
+	defer m.termStartMu.Unlock()
 	m.mu.Lock()
 	if m.hostTerminals == nil {
 		m.hostTerminals = map[string]*hostTermSession{}
 	}
 	full := len(m.hostTerminals) >= hostTermMaxSessions
+	_, dup := m.hostTerminals[p.SessionID]
 	m.mu.Unlock()
-	if full {
+	if full && !dup {
 		m.resultData(cmd, nil, fmt.Errorf("too many console sessions open (max %d)", hostTermMaxSessions))
 		return
 	}
@@ -114,8 +121,18 @@ func (m *Manager) handleHostTerminalStart(cmd Command) {
 	}
 	hs := &hostTermSession{sess: sess}
 	m.mu.Lock()
+	old := m.hostTerminals[p.SessionID]
 	m.hostTerminals[p.SessionID] = hs
 	m.mu.Unlock()
+	if old != nil { // duplicate session ID replaces, never leaks
+		old.sess.Close()
+	}
+	// Shell dies with the panel connection (#78), not only on the
+	// 30-minute timer / explicit close.
+	go func() {
+		<-ctx.Done()
+		sess.Close()
+	}()
 	m.logger.Info("host console session started", "session", p.SessionID)
 	go func() {
 		timer := time.AfterFunc(hostTermTimeout, func() { sess.Close() })
@@ -132,7 +149,9 @@ func (m *Manager) handleHostTerminalStart(cmd Command) {
 			}
 		}
 		m.mu.Lock()
-		delete(m.hostTerminals, p.SessionID)
+		if m.hostTerminals[p.SessionID] == hs {
+			delete(m.hostTerminals, p.SessionID)
+		}
 		m.mu.Unlock()
 		sess.Close()
 		m.emit(Message{Type: "event", Event: "terminal_closed", SessionID: p.SessionID})
@@ -160,6 +179,7 @@ func (m *Manager) handleHostTerminalInput(cmd Command) {
 	if err != nil {
 		data = []byte(p.Data)
 	}
+	_ = hs.sess.Master.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	_, _ = hs.sess.Master.Write(data)
 }
 

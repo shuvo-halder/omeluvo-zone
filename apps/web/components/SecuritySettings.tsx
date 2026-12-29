@@ -16,12 +16,12 @@ import {
   type PanelSession,
   type TwoFactorStatus,
 } from "@/lib/api";
-
-function errText(err: unknown): string {
-  return err instanceof ApiError ? err.message : "Something went wrong. Please try again.";
-}
+import { useT } from "@/lib/i18n";
+import StepUpFields, { emptyStepUp, stepUpErrText } from "@/components/StepUpFields";
 
 export default function SecuritySettings() {
+  const { t } = useT();
+  const errText = (err: unknown) => stepUpErrText(err, t);
   const [status, setStatus] = useState<TwoFactorStatus | null>(null);
   const [sessions, setSessions] = useState<PanelSession[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -30,8 +30,8 @@ export default function SecuritySettings() {
   const [otpauth, setOtpauth] = useState<string | null>(null);
   const [code, setCode] = useState("");
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
-  const [disablePassword, setDisablePassword] = useState("");
-  const [disableCode, setDisableCode] = useState("");
+  const [disableStepUp, setDisableStepUp] = useState(emptyStepUp);
+  const [enrollStepUp, setEnrollStepUp] = useState(emptyStepUp);
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -108,22 +108,12 @@ export default function SecuritySettings() {
               authenticator code.
             </p>
             <div className="form">
-              <div className="field">
-                <label htmlFor="disable-password">Password</label>
-                <input id="disable-password" className="input" type="password"
-                  autoComplete="current-password" value={disablePassword}
-                  onChange={(e) => setDisablePassword(e.target.value)} />
-              </div>
-              <div className="field">
-                <label htmlFor="disable-code">Authenticator code</label>
-                <input id="disable-code" className="input" type="text"
-                  inputMode="numeric" autoComplete="one-time-code" value={disableCode}
-                  onChange={(e) => setDisableCode(e.target.value)} placeholder="6-digit code" />
-              </div>
-              <button type="button" className="btn btn-danger" disabled={busy}
+              <StepUpFields idPrefix="disable" value={disableStepUp}
+                onChange={setDisableStepUp} totpEnabled hint={t("stepup.hintTotp")} />
+              <button type="button" className="btn btn-danger" disabled={busy || !disableStepUp.password}
                 onClick={() => run(async () => {
-                  await twoFactorDisable(disablePassword, disableCode.trim());
-                  setDisablePassword(""); setDisableCode("");
+                  await twoFactorDisable(disableStepUp);
+                  setDisableStepUp(emptyStepUp);
                   setNotice("Two-factor authentication disabled.");
                   await refresh();
                 })}>
@@ -163,9 +153,14 @@ export default function SecuritySettings() {
               Protect your panel login with an authenticator app. You will
               also get one-time recovery codes.
             </p>
-            <button type="button" className="btn btn-primary" disabled={busy}
+            <div className="form">
+              <StepUpFields idPrefix="enroll" value={enrollStepUp}
+                onChange={setEnrollStepUp} totpEnabled={false} />
+            </div>
+            <button type="button" className="btn btn-primary" disabled={busy || !enrollStepUp.password}
               onClick={() => run(async () => {
-                const result = await twoFactorEnroll();
+                const result = await twoFactorEnroll(enrollStepUp);
+                setEnrollStepUp(emptyStepUp);
                 setEnrollSecret(result.secret);
                 setOtpauth(result.otpauth_url);
               })}>
@@ -190,6 +185,7 @@ export default function SecuritySettings() {
         <p className="muted">
           At least 10 characters with letters and numbers. Changing your
           password signs out every other session; this one stays logged in.
+          {" "}{t("settings.passwordKeysRevoked")}
           {status?.enabled
             ? " Two-factor authentication is on, so a current authenticator (or recovery) code is required."
             : ""}
@@ -236,7 +232,7 @@ export default function SecuritySettings() {
               });
               setCurrentPassword(""); setNewPassword("");
               setConfirmPassword(""); setChangeCode("");
-              setNotice("Password changed. Other sessions have been signed out.");
+              setNotice(t("settings.passwordChangedKeysRevoked"));
               await refresh();
             })}>
             Change password

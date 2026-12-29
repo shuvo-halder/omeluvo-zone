@@ -248,6 +248,9 @@ func (s *PostgresStore) Plans() []Plan {
 			out = append(out, p)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		s.logErr("Plans", err)
+	}
 	return out
 }
 
@@ -331,6 +334,9 @@ func (s *PostgresStore) ListUsers() []User {
 			out = append(out, u)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		s.logErr("ListUsers", err)
+	}
 	return out
 }
 
@@ -410,6 +416,9 @@ func (s *PostgresStore) ListNodesByOwner(ownerID string) []Node {
 		if n, err := scanNode(rows); err == nil {
 			out = append(out, n)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		s.logErr("ListNodesByOwner", err)
 	}
 	return out
 }
@@ -597,6 +606,9 @@ func (s *PostgresStore) loadVariables(t *Template) {
 			t.Variables = append(t.Variables, v)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		s.logErr("loadVariables", err)
+	}
 }
 
 const templateCols = `id::text,slug,name,description,docker_image,startup_command,COALESCE(default_port,0),category,is_public,needs_domain,default_memory_mb,stack`
@@ -623,6 +635,9 @@ func (s *PostgresStore) ListTemplates() []Template {
 		if t, err := scanTemplate(rows); err == nil {
 			out = append(out, t)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		s.logErr("ListTemplates", err)
 	}
 	rows.Close()
 	for i := range out {
@@ -770,6 +785,9 @@ func (s *PostgresStore) listServers(where string, arg string) []Server {
 			out = append(out, srv)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		s.logErr("listServers", err)
+	}
 	return out
 }
 
@@ -802,6 +820,9 @@ func (s *PostgresStore) UsedPortsByNode(nodeID string) map[int]bool {
 		if err := rows.Scan(&p); err == nil {
 			used[p] = true
 		}
+	}
+	if err := rows.Err(); err != nil {
+		s.logErr("UsedPortsByNode", err)
 	}
 	return used
 }
@@ -866,6 +887,12 @@ func (s *PostgresStore) AddAudit(e AuditEntry) {
 	}
 }
 
+func (s *PostgresStore) PruneAuditEntries(before time.Time) {
+	_, err := s.db.Exec(`DELETE FROM audit_logs WHERE id IN (
+		SELECT id FROM audit_logs WHERE created_at<$1 LIMIT 1000)`, before)
+	s.logErr("PruneAuditEntries", err)
+}
+
 func (s *PostgresStore) AuditEntries() []AuditEntry {
 	rows, err := s.db.Query(`SELECT id::text,COALESCE(actor_id::text,''),action,
 		COALESCE(metadata->>'detail',''),created_at FROM audit_logs ORDER BY created_at DESC LIMIT 500`)
@@ -880,6 +907,9 @@ func (s *PostgresStore) AuditEntries() []AuditEntry {
 		if err := rows.Scan(&e.ID, &e.ActorID, &e.Action, &e.Detail, &e.CreatedAt); err == nil {
 			out = append(out, e)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		s.logErr("AuditEntries", err)
 	}
 	return out
 }
@@ -909,6 +939,9 @@ func (s *PostgresStore) listDomains(where, arg string) []Domain {
 		if err := rows.Scan(&d.ID, &d.ServerID, &d.NodeID, &d.Hostname, &d.Status, &d.CreatedAt); err == nil {
 			out = append(out, d)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		s.logErr("listDomains", err)
 	}
 	return out
 }

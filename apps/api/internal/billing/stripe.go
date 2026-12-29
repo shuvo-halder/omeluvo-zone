@@ -96,7 +96,8 @@ func VerifyWebhookSignature(payload []byte, header, secret string, now time.Time
 	if secret == "" {
 		return ErrNotConfigured
 	}
-	var tsStr, sig string
+	var tsStr string
+	var sigs []string
 	for _, part := range strings.Split(header, ",") {
 		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
 		if len(kv) != 2 {
@@ -106,10 +107,12 @@ func VerifyWebhookSignature(payload []byte, header, secret string, now time.Time
 		case "t":
 			tsStr = kv[1]
 		case "v1":
-			sig = kv[1]
+			// Secret rotation sends several v1 signatures (#80):
+			// any one matching is valid.
+			sigs = append(sigs, kv[1])
 		}
 	}
-	if tsStr == "" || sig == "" {
+	if tsStr == "" || len(sigs) == 0 {
 		return fmt.Errorf("missing stripe signature parts")
 	}
 	ts, err := strconv.ParseInt(tsStr, 10, 64)
@@ -123,10 +126,12 @@ func VerifyWebhookSignature(payload []byte, header, secret string, now time.Time
 	mac.Write([]byte(tsStr + "."))
 	mac.Write(payload)
 	expected := hex.EncodeToString(mac.Sum(nil))
-	if !hmac.Equal([]byte(expected), []byte(sig)) {
-		return fmt.Errorf("stripe signature mismatch")
+	for _, sig := range sigs {
+		if hmac.Equal([]byte(expected), []byte(sig)) {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("stripe signature mismatch")
 }
 
 func truncate(s string, n int) string {

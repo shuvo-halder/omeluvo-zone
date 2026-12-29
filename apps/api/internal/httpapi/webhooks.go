@@ -39,6 +39,55 @@ var WebhookEvents = []string{
 const maxWebhooksPerUser = 10
 const maxDeliveryAttempts = 5
 
+// deliveryLease bounds one claimed attempt: the client timeout is
+// 10s and DNS is capped at 3s, so 2m is generous; after it another
+// tick may reclaim a delivery whose worker died (audit #79).
+const deliveryLease = 2 * time.Minute
+
+// webhookLookupIP resolves with a hard timeout so a hung resolver
+// cannot stall validation/delivery (audit #79). Stubbed in tests.
+var webhookLookupIP = func(host string) ([]net.IP, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return net.DefaultResolver.LookupIP(ctx, "ip", host)
+}
+
+// interfaceIPs lists this host's own interface addresses; webhook
+// targets resolving to one of them are the panel host itself, even
+// when the address is public (audit #79 SSRF). Stubbed in tests.
+var interfaceIPs = func() []net.IP {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	out := []net.IP{}
+	for _, a := range addrs {
+		switch v := a.(type) {
+		case *net.IPNet:
+			out = append(out, v.IP)
+		case *net.IPAddr:
+			out = append(out, v.IP)
+		}
+	}
+	return out
+}
+
+func isLocalInterfaceIP(ip net.IP) bool {
+	for _, local := range interfaceIPs() {
+		if local.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// webhookPortAllowed: https webhooks may only target 443/8443, so a
+// stored URL cannot be used to probe arbitrary services on a public
+// host (audit #79). Dev loopback http keeps any port.
+func webhookPortAllowed(port string) bool {
+	return port == "" || port == "443" || port == "8443"
+}
+
 var deliveryBackoff = []time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minute, 30 * time.Minute}
 
 // webhookClient builds the delivery client. Loopback targets are
@@ -46,10 +95,20 @@ var deliveryBackoff = []time.Duration{time.Minute, 5 * time.Minute, 30 * time.Mi
 // production the dialer rejects loopback/private at connect time too,
 // so a stored dev webhook cannot SSRF the panel after go-live.
 func (s *Server) webhookClient() *http.Client {
+	allowLoopback := !s.cfg.IsProduction()
 	return &http.Client{
 		Timeout: 10 * time.Second,
 		Transport: &http.Transport{
-			DialContext:         strictGuardedDialContext(!s.cfg.IsProduction()),
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				// Re-check the port at dial time too: a URL stored
+				// before the allowlist (or in dev) must not reach an
+				// arbitrary port in production.
+				if _, port, err := net.SplitHostPort(addr); err == nil &&
+					!allowLoopback && !webhookPortAllowed(port) {
+					return nil, fmt.Errorf("webhook port %s is not allowed", port)
+				}
+				return dialGuardedEx(ctx, network, addr, allowLoopback, !allowLoopback)
+			},
 			TLSHandshakeTimeout: 5 * time.Second,
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -80,26 +139,78 @@ func validateWebhookURL(raw string, allowLoopback bool) (string, string) {
 	if u.User != nil {
 		return "", "Webhook URL must not contain credentials."
 	}
+	if !webhookPortAllowed(u.Port()) {
+		return "", "Webhook URL port must be 443 or 8443."
+	}
 	if isLoopbackHost(host) || strings.HasSuffix(strings.ToLower(host), ".local") ||
 		strings.HasSuffix(strings.ToLower(host), ".internal") {
 		return "", "Webhook host must be a public host."
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if !isPublicIP(ip) {
+		if !isPublicIP(ip) || isLocalInterfaceIP(ip) {
 			return "", "Webhook host must be a public IP address."
 		}
 	} else {
-		ips, err := lookupIP(host)
+		ips, err := webhookLookupIP(host)
 		if err != nil || len(ips) == 0 {
 			return "", "Webhook host does not resolve."
 		}
 		for _, ip := range ips {
-			if !isPublicIP(ip) {
+			if !isPublicIP(ip) || isLocalInterfaceIP(ip) {
 				return "", "Webhook host resolves to a non-public address."
 			}
 		}
 	}
 	return raw, ""
+}
+
+// validateWebhookTarget is validateWebhookURL plus, in production,
+// refusal to target the panel's own public host (by name or by
+// resolved-IP overlap) — the panel must never POST to itself
+// (audit #79). Dev loopback panels are exempt so local test
+// endpoints keep working.
+func (s *Server) validateWebhookTarget(raw string) (string, string) {
+	out, msg := validateWebhookURL(raw, !s.cfg.IsProduction())
+	if msg != "" || !s.cfg.IsProduction() {
+		return out, msg
+	}
+	u, err := url.Parse(out)
+	if err != nil {
+		return "", "Webhook URL must be a valid https URL."
+	}
+	host := strings.ToLower(u.Hostname())
+	targetIPs := resolveHostIPs(host)
+	for _, base := range []string{s.cfg.PanelPublicURL, s.cfg.APIPublicURL} {
+		bu, err := url.Parse(base)
+		if err != nil || bu.Host == "" {
+			continue
+		}
+		panelHost := strings.ToLower(bu.Hostname())
+		if host == panelHost {
+			return "", "Webhook URL must not point at the panel itself."
+		}
+		for _, pip := range resolveHostIPs(panelHost) {
+			for _, tip := range targetIPs {
+				if pip.Equal(tip) {
+					return "", "Webhook URL must not point at the panel itself."
+				}
+			}
+		}
+	}
+	return out, ""
+}
+
+// resolveHostIPs returns literal or resolved IPs, nil on failure
+// (callers treat unknown as no-overlap; the name check still ran).
+func resolveHostIPs(host string) []net.IP {
+	if ip := net.ParseIP(host); ip != nil {
+		return []net.IP{ip}
+	}
+	ips, err := webhookLookupIP(host)
+	if err != nil {
+		return nil
+	}
+	return ips
 }
 
 // guardedDialContext resolves the host, rejects non-public answers
@@ -115,6 +226,13 @@ func strictGuardedDialContext(allowLoopback bool) func(ctx context.Context, netw
 }
 
 func dialGuarded(ctx context.Context, network, addr string, allowLoopback bool) (net.Conn, error) {
+	return dialGuardedEx(ctx, network, addr, allowLoopback, false)
+}
+
+// dialGuardedEx additionally rejects this host's own interface IPs
+// when rejectLocal (webhook delivery in production, audit #79);
+// the shared agent-update dialer keeps its previous semantics.
+func dialGuardedEx(ctx context.Context, network, addr string, allowLoopback, rejectLocal bool) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -123,6 +241,9 @@ func dialGuarded(ctx context.Context, network, addr string, allowLoopback bool) 
 	if ip := net.ParseIP(host); ip != nil {
 		if !isPublicIP(ip) && !(allowLoopback && ip.IsLoopback()) {
 			return nil, fmt.Errorf("target %s is not public", host)
+		}
+		if rejectLocal && isLocalInterfaceIP(ip) {
+			return nil, fmt.Errorf("target %s is a local interface address", host)
 		}
 		return dialer.DialContext(ctx, network, addr)
 	}
@@ -137,7 +258,7 @@ func dialGuarded(ctx context.Context, network, addr string, allowLoopback bool) 
 		return nil, fmt.Errorf("host %s does not resolve", host)
 	}
 	for _, ip := range ips {
-		if !isPublicIP(ip) {
+		if !isPublicIP(ip) || (rejectLocal && isLocalInterfaceIP(ip)) {
 			return nil, fmt.Errorf("host %s resolves to a non-public address", host)
 		}
 	}
@@ -220,7 +341,7 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	rawURL, msg := validateWebhookURL(req.URL, !s.cfg.IsProduction())
+	rawURL, msg := s.validateWebhookTarget(req.URL)
 	if msg != "" {
 		writeError(w, http.StatusBadRequest, "validation_error", msg)
 		return
@@ -294,7 +415,7 @@ func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(req.URL) != "" {
-		rawURL, msg := validateWebhookURL(req.URL, !s.cfg.IsProduction())
+		rawURL, msg := s.validateWebhookTarget(req.URL)
 		if msg != "" {
 			writeError(w, http.StatusBadRequest, "validation_error", msg)
 			return
@@ -406,7 +527,7 @@ func (s *Server) emitWebhook(userID, event string, data map[string]any) {
 			continue
 		}
 		d := s.queueDelivery(v, event, data)
-		go s.deliverWebhook(d)
+		s.goRecover("webhook-delivery", func() { s.deliverWebhook(d) })
 	}
 }
 
@@ -424,14 +545,20 @@ func (s *Server) queueDelivery(v store.Webhook, event string, data map[string]an
 	return d
 }
 
-// deliverWebhook performs one attempt and schedules the next retry.
+// deliverWebhook performs one attempt if this goroutine wins the
+// atomic claim; a racing first attempt / retry tick loses and
+// returns without sending (audit #79).
 func (s *Server) deliverWebhook(d store.WebhookDelivery) {
-	v, ok := s.store.WebhookByID(d.WebhookID)
+	s.deliverWebhookAt(d, time.Now().UTC())
+}
+
+func (s *Server) deliverWebhookAt(d store.WebhookDelivery, now time.Time) {
+	lease := now.Add(deliveryLease)
+	claimed, ok := s.store.ClaimWebhookDelivery(d.ID, now, lease)
 	if !ok {
-		return
+		return // not due, or another worker claimed it
 	}
-	now := time.Now().UTC()
-	d.Attempts++
+	d = claimed // attempts already incremented by the claim
 	d.UpdatedAt = now
 	fail := func(code int, msg string) {
 		d.ResponseCode = code
@@ -444,9 +571,17 @@ func (s *Server) deliverWebhook(d store.WebhookDelivery) {
 			next := now.Add(deliveryBackoff[min(d.Attempts-1, len(deliveryBackoff)-1)])
 			d.NextRetryAt = &next
 		}
-		_ = s.store.UpdateWebhookDelivery(d)
+		_ = s.store.FinishWebhookDelivery(d, lease)
 	}
-	if _, msg := validateWebhookURL(v.URL, !s.cfg.IsProduction()); msg != "" {
+	v, ok := s.store.WebhookByID(d.WebhookID)
+	if !ok {
+		d.Status = store.DeliveryFailed
+		d.Error = "webhook no longer exists"
+		d.NextRetryAt = nil
+		_ = s.store.FinishWebhookDelivery(d, lease)
+		return
+	}
+	if _, msg := s.validateWebhookTarget(v.URL); msg != "" {
 		fail(0, msg)
 		return
 	}
@@ -477,21 +612,19 @@ func (s *Server) deliverWebhook(d store.WebhookDelivery) {
 		d.ResponseCode = resp.StatusCode
 		d.Error = ""
 		d.NextRetryAt = nil
-		_ = s.store.UpdateWebhookDelivery(d)
+		_ = s.store.FinishWebhookDelivery(d, lease)
 		return
 	}
 	fail(resp.StatusCode, fmt.Sprintf("endpoint returned HTTP %d", resp.StatusCode))
 }
 
 // webhookRetryTick delivers due retries; called from the scheduler.
+// The claim inside deliverWebhookAt is the synchronization — no
+// read-modify-write claim here (audit #79).
 func (s *Server) webhookRetryTick(now time.Time) {
 	for _, d := range s.store.ListDueWebhookDeliveries(now, 50) {
-		// Claim by pushing next_retry_at forward so a slow delivery is
-		// not picked twice by overlapping ticks.
-		claim := now.Add(2 * time.Minute)
-		d.NextRetryAt = &claim
-		_ = s.store.UpdateWebhookDelivery(d)
-		go s.deliverWebhook(d)
+		d := d
+		s.goRecover("webhook-delivery", func() { s.deliverWebhookAt(d, now) })
 	}
 }
 

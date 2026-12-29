@@ -31,6 +31,10 @@ var (
 	ErrEmailTaken       = errors.New("email already taken")
 	ErrInvalidJoinToken = errors.New("invalid join token")
 	ErrNotFound         = errors.New("not found")
+	// ErrConflict: a conditional update lost to a concurrent writer
+	// (stale whole-row save, illegal status transition, refund
+	// already booked). Callers re-read and decide; never overwrite.
+	ErrConflict = errors.New("conflict: concurrent update")
 	ErrDomainTaken      = errors.New("domain already in use on this VPS")
 	// ErrPlanLimitExceeded: owner is at their plan's node/server limit.
 	ErrPlanLimitExceeded = errors.New("plan limit exceeded")
@@ -239,10 +243,27 @@ type Store interface {
 	UpdateBackup(b Backup) error
 	DeleteBackup(id string) error
 	CreateBackupSchedule(v BackupSchedule) error
+	// CreateBackupScheduleWithinLimits enforces per-app and per-owner
+	// caps atomically (audit #79). ErrPlanLimitExceeded at a cap.
+	CreateBackupScheduleWithinLimits(v BackupSchedule, perApp, perOwner int) error
 	ListBackupSchedulesByServer(serverID string) []BackupSchedule
 	ListDueBackupSchedules(now time.Time) []BackupSchedule
 	UpdateBackupSchedule(v BackupSchedule) error
 	DeleteBackupSchedule(id, ownerID string) error
+	// ClaimBackupSchedule atomically advances next_run_at from
+	// expectedNext to newNext and marks the schedule running, but
+	// only if it is still active, still due at expectedNext, and not
+	// already running (running_since stale before staleBefore counts
+	// as crashed and may be reclaimed). False = another tick won or
+	// a run is in flight: skip (audit #79).
+	ClaimBackupSchedule(id string, expectedNext, newNext, now, staleBefore time.Time) bool
+	// FinishBackupSchedule clears the running marker iff it still
+	// holds claimedAt (a reclaimed run's finish is a no-op).
+	FinishBackupSchedule(id string, claimedAt time.Time) bool
+	// DisableBackupSchedule deactivates a due schedule whose cron no
+	// longer computes (audit #79); conditional on expectedNext so
+	// only one tick disables/audits.
+	DisableBackupSchedule(id string, expectedNext time.Time) bool
 	StorageSettingsByOwner(ownerID string) (StorageSettings, bool)
 	UpsertStorageSettings(v StorageSettings) error
 	AddMetric(m Metric)
@@ -255,13 +276,27 @@ type Store interface {
 	ListAlertsByOwner(ownerID string, limit int) []Alert
 	LastAlertAt(ownerID, kind, serverID, nodeID string) (time.Time, bool)
 	CreateCronJob(v CronJob) error
+	// CreateCronJobWithinLimits: see CreateBackupScheduleWithinLimits.
+	CreateCronJobWithinLimits(v CronJob, perApp, perOwner int) error
 	ListCronJobsByServer(serverID string) []CronJob
 	ListDueCronJobs(now time.Time) []CronJob
 	UpdateCronJob(v CronJob) error
 	DeleteCronJob(id, ownerID string) error
+	// ClaimCronJob: see ClaimBackupSchedule.
+	ClaimCronJob(id string, expectedNext, newNext, now, staleBefore time.Time) bool
+	// FinishCronJob records last_status/last_output (output capped)
+	// and clears the running marker iff it still holds claimedAt.
+	// It never touches next_run_at/cron/command, so a finish cannot
+	// clobber a claim or edit that landed while the job ran.
+	FinishCronJob(id string, claimedAt time.Time, status, output string) bool
+	// DisableCronJob: see DisableBackupSchedule.
+	DisableCronJob(id string, expectedNext time.Time) bool
 	AddCronRun(r CronRun)
 	UpdateCronRun(r CronRun)
 	ListCronRuns(jobID string, limit int) []CronRun
+	// Retention prunes (audit #79): delete rows older than before.
+	PruneAlerts(before time.Time)
+	PruneCronRuns(before time.Time)
 
 	// Phase 4: billing, admin, tickets, announcements, settings
 	ListAllPlans() []Plan
@@ -274,14 +309,24 @@ type Store interface {
 	ListAllServers() []Server
 	SubscriptionByUser(userID string) (Subscription, bool)
 	ListSubscriptions() []Subscription
+	// SaveSubscription upserts with optimistic concurrency (#76):
+	// updating an existing row requires v.Version to match the
+	// stored version, else ErrConflict (stale copy). A successful
+	// update increments the stored version; re-read before saving
+	// again.
 	SaveSubscription(v Subscription) error
 	CreateInvoice(v Invoice) (Invoice, error)
 	InvoiceByID(id string) (Invoice, bool)
 	InvoiceByIdempotencyKey(key string) (Invoice, bool)
 	ListInvoicesByUser(userID string) []Invoice
 	ListAllInvoices() []Invoice
+	// UpdateInvoice is conditional (#76): illegal status transitions
+	// (e.g. paid/refunded -> open/overdue/void from a stale copy)
+	// return ErrConflict instead of resurrecting the invoice.
 	UpdateInvoice(v Invoice) error
-	ClaimInvoicePaid(id, gateway string, now time.Time) (Invoice, bool, error)
+	// ClaimInvoicePaid atomically claims open/overdue -> paid and
+	// records paymentID as the granting payment.
+	ClaimInvoicePaid(id, gateway, paymentID string, now time.Time) (Invoice, bool, error)
 	CreatePayment(v Payment) error
 	PaymentByID(id string) (Payment, bool)
 	PaymentByIdempotencyKey(key string) (Payment, bool)
@@ -290,7 +335,18 @@ type Store interface {
 	ListPaymentsByUser(userID string) []Payment
 	ListPaymentsByInvoice(invoiceID string) []Payment
 	ListAllPayments() []Payment
+	// UpdatePayment is conditional (#76): illegal status transitions
+	// and refund-amount regressions return ErrConflict; captured
+	// references are never erased by a stale copy.
 	UpdatePayment(v Payment) error
+	// ApplyPaymentRefund atomically books a refund delta (#76):
+	// processed refundID replays are idempotent (applied=0, nil
+	// error), the delta is capped at the unrefunded remainder under
+	// the same lock/UPDATE, and status flips to refunded at full.
+	// ErrConflict when the payment is not refundable / fully booked
+	// by a concurrent refund. v carries metadata (refund status/ref,
+	// raw payload); note, when non-empty, replaces Reference.
+	ApplyPaymentRefund(v Payment, delta int64, refundID, note string, now time.Time) (Payment, int64, error)
 	// Billing reminders (audit #9 dunning dedupe): HasBillingReminder
 	// reports whether dedupeKey was already sent; RecordBillingReminder
 	// records it (false = already existed).
@@ -369,6 +425,10 @@ type Store interface {
 	ListAPIKeysByUser(userID string) []APIKey
 	APIKeyByHash(hash string) (APIKey, bool)
 	RevokeAPIKey(userID, id string, now time.Time) bool
+	// RevokeAllAPIKeys revokes every active API key of the user
+	// (audit #77: password reset/change and admin session-revoke must
+	// not leave long-lived keys working). Returns keys revoked.
+	RevokeAllAPIKeys(userID string, now time.Time) (int, error)
 	TouchAPIKey(id string, now time.Time)
 	CreateWebhook(v Webhook) error
 	ListWebhooksByUser(userID string) []Webhook
@@ -379,6 +439,19 @@ type Store interface {
 	ListWebhookDeliveries(webhookID string, limit int) []WebhookDelivery
 	ListDueWebhookDeliveries(now time.Time, limit int) []WebhookDelivery
 	UpdateWebhookDelivery(d WebhookDelivery) error
+	// ClaimWebhookDelivery atomically moves a due delivery
+	// (pending/retrying, or delivering with an expired lease) to
+	// delivering with next_retry_at=leaseUntil and attempts+1,
+	// returning the claimed row. False = not due or another
+	// goroutine/tick claimed it first (audit #79).
+	ClaimWebhookDelivery(id string, now, leaseUntil time.Time) (WebhookDelivery, bool)
+	// FinishWebhookDelivery records the attempt outcome iff the row
+	// is still delivering under leaseUntil, so a worker that lost
+	// its lease cannot overwrite the reclaimer's state.
+	FinishWebhookDelivery(d WebhookDelivery, leaseUntil time.Time) bool
+	// PruneWebhookDeliveries deletes terminal (delivered/failed)
+	// deliveries last updated before the cutoff.
+	PruneWebhookDeliveries(before time.Time)
 
 	// Superadmin full control (admin.go / postgres_admin.go).
 	SetUserRole(userID, role string) error
@@ -397,6 +470,8 @@ type Store interface {
 	// Audit
 	AddAudit(e AuditEntry)
 	AuditEntries() []AuditEntry
+	// PruneAuditEntries deletes audit rows older than before.
+	PruneAuditEntries(before time.Time)
 }
 
 // SeedPlans returns the Phase 0 freemium tiers. BDT prices are drafts.
@@ -747,6 +822,18 @@ func (s *MemoryStore) AuditEntries() []AuditEntry {
 	out := make([]AuditEntry, len(s.audit))
 	copy(out, s.audit)
 	return out
+}
+
+func (s *MemoryStore) PruneAuditEntries(before time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.audit[:0]
+	for _, e := range s.audit {
+		if !e.CreatedAt.Before(before) {
+			kept = append(kept, e)
+		}
+	}
+	s.audit = kept
 }
 
 // UpdateNodePublicIP records the address the agent connected from.

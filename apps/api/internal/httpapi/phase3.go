@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -27,7 +28,7 @@ import (
 func (s *Server) agentRequest(w http.ResponseWriter, srv store.Server, action string, payload any, timeout time.Duration) (json.RawMessage, bool) {
 	raw, _ := json.Marshal(payload)
 	msg, delivered, timedOut := s.hub.SendRequest(srv.NodeID, AgentCommand{
-		Action: action, Server: s.specFor(srv), Payload: raw,
+		Action: action, Server: s.specForAction(srv, action), Payload: raw,
 	}, timeout)
 	if !delivered {
 		writeError(w, http.StatusServiceUnavailable, "agent_offline", "The VPS agent is offline.")
@@ -56,6 +57,20 @@ const (
 	fileChunkRawBytes = 768 << 10
 	fileChunkB64Chars = 1 << 20
 	maxFileBytes      = 50 << 20
+)
+
+// Scheduler caps + claim staleness (audit #79): cron jobs and backup
+// schedules are capped per app and per owner at create time. A
+// running marker older than the stale threshold means the claiming
+// process died (agent timeouts are 10m cron / 30m backup), so the
+// schedule may be reclaimed instead of wedging forever.
+const (
+	maxCronJobsPerApp        = 20
+	maxCronJobsPerOwner      = 100
+	maxBackupSchedulesPerApp = 20
+	maxBackupSchedulesPerOwn = 100
+	cronRunStaleAfter        = 15 * time.Minute
+	backupRunStaleAfter      = 45 * time.Minute
 )
 
 type fileOpRequest struct {
@@ -136,7 +151,7 @@ func (s *Server) chunkedFileUpload(w http.ResponseWriter, srv store.Server, req 
 		if !ok {
 			raw, _ := json.Marshal(fileOpRequest{Op: "upload_abort", Volume: req.Volume,
 				Path: req.Path, UploadID: uploadID})
-			s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "file_op", Server: s.specFor(srv), Payload: raw})
+			s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "file_op", Server: s.specForAction(srv, "file_op"), Payload: raw})
 			return nil, false
 		}
 		// Decoded size of this chunk (padding only on the last).
@@ -257,14 +272,15 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 		delete(s.hub.termSubs, sessionID)
 		s.hub.mu.Unlock()
 		raw, _ := json.Marshal(map[string]any{"session_id": sessionID})
-		s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "terminal_close", Server: s.specFor(srv), Payload: raw})
+		s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "terminal_close", Server: s.specForAction(srv, "terminal_close"), Payload: raw})
+		sub.close()
 		_ = ws.Close()
 		s.audit(user.ID, "app.terminal.stop", srv.ID)
 	}()
 
 	raw, _ := json.Marshal(map[string]any{"session_id": sessionID, "cols": 120, "rows": 32})
 	msg, delivered, timedOut := s.hub.SendRequest(srv.NodeID, AgentCommand{
-		Action: "terminal_start", Server: s.specFor(srv), Payload: raw,
+		Action: "terminal_start", Server: s.specForAction(srv, "terminal_start"), Payload: raw,
 	}, 30*time.Second)
 	if !delivered || timedOut || (msg.OK != nil && !*msg.OK) {
 		sub.send(AgentMessage{Type: "event", Event: "terminal_closed", ServerID: srv.ID, SessionID: sessionID,
@@ -293,10 +309,10 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 		switch parsed.Type {
 		case "input":
 			payload, _ := json.Marshal(map[string]any{"session_id": sessionID, "data": parsed.Data})
-			s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "terminal_input", Server: s.specFor(srv), Payload: payload})
+			s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "terminal_input", Server: s.specForAction(srv, "terminal_input"), Payload: payload})
 		case "resize":
 			payload, _ := json.Marshal(map[string]any{"session_id": sessionID, "cols": parsed.Cols, "rows": parsed.Rows})
-			s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "terminal_resize", Server: s.specFor(srv), Payload: payload})
+			s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "terminal_resize", Server: s.specForAction(srv, "terminal_resize"), Payload: payload})
 		case "close":
 			return
 		}
@@ -370,7 +386,7 @@ func (s *Server) runBackup(b store.Backup, retention int) {
 	_ = s.store.UpdateBackup(b)
 	raw, _ := json.Marshal(payload)
 	msg, delivered, timedOut := s.hub.SendRequest(srv.NodeID, AgentCommand{
-		Action: "backup_create", Server: s.specFor(srv), Payload: raw,
+		Action: "backup_create", Server: s.specForAction(srv, "backup_create"), Payload: raw,
 	}, 30*time.Minute)
 	now := time.Now().UTC()
 	switch {
@@ -410,7 +426,7 @@ func (s *Server) pruneBackups(srv store.Server, retention int) {
 			}
 		}
 		raw, _ := json.Marshal(payload)
-		s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "backup_delete", Server: s.specFor(srv), Payload: raw})
+		s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "backup_delete", Server: s.specForAction(srv, "backup_delete"), Payload: raw})
 		_ = s.store.DeleteBackup(old.ID)
 	}
 }
@@ -558,7 +574,7 @@ func (s *Server) handleDeleteBackup(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	raw, _ := json.Marshal(payload)
-	s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "backup_delete", Server: s.specFor(srv), Payload: raw})
+	s.hub.SendCommand(srv.NodeID, AgentCommand{Action: "backup_delete", Server: s.specForAction(srv, "backup_delete"), Payload: raw})
 	_ = s.store.DeleteBackup(b.ID)
 	s.audit(user.ID, "app.backup.delete", srv.ID+" "+b.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -595,7 +611,12 @@ func (s *Server) handleCreateBackupSchedule(w http.ResponseWriter, r *http.Reque
 		Storage: req.Storage, Retention: req.Retention, Active: true,
 		NextRunAt: &next, CreatedAt: time.Now().UTC(),
 	}
-	if err := s.store.CreateBackupSchedule(v); err != nil {
+	if err := s.store.CreateBackupScheduleWithinLimits(v, maxBackupSchedulesPerApp, maxBackupSchedulesPerOwn); err != nil {
+		if errors.Is(err, store.ErrPlanLimitExceeded) {
+			writeError(w, http.StatusForbidden, "plan_limit_exceeded",
+				"Backup schedule limit reached (20 per app, 100 per account). Delete one first.")
+			return
+		}
 		s.internalError(w, http.StatusInternalServerError, "internal_error", "Could not save. Please try again.", err)
 		return
 	}
@@ -646,12 +667,24 @@ func (s *Server) handlePutStorageSettings(w http.ResponseWriter, r *http.Request
 	}
 	existing, _ := s.store.StorageSettingsByOwner(user.ID)
 	enc := existing.S3SecretKeyEnc
+	if req.SecretKey == "" && enc != "" &&
+		!strings.EqualFold(strings.TrimRight(strings.TrimSpace(req.Endpoint), "/"),
+			strings.TrimRight(strings.TrimSpace(existing.S3Endpoint), "/")) {
+		// Audit #80: the stored secret belongs to the old endpoint;
+		// keeping it would sign requests (and leak the credential
+		// pair) to the new endpoint. Require re-entry.
+		enc = ""
+	}
 	if req.SecretKey != "" {
 		var err error
 		if enc, err = s.encryptSecret(req.SecretKey); err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error", "Could not store the secret key.")
 			return
 		}
+	}
+	if err := validateS3Settings(req.Endpoint, req.Bucket); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_s3_settings", err.Error())
+		return
 	}
 	if req.Region == "" {
 		req.Region = "us-east-1"
@@ -793,6 +826,30 @@ func (s *Server) fireAlert(ownerID, nodeID, serverID, kind, message string, forc
 	return alert
 }
 
+// redactTelegramToken strips the bot token (and any bot<token> URL
+// segment) from error text before it reaches logs (#78).
+func redactTelegramToken(text, token string) string {
+	if token != "" {
+		text = strings.ReplaceAll(text, token, "***")
+	}
+	// Belt and braces: redact /bot<segment>/ even if the exact token
+	// string was transformed somewhere in the error chain.
+	for from := 0; ; {
+		i := strings.Index(text[from:], "/bot")
+		if i < 0 {
+			return text
+		}
+		i += from
+		rest := text[i+4:]
+		j := strings.IndexByte(rest, '/')
+		if j < 0 {
+			return text
+		}
+		text = text[:i] + "/bot***/" + rest[j+1:]
+		from = i + len("/bot***/")
+	}
+}
+
 func (s *Server) sendTelegram(token, chatID, message string) error {
 	body, _ := json.Marshal(map[string]any{"chat_id": chatID, "text": message})
 	url := s.cfg.TelegramAPIBase + "/bot" + token + "/sendMessage"
@@ -800,17 +857,18 @@ func (s *Server) sendTelegram(token, chatID, message string) error {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return fmt.Errorf("telegram request: %s", redactTelegramToken(err.Error(), token))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("telegram request: %s", redactTelegramToken(err.Error(), token))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("telegram %s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return fmt.Errorf("telegram %s: %s", resp.Status,
+			redactTelegramToken(strings.TrimSpace(string(b)), token))
 	}
 	return nil
 }
@@ -826,8 +884,10 @@ func (s *Server) ingestMetrics(node store.Node, msg AgentMessage, now time.Time)
 			MemoryMB: msg.Metrics.MemoryUsedMB, DiskPercent: msg.Metrics.DiskPercent, At: now,
 		})
 		if msg.Metrics.DiskPercent > 85 {
-			go s.fireAlert(node.OwnerID, node.ID, "", "disk_high",
-				fmt.Sprintf("VPS %s disk is %.0f%% full.", node.Name, msg.Metrics.DiskPercent), false)
+			s.goRecover("alert", func() {
+				s.fireAlert(node.OwnerID, node.ID, "", "disk_high",
+					fmt.Sprintf("VPS %s disk is %.0f%% full.", node.Name, msg.Metrics.DiskPercent), false)
+			})
 		}
 		// Sustained CPU/RAM: last 3 samples all above 90%.
 		recent := s.store.ListMetrics(node.ID, "", now.Add(-10*time.Minute), 3)
@@ -842,12 +902,16 @@ func (s *Server) ingestMetrics(node store.Node, msg AgentMessage, now time.Time)
 				}
 			}
 			if cpuHot {
-				go s.fireAlert(node.OwnerID, node.ID, "", "cpu_high",
-					fmt.Sprintf("VPS %s CPU above 90%% for several minutes.", node.Name), false)
+				s.goRecover("alert", func() {
+					s.fireAlert(node.OwnerID, node.ID, "", "cpu_high",
+						fmt.Sprintf("VPS %s CPU above 90%% for several minutes.", node.Name), false)
+				})
 			}
 			if memHot {
-				go s.fireAlert(node.OwnerID, node.ID, "", "memory_high",
-					fmt.Sprintf("VPS %s memory above 90%% for several minutes.", node.Name), false)
+				s.goRecover("alert", func() {
+					s.fireAlert(node.OwnerID, node.ID, "", "memory_high",
+						fmt.Sprintf("VPS %s memory above 90%% for several minutes.", node.Name), false)
+				})
 			}
 		}
 	}
@@ -967,7 +1031,12 @@ func (s *Server) handleCreateCronJob(w http.ResponseWriter, r *http.Request) {
 		Cron: req.Cron, Action: req.Action, Command: req.Command, Active: true,
 		NextRunAt: &next, CreatedAt: time.Now().UTC(),
 	}
-	if err := s.store.CreateCronJob(v); err != nil {
+	if err := s.store.CreateCronJobWithinLimits(v, maxCronJobsPerApp, maxCronJobsPerOwner); err != nil {
+		if errors.Is(err, store.ErrPlanLimitExceeded) {
+			writeError(w, http.StatusForbidden, "plan_limit_exceeded",
+				"Cron job limit reached (20 per app, 100 per account). Delete one first.")
+			return
+		}
 		s.internalError(w, http.StatusInternalServerError, "internal_error", "Could not save. Please try again.", err)
 		return
 	}
@@ -987,21 +1056,21 @@ func (s *Server) handleDeleteCronJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// runCronJob executes one due cron job and records history.
-func (s *Server) runCronJob(job store.CronJob) {
-	now := time.Now().UTC()
+// runCronJob executes one claimed cron job and records history.
+// The claim (scheduler) already advanced next_run_at and set
+// last_run_at/running_since; finish records only last_status/
+// last_output and clears the running marker, so it cannot clobber
+// a newer claim or edit (audit #79).
+func (s *Server) runCronJob(job store.CronJob, claimedAt time.Time) {
+	now := claimedAt
 	run := store.CronRun{ID: auth.NewID(), JobID: job.ID, Status: "running", StartedAt: now}
 	s.store.AddCronRun(run)
-	job.LastRunAt = &now
-	if next, err := nextCron(job.Cron, now); err == nil {
-		job.NextRunAt = &next
-	}
 	finish := func(status, output string) {
+		output = store.TruncateCronOutput(output)
 		fin := time.Now().UTC()
 		run.Status, run.Output, run.FinishedAt = status, output, &fin
 		s.store.UpdateCronRun(run)
-		job.LastStatus, job.LastOutput = status, output
-		_ = s.store.UpdateCronJob(job)
+		_ = s.store.FinishCronJob(job.ID, claimedAt, status, output)
 	}
 	srv, ok := s.store.ServerByID(job.ServerID)
 	if !ok {
@@ -1018,7 +1087,7 @@ func (s *Server) runCronJob(job store.CronJob) {
 	}
 	raw, _ := json.Marshal(map[string]any{"command": job.Command})
 	msg, delivered, timedOut := s.hub.SendRequest(srv.NodeID, AgentCommand{
-		Action: "exec_command", Server: s.specFor(srv), Payload: raw,
+		Action: "exec_command", Server: s.specForAction(srv, "exec_command"), Payload: raw,
 	}, 10*time.Minute)
 	switch {
 	case !delivered:
@@ -1060,48 +1129,203 @@ func (s *Server) StartBackground(ctx context.Context) {
 	}()
 }
 
+// --- scheduler subsystem isolation (audit #79) -----------------------------
+//
+// Each subsystem runs in its own goroutine with skip-if-running and
+// panic recovery, so a hung SMTP/gateway call or a panic in one
+// subsystem cannot delay or kill the others (previously everything
+// ran sequentially on one goroutine: a panic crashed the process
+// and a hang stalled every later subsystem). Timeouts are logged;
+// the goroutine itself cannot be killed, but skip-if-running keeps
+// a wedged subsystem from piling up overlapping runs.
+
+type schedulerState struct {
+	mu            sync.Mutex
+	running       map[string]bool
+	lastRetention time.Time
+}
+
+// schedulerStates is keyed by *Server (one in production; tests
+// build many). Entries are tiny and never removed.
+var schedulerStates sync.Map // *Server -> *schedulerState
+
+func (s *Server) schedState() *schedulerState {
+	st, _ := schedulerStates.LoadOrStore(s, &schedulerState{running: map[string]bool{}})
+	return st.(*schedulerState)
+}
+
+func (s *Server) runSubsystem(name string, timeout time.Duration, fn func()) {
+	st := s.schedState()
+	st.mu.Lock()
+	if st.running[name] {
+		st.mu.Unlock()
+		s.logger.Printf("scheduler: %s still running, skipping tick", name)
+		return
+	}
+	st.running[name] = true
+	st.mu.Unlock()
+	go func() {
+		defer func() {
+			st.mu.Lock()
+			delete(st.running, name)
+			st.mu.Unlock()
+		}()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer func() {
+				if r := recover(); r != nil {
+					s.logger.Printf("scheduler: %s panicked: %v", name, r)
+				}
+			}()
+			fn()
+		}()
+		select {
+		case <-done:
+		case <-time.After(timeout):
+			s.logger.Printf("scheduler: %s exceeded %s (still running; further ticks skipped)", name, timeout)
+			<-done
+		}
+	}()
+}
+
+// goRecover runs fn in a goroutine that cannot crash the process.
+func (s *Server) goRecover(name string, fn func()) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				s.logger.Printf("%s panicked: %v", name, r)
+			}
+		}()
+		fn()
+	}()
+}
+
 func (s *Server) schedulerTick(now time.Time) {
+	s.runSubsystem("backup-schedules", 2*time.Minute, func() { s.backupScheduleTick(now) })
+	s.runSubsystem("cron-jobs", 2*time.Minute, func() { s.cronTick(now) })
+	s.runSubsystem("billing", 5*time.Minute, func() { s.billingTick(now) })
+	s.runSubsystem("status", time.Minute, func() { s.statusTick(now) })
+	s.runSubsystem("webhook-retries", time.Minute, func() { s.webhookRetryTick(now) })
+	s.runSubsystem("retention", 5*time.Minute, func() { s.retentionTick(now) })
+	s.runSubsystem("node-offline", 2*time.Minute, func() { s.nodeOfflineTick(now) })
+}
+
+// backupScheduleTick claims each due schedule atomically before
+// running it: overlapping ticks / multiple instances cannot
+// double-fire, and a schedule already running is skipped until it
+// finishes (or its marker goes stale). A cron that no longer
+// computes disables the schedule with an audit entry instead of
+// refiring every tick (audit #79).
+func (s *Server) backupScheduleTick(now time.Time) {
 	for _, sched := range s.store.ListDueBackupSchedules(now) {
-		srv, ok := s.store.ServerByID(sched.ServerID)
-		if !ok {
+		if sched.NextRunAt == nil {
 			continue
 		}
-		// Advance next run first so a slow backup cannot double-fire.
-		sched.LastRunAt = &now
-		if next, err := nextCron(sched.Cron, now); err == nil {
-			sched.NextRunAt = &next
+		expected := *sched.NextRunAt
+		srv, ok := s.store.ServerByID(sched.ServerID)
+		if !ok {
+			if s.store.DisableBackupSchedule(sched.ID, expected) {
+				s.audit(sched.OwnerID, "backup.schedule.disabled", sched.ID+" app no longer exists")
+			}
+			continue
 		}
-		_ = s.store.UpdateBackupSchedule(sched)
+		next, err := nextCron(sched.Cron, now)
+		if err != nil {
+			if s.store.DisableBackupSchedule(sched.ID, expected) {
+				s.logger.Printf("backup schedule %s disabled: %v", sched.ID, err)
+				s.audit(sched.OwnerID, "backup.schedule.disabled", sched.ID+" "+sched.Cron+" "+err.Error())
+			}
+			continue
+		}
+		if !s.store.ClaimBackupSchedule(sched.ID, expected, next, now, now.Add(-backupRunStaleAfter)) {
+			continue // another tick claimed it, or it is still running
+		}
 		b := store.Backup{
 			ID: auth.NewID(), ServerID: srv.ID, OwnerID: sched.OwnerID, NodeID: srv.NodeID,
 			Name: "Scheduled " + now.Format("2006-01-02 15:04"), Storage: sched.Storage,
 			Status: "pending", CreatedAt: now,
 		}
-		if err := s.store.CreateBackup(b); err == nil {
-			go s.runBackup(b, sched.Retention)
+		if err := s.store.CreateBackup(b); err != nil {
+			s.logger.Printf("scheduled backup %s create failed: %v", sched.ID, err)
+			_ = s.store.FinishBackupSchedule(sched.ID, now)
+			continue
 		}
+		schedID, retention := sched.ID, sched.Retention
+		s.goRecover("scheduled-backup", func() {
+			defer func() { _ = s.store.FinishBackupSchedule(schedID, now) }()
+			s.runBackup(b, retention)
+		})
 	}
+}
+
+// cronTick: same claim/disable discipline as backupScheduleTick.
+func (s *Server) cronTick(now time.Time) {
 	for _, job := range s.store.ListDueCronJobs(now) {
-		// Advance before running to avoid double-fire on slow commands.
-		adv := job
-		if next, err := nextCron(job.Cron, now); err == nil {
-			adv.NextRunAt = &next
-			_ = s.store.UpdateCronJob(adv)
-			job.NextRunAt = &next
+		if job.NextRunAt == nil {
+			continue
 		}
-		go s.runCronJob(job)
+		expected := *job.NextRunAt
+		next, err := nextCron(job.Cron, now)
+		if err != nil {
+			if s.store.DisableCronJob(job.ID, expected) {
+				s.logger.Printf("cron job %s disabled: %v", job.ID, err)
+				s.audit(job.OwnerID, "cron.disabled", job.ID+" "+job.Cron+" "+err.Error())
+			}
+			continue
+		}
+		if !s.store.ClaimCronJob(job.ID, expected, next, now, now.Add(-cronRunStaleAfter)) {
+			continue // another tick claimed it, or it is still running
+		}
+		claimed := job
+		s.goRecover("cron-job", func() {
+			defer func() {
+				if r := recover(); r != nil {
+					_ = s.store.FinishCronJob(claimed.ID, now, "failed", fmt.Sprintf("panic: %v", r))
+					panic(r) // goRecover logs it
+				}
+			}()
+			s.runCronJob(claimed, now)
+		})
 	}
-	s.billingTick(now)
-	s.statusTick(now)
-	s.webhookRetryTick(now)
+}
+
+// Retention windows (audit #79). Prunes run at most hourly and are
+// batch-bounded in Postgres; metrics keep their existing 7 days.
+const (
+	auditRetention    = 180 * 24 * time.Hour
+	alertRetention    = 90 * 24 * time.Hour
+	deliveryRetention = 90 * 24 * time.Hour
+	cronRunRetention  = 90 * 24 * time.Hour
+)
+
+func (s *Server) retentionTick(now time.Time) {
+	st := s.schedState()
+	st.mu.Lock()
+	if !st.lastRetention.IsZero() && now.Sub(st.lastRetention) < time.Hour {
+		st.mu.Unlock()
+		return
+	}
+	st.lastRetention = now
+	st.mu.Unlock()
 	s.store.PruneMetrics(now.Add(-7 * 24 * time.Hour))
+	s.store.PruneAuditEntries(now.Add(-auditRetention))
+	s.store.PruneAlerts(now.Add(-alertRetention))
+	s.store.PruneWebhookDeliveries(now.Add(-deliveryRetention))
+	s.store.PruneCronRuns(now.Add(-cronRunRetention))
+}
+
+func (s *Server) nodeOfflineTick(now time.Time) {
 	for _, node := range s.store.ListAllNodes() {
 		if node.Status == store.NodeStatusOnline && node.LastHeartbeatAt != nil &&
 			now.Sub(*node.LastHeartbeatAt) > 3*time.Minute && !s.hub.AgentOnline(node.ID) {
 			_ = s.store.SetNodeStatus(node.ID, store.NodeStatusOffline)
 			s.emitWebhook(node.OwnerID, "node.offline", map[string]any{"node_id": node.ID, "name": node.Name})
-			go s.fireAlert(node.OwnerID, node.ID, "", "vps_offline",
-				fmt.Sprintf("VPS %s went offline (no heartbeat for 3+ minutes).", node.Name), false)
+			nodeID, ownerID, name := node.ID, node.OwnerID, node.Name
+			s.goRecover("alert", func() {
+				s.fireAlert(ownerID, nodeID, "", "vps_offline",
+					fmt.Sprintf("VPS %s went offline (no heartbeat for 3+ minutes).", name), false)
+			})
 		}
 	}
 }

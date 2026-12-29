@@ -107,11 +107,18 @@ func (m *Manager) syncProxy(ctx context.Context, routes []ProxyRoute) error {
 // ensureProxy creates/starts the Caddy container, refusing on 80/443
 // conflicts with pre-existing services.
 func (m *Manager) ensureProxy(ctx context.Context) error {
-	if id, state, err := m.docker.Inspect(ctx, proxyContainer); err == nil {
-		if state == "running" {
+	if info, err := m.docker.InspectFull(ctx, proxyContainer); err == nil {
+		// Never adopt/start a foreign container squatting oz-proxy
+		// (#78): it must carry our proxy label (or be an unlabelled
+		// legacy oz-proxy).
+		if !docker.OwnedBy(info, docker.Spec{}, proxyContainer) {
+			return fmt.Errorf("container name %s is taken by an unmanaged container (image %s); refusing to adopt it as the reverse proxy",
+				proxyContainer, info.Image)
+		}
+		if info.Status == "running" {
 			return nil
 		}
-		return m.docker.Start(ctx, id)
+		return m.docker.Start(ctx, info.ID)
 	}
 	for _, port := range []int{80, 443} {
 		if !m.portFree(port) {
